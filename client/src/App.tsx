@@ -8451,7 +8451,6 @@ function Canvas({
      快捷键/视口裁剪。只学 ComfyUI、React Flow、Excalidraw、
      tldraw、OpenDirector 的设计，自研实现，未抄码。 */
   const groups = data?.groups ?? [];
-  const groupById = new Map(groups.map((g) => [g.id, g]));
   const collapsedGroupIds = new Set(
     groups.filter((g) => g.collapsed).map((g) => g.id),
   );
@@ -11313,6 +11312,29 @@ function useChatConv(
   };
 }
 
+function ChatUpgradeCard({ draft, onDone }: { draft: string; onDone: () => void }) {
+  const [msg, setMsg] = useState("");
+  const req = useMutation({
+    mutationFn: () => api.jjUpgradeRequest({ text: draft, source: "chat", recordId: null }),
+    onSuccess: (r) => setMsg(r.message),
+    onError: (e) => setMsg(`派发失败：${e instanceof Error ? e.message : String(e)}`),
+  });
+  return (
+    <div role="alertdialog" aria-label="代码升级确认卡" className="mx-3 mb-2 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-3 py-2.5 text-sm leading-6">
+      <p><strong>识别为代码升级：</strong>{draft}</p>
+      <p className="text-xs text-[var(--dim)]">改动范围：只改九尾空间代码；不动项目、节点、技能、供应商与已存 Key、对话，改前改后计数对比。确认后派发 Muse 代理后台改代码发布，进度在学习中心升级历史可见。</p>
+      {msg ? <p role="status">{msg}</p> : (
+        <div className="mt-2 flex gap-2">
+          <button type="button" aria-label="确认派发代码升级" disabled={req.isPending} onClick={() => req.mutate()}
+            className="rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-[#10222a] disabled:opacity-50">确认派发</button>
+          <button type="button" aria-label="取消代码升级卡" onClick={onDone}
+            className="rounded-full border border-[var(--border)] px-3 py-1 text-xs">取消</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ChatConvHeader({
   title,
   hasSummary,
@@ -11323,6 +11345,7 @@ function ChatConvHeader({
   onHistory,
   onNew,
   onOpenLazy,
+  onOpenLearn,
 }: {
   title: string;
   hasSummary: boolean;
@@ -11333,6 +11356,7 @@ function ChatConvHeader({
   onHistory: () => void;
   onNew: () => void;
   onOpenLazy?: () => void;
+  onOpenLearn?: () => void;
 }) {
   const btn =
     "shrink-0 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs text-[var(--text)]";
@@ -11371,6 +11395,11 @@ function ChatConvHeader({
           一句话开剧
         </button>
       ) : null}
+      {onOpenLearn ? (
+        <button type="button" aria-label="打开代码升级（空间内改代码）" onClick={onOpenLearn} className={btn}>
+          代码升级
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -11378,9 +11407,11 @@ function ChatConvHeader({
 function ChatPanel({
   rotateControl,
   onOpenLazy,
+  onOpenLearn,
 }: {
   rotateControl?: ReactNode;
   onOpenLazy?: (story: string) => void;
+  onOpenLearn?: () => void;
 }) {
   const queryClient = useQueryClient();
   /* 面板开关记 localStorage（2026-12-31 对话体验优化）：首次
@@ -11477,6 +11508,7 @@ function ChatPanel({
   const [pendingAtts, setPendingAtts] = useState<JjChatAtt[]>([]);
   const [uploading, setUploading] = useState(0);
   const [chatNote, setChatNote] = useState("");
+  const [upgradeDraft, setUpgradeDraft] = useState("");
   const [listening, setListening] = useState(false);
   const [recording, setRecording] = useState(false);
   const [call, setCall] = useState<null | {
@@ -11556,6 +11588,7 @@ function ChatPanel({
       setPendingAtts([]);
       if (r.conversationId) conv.setConvId(r.conversationId);
       if (r.contextNote) setChatNote(r.contextNote);
+      if (r.upgradeDraft) setUpgradeDraft(r.upgradeDraft);
       void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
       void queryClient.invalidateQueries({ queryKey: ["jj-chat-conversations"] });
     },
@@ -12007,7 +12040,9 @@ function ChatPanel({
             onHistory={() => conv.setDrawerOpen(true)}
             onNew={conv.newBlank}
             onOpenLazy={onOpenLazy ? () => onOpenLazy(draft.trim()) : undefined}
+            onOpenLearn={onOpenLearn}
           />
+          {upgradeDraft ? <ChatUpgradeCard draft={upgradeDraft} onDone={() => setUpgradeDraft("")} /> : null}
           <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-2">
             <label
               htmlFor="jj-chat-model-select"
@@ -12635,7 +12670,7 @@ function SkillPicker({
   );
 }
 
-function PortalChat({ onOpenLazy }: { onOpenLazy?: (story: string) => void }) {
+function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) => void; onOpenLearn?: () => void }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState("");
   /* 对话面板开关（2026-12-31 使用者反馈「不想每次进来就看见
@@ -12688,6 +12723,7 @@ function PortalChat({ onOpenLazy }: { onOpenLazy?: (story: string) => void }) {
     if (c.skillIds.length) setSkillSel(c.skillIds);
   });
   const [chatNote, setChatNote] = useState("");
+  const [upgradeDraft, setUpgradeDraft] = useState("");
   useEffect(() => {
     setDraft(readChatPref(`jiuwei.draft.portal.${conv.convId ?? "new"}`, ""));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -12763,6 +12799,7 @@ function PortalChat({ onOpenLazy }: { onOpenLazy?: (story: string) => void }) {
       setTemp([]);
       if (r.conversationId) conv.setConvId(r.conversationId);
       if (r.contextNote) setChatNote(r.contextNote);
+      if (r.upgradeDraft) setUpgradeDraft(r.upgradeDraft);
       void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
       void queryClient.invalidateQueries({ queryKey: ["jj-chat-conversations"] });
     },
@@ -12942,10 +12979,12 @@ function PortalChat({ onOpenLazy }: { onOpenLazy?: (story: string) => void }) {
         onHistory={() => conv.setDrawerOpen(true)}
         onNew={conv.newBlank}
         onOpenLazy={onOpenLazy ? () => onOpenLazy(draft.trim()) : undefined}
+            onOpenLearn={onOpenLearn}
       />
       {chatNote ? (
         <p className="border-b border-[var(--border)] px-4 py-1.5 text-xs leading-5 text-[var(--dim)]">{chatNote}</p>
       ) : null}
+      {upgradeDraft ? <ChatUpgradeCard draft={upgradeDraft} onDone={() => setUpgradeDraft("")} /> : null}
       <div className="relative flex justify-center px-4 pt-4">
         <span className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-5 py-1.5 text-sm font-semibold tracking-wide text-[var(--text)]">
           九尾Agent
@@ -13140,9 +13179,9 @@ function PortalHome({
     },
     {
       view: "learn" as const,
-      title: "学习中心",
-      sub: "学开源与教程，沉淀成技能",
-      label: "进入学习中心：学开源与教程，沉淀成技能",
+      title: "学习中心 · 代码升级",
+      sub: "学开源沉淀技能；空间内发起改代码",
+      label: "进入学习中心与代码升级：学开源沉淀技能，空间内发起改代码",
     },
     {
       view: "api" as const,
@@ -13187,6 +13226,7 @@ function PortalHome({
           </span>
         </button>
         <PortalChat
+          onOpenLearn={() => onEnter("learn")}
           onOpenLazy={(story) => {
             writeChatPref("jiuwei.lazyStoryDraft", story);
             onEnter("lazy");
@@ -14968,7 +15008,7 @@ function ProvidersSection() {
   );
 }
 
-function ApiSettingsPage({ onBack }: { onBack: () => void }) {
+function ApiSettingsPage({ onBack, onOpenLearn }: { onBack: () => void; onOpenLearn?: () => void }) {
   const settings = useQuery({
     queryKey: ["jj-api-settings"],
     queryFn: () => api.jjGetApiSettings({}),
@@ -14986,14 +15026,18 @@ function ApiSettingsPage({ onBack }: { onBack: () => void }) {
               Key，别把 Key 发在聊天里。
             </p>
           </div>
-          <button
-            type="button"
-            aria-label="返回首页"
-            onClick={onBack}
-            className="shrink-0 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]"
-          >
-            返回首页
-          </button>
+          <div className="flex shrink-0 gap-2">
+            {onOpenLearn ? (
+              <button type="button" aria-label="打开代码升级（学习中心）" onClick={onOpenLearn}
+                className="rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-2 text-sm font-semibold text-[var(--text)]">
+                代码升级
+              </button>
+            ) : null}
+            <button type="button" aria-label="返回首页" onClick={onBack}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]">
+              返回首页
+            </button>
+          </div>
         </header>
         {settings.isPending ? (
           <p className="mt-6 text-sm text-[var(--dim)]">加载中…</p>
@@ -15227,12 +15271,14 @@ function DataPage({ onBack }: { onBack: () => void }) {
 export function JinjieApp({
   onExit,
   onOpenLazy,
+  onOpenLearn,
   rotated = false,
   rotateControl,
   initialProjectId = null,
 }: {
   onExit?: () => void;
   onOpenLazy?: (story: string) => void;
+  onOpenLearn?: () => void;
   /* 懒人模式「在原画布打开精修」直达指定项目。 */
   initialProjectId?: number | null;
   /* 手机横屏（根 App 的旋转状态）：传给画布做指针坐标换算。 */
@@ -15301,7 +15347,7 @@ export function JinjieApp({
               />
             </div>
           </div>
-          <ChatPanel rotateControl={rotateControl} onOpenLazy={onOpenLazy} />
+          <ChatPanel rotateControl={rotateControl} onOpenLazy={onOpenLazy} onOpenLearn={onOpenLearn} />
         </>
       )}
       {guideOpen ? (
@@ -15345,6 +15391,7 @@ export function App() {
           writeChatPref("jiuwei.lazyStoryDraft", story);
           setView("lazy");
         }}
+        onOpenLearn={() => setView("learn")}
         onExit={() => {
           setCanvasProjectId(null);
           setView("home");
@@ -15372,7 +15419,7 @@ export function App() {
     return <DataPage onBack={() => setView("home")} />;
   }
   if (view === "api") {
-    return <ApiSettingsPage onBack={() => setView("home")} />;
+    return <ApiSettingsPage onBack={() => setView("home")} onOpenLearn={() => setView("learn")} />;
   }
   return <PortalHome onEnter={setView} />;
 }

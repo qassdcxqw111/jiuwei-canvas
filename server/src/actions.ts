@@ -6301,7 +6301,146 @@ const lazyActions = {
         .set({ upgradeSaved: 1, updatedAt: new Date() })
         .where(eq(schema.jjLearningRecords.id, args.id));
       ctx.invalidateQueries();
-      return { ok: true as const, message: "升级方案已存为待办。空间内不能自己改代码——在聊天里跟 Muse 说「按学习中心这条升级方案升级九尾」，Muse 会执行代码升级。" };
+      return { ok: true as const, message: "升级方案已标记。点「在空间内直接升级」即可派发 Muse 代理后台改代码发布，不用回聊天。" };
+    },
+  }),
+
+
+  jjUpgradeRequest: defineAction({
+    description: "在空间内发起代码升级：派发 Muse 代理后台真正修改本空间代码、构建审计发布，状态回填升级历史。禁止携带任何 Key。",
+    request: z.object({
+      text: z.string().trim().min(2).max(4000),
+      source: z.enum(["manual", "learn", "chat", "rollback"]).default("manual"),
+      recordId: z.number().nullable().default(null),
+    }),
+    response: z.object({ id: z.number(), status: z.string(), message: z.string() }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人可以发起代码升级。");
+      if (/sk-[A-Za-z0-9]{12,}|keen_[A-Za-z0-9]{8,}|Bearer\s+[A-Za-z0-9._-]{16,}|api[_-]?key\s*[:=]\s*\S{8,}/i.test(args.text))
+        throw new Error("请求里疑似包含密钥，已拦截。升级请求不要带任何 Key 或凭据，删掉后再提交。");
+      const db = ctx.db<typeof schema>();
+      let requestText = args.text;
+      if (args.recordId != null) {
+        const [rec] = await db.select().from(schema.jjLearningRecords).where(eq(schema.jjLearningRecords.id, args.recordId)).limit(1);
+        if (rec) {
+          let plan: string[] = [];
+          try { plan = JSON.parse(rec.upgradeJson) as string[]; } catch { plan = []; }
+          requestText = `按学习中心记录《${rec.title}》的升级方案升级九尾：\n${plan.map((x, i) => `${i + 1}. ${x}`).join("\n")}\n来源：${rec.sourceUrl || rec.input}`;
+          await db.update(schema.jjLearningRecords).set({ upgradeSaved: 1, updatedAt: new Date() }).where(eq(schema.jjLearningRecords.id, rec.id));
+        }
+      }
+      const counts = async () => {
+        const c = async (t: typeof schema.jjProjects) => (await db.select().from(t)).length;
+        return `项目${await c(schema.jjProjects as never)} 节点${(await db.select().from(schema.jjNodes)).length} 连线${(await db.select().from(schema.jjEdges)).length} 技能${(await db.select().from(schema.jjSkills)).length} 供应商${(await db.select().from(schema.jjApiProviders)).length} 对话${(await db.select().from(schema.jjChatMessages)).length}`;
+      };
+      const before = await counts();
+      const [lastDone] = await db.select().from(schema.jjUpgradeRequests)
+        .where(eq(schema.jjUpgradeRequests.status, "done")).orderBy(desc(schema.jjUpgradeRequests.id)).limit(1);
+      const versionBefore = lastDone?.versionAfter || "首次记录（升级前版本未记录）";
+      if (args.source === "rollback" && lastDone?.versionBefore)
+        requestText = `回滚九尾到版本 ${lastDone.versionBefore}（当前 ${versionBefore}），保留全部生产数据，说明回滚前后版本与计数。`;
+      const reportToken = `upg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+      const [row] = await db.insert(schema.jjUpgradeRequests).values({
+        reportToken,
+        title: requestText.slice(0, 40), request: requestText, source: args.source,
+        recordId: args.recordId, status: "queued", step: "排队中，等待 Muse 代理接单",
+        countsBefore: before, versionBefore, createdAt: new Date(), updatedAt: new Date(),
+      }).returning({ id: schema.jjUpgradeRequests.id });
+      const id = row?.id ?? 0;
+      const brief = [
+        `用户在九尾空间（slug: ${ctx.slug}）内发起了代码升级请求 #${id}，请真正执行：修改该空间代码实现需求，构建、审计、发布新版。`,
+        `需求：\n${requestText}`,
+        `铁律：保留全部生产数据（项目/节点/连线/技能/供应商与已存Key/对话），改前改后计数对比；不自动发布任何作品到外部平台；不要求绑卡或身份证；只学功能设计不抄第三方代码界面品牌；升完导出干净源码快照覆盖 ~/workspace/jiuwei-canvas/ 并全仓扫描密钥与个人信息，GitHub 推送由主对话执行不要自己推。`,
+        `进度回填：开始执行、关键步骤、完成或失败时调用本空间 jjUpgradeReport 动作：id=${id}，reportToken="${reportToken}"，status=running/done/failed，step=当前步骤，result=变更说明与影响范围，error=失败真实原因。完成时 result 必须含改前改后数据计数，并填 versionAfter=新发布版本号（无官方版本号时用日期版号如 v2027.01.01-1）。当前版本：${versionBefore}。`,
+      ].join("\n\n");
+      try {
+        const res = await ctx.agent.spawnTask(brief, { expectsAction: "jjUpgradeReport", dedupeKey: `upgrade-${id}-${Date.now()}` });
+        if (!res.ok) throw new Error(res.error);
+        await db.update(schema.jjUpgradeRequests).set({ status: "running", step: "Muse 代理已接单，正在改代码", taskId: res.taskId, updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        await db.update(schema.jjUpgradeRequests).set({ status: "failed", error: `派发失败：${reason}`, step: "派发失败，可重试", updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
+        ctx.invalidateQueries();
+        return { id, status: "failed", message: `升级请求已记录但派发失败：${reason}。可在升级历史里一键重试。` };
+      }
+      ctx.invalidateQueries();
+      return { id, status: "running", message: "已派发 Muse 代理后台改代码、构建、审计、发布。进度在下方升级历史实时可见，关页面不丢。" };
+    },
+  }),
+
+  jjUpgradeList: defineAction({
+    description: "代码升级历史：状态、步骤、结果、改前改后计数。",
+    request: z.object({}),
+    response: z.object({ items: z.array(z.object({
+      id: z.number(), title: z.string(), request: z.string(), source: z.string(),
+      status: z.string(), step: z.string(), result: z.string(), error: z.string(),
+      countsBefore: z.string(), countsAfter: z.string(), versionBefore: z.string(), versionAfter: z.string(),
+      createdAt: z.number(), updatedAt: z.number(),
+    })) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjUpgradeRequests).orderBy(desc(schema.jjUpgradeRequests.id)).limit(50);
+      return { items: rows.map((r) => ({
+        id: r.id, title: r.title, request: r.request, source: r.source, status: r.status,
+        step: r.step, result: r.result, error: r.error, countsBefore: r.countsBefore,
+        countsAfter: r.countsAfter, versionBefore: r.versionBefore, versionAfter: r.versionAfter, createdAt: r.createdAt.getTime(), updatedAt: r.updatedAt.getTime(),
+      })) };
+    },
+  }),
+
+  jjUpgradeReport: defineAction({
+    description: "Muse 代理回填代码升级进度与结果（内部回填用）。",
+    request: z.object({
+      id: z.number(), reportToken: z.string().min(8), status: z.enum(["running", "done", "failed"]),
+      step: z.string().max(500).default(""), result: z.string().max(8000).default(""),
+      error: z.string().max(2000).default(""), countsAfter: z.string().max(500).default(""), versionAfter: z.string().max(100).default(""),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [cur] = await db.select().from(schema.jjUpgradeRequests).where(eq(schema.jjUpgradeRequests.id, args.id)).limit(1);
+      if (!cur || !cur.reportToken || cur.reportToken !== args.reportToken) throw new Error("回填令牌不匹配，已拒绝。");
+      await db.update(schema.jjUpgradeRequests).set({
+        status: args.status, step: args.step || (args.status === "done" ? "已完成并发布新版" : args.step),
+        result: args.result, error: args.error, countsAfter: args.countsAfter, versionAfter: args.versionAfter || (args.status === "done" ? `v${new Date().toISOString().slice(0, 10)}-${args.id}` : cur.versionAfter), updatedAt: new Date(),
+      }).where(eq(schema.jjUpgradeRequests.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjUpgradeRetry: defineAction({
+    description: "重试一条失败的代码升级请求（重新派发代理）。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ id: z.number(), status: z.string(), message: z.string() }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人可以重试代码升级。");
+      const db = ctx.db<typeof schema>();
+      const [old] = await db.select().from(schema.jjUpgradeRequests).where(eq(schema.jjUpgradeRequests.id, args.id)).limit(1);
+      if (!old) throw new Error("升级请求不存在");
+      // Re-dispatch through the same path by inserting a fresh request row.
+      const reportToken = `upg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+      const [row] = await db.insert(schema.jjUpgradeRequests).values({
+        reportToken,
+        title: old.title, request: old.request, source: old.source, recordId: old.recordId,
+        status: "queued", step: "重试排队中", countsBefore: old.countsBefore, versionBefore: old.versionBefore,
+        createdAt: new Date(), updatedAt: new Date(),
+      }).returning({ id: schema.jjUpgradeRequests.id });
+      const id = row?.id ?? 0;
+      try {
+        const res = await ctx.agent.spawnTask(
+          `用户在九尾空间（slug: ${ctx.slug}）内重试代码升级请求 #${id}（原 #${old.id} 失败：${old.error || "未知"}）。请真正修改该空间代码、构建、审计、发布，保留全部生产数据并计数对比，升完导出干净快照到 ~/workspace/jiuwei-canvas/ 扫描零命中、不要自己推 GitHub。需求：\n${old.request}\n进度与结果调用 jjUpgradeReport 回填 id=${id}、reportToken="${reportToken}"。`,
+          { expectsAction: "jjUpgradeReport", dedupeKey: `upgrade-retry-${id}-${Date.now()}` });
+        if (!res.ok) throw new Error(res.error);
+        await db.update(schema.jjUpgradeRequests).set({ status: "running", step: "Muse 代理已接单（重试）", taskId: res.taskId, updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        await db.update(schema.jjUpgradeRequests).set({ status: "failed", error: `派发失败：${reason}`, updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
+        ctx.invalidateQueries();
+        return { id, status: "failed", message: `重试派发失败：${reason}` };
+      }
+      ctx.invalidateQueries();
+      return { id, status: "running", message: "已重新派发，进度见升级历史。" };
     },
   }),
 
@@ -10543,9 +10682,13 @@ const jinjieActions = {
       contextNote: z.string(),
       /* 本轮实际注入的技能名（含被截断的），与回复末尾的标注一致。 */
       usedSkills: z.array(z.string()),
+      upgradeDraft: z.string(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const upgradeDraft = (/(改代码|升级九尾|给九尾加|空间内升级)/.test(args.text) ||
+        (/把.+改成/.test(args.text) && /(首页|界面|按钮|页面|画布|入口|标题栏|菜单|布局|颜色|字体|功能|设置|对话窗口|懒人|学习中心)/.test(args.text) &&
+         !/(主角|角色|台词|剧本|名字|剧情|分镜|旁白)/.test(args.text))) ? args.text.trim() : "";
       if (!args.text.trim() && args.attachments.length === 0)
         throw new Error("消息是空的：写点什么，或者先加一个文件再发");
       /* 多会话：解析或新建会话。新建继承本轮设置；已有会话把
@@ -10835,10 +10978,10 @@ const jinjieActions = {
             })
             .where(eq(schema.jjChatMessages.id, pending.id));
           ctx.invalidateQueries();
-          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames };
+          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
         }
         ctx.invalidateQueries();
-        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames };
+        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
       }
       if (args.model === "own") {
         /* 自己的 Muse（九尾）: the the deployer's assistant answers —
@@ -10889,10 +11032,10 @@ const jinjieActions = {
             })
             .where(eq(schema.jjChatMessages.id, pending.id));
           ctx.invalidateQueries();
-          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames };
+          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
         }
         ctx.invalidateQueries();
-        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames };
+        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
       }
       /* 联网搜索（九尾搜索通道，真调用 Keenable）：用户明确要求查
          资料/搜最新/抓原文时，先真搜（或抓正文）再把结果注入系统
@@ -10933,7 +11076,10 @@ const jinjieActions = {
       const chatSystem =
         "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
         (skillBlockForPrompt ? `\n\n${skillBlockForPrompt}` : "") +
-        (searchBlock ? `\n\n${searchBlock}` : "");
+        (searchBlock ? `\n\n${searchBlock}` : "") +
+        (upgradeDraft
+          ? "\n\n【代码升级识别】用户这句是代码升级请求。回复：已识别为代码升级，对话下方已生成升级确认卡（已带入原文），点「确认派发」即可，Muse 代理会在后台真改代码发布，进度在升级历史可见。不要声称已经改完。"
+          : "");
       let reply: string;
       if (args.model === "external") {
         /* 外部模型（OpenAI 兼容）：走使用者在「外部模型」设置里填的
@@ -11037,7 +11183,7 @@ const jinjieActions = {
         .set({ updatedAt: new Date() })
         .where(eq(schema.jjChatConversations.id, conversationId));
       ctx.invalidateQueries();
-      return { reply: storedReply, pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames };
+      return { reply: storedReply, pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
     },
   }),
 

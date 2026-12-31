@@ -483,3 +483,25 @@ export const jjLearningRecords = sqliteTable("jj_learning_records", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
 });
+
+/* 代码升级请求（2027-01-01）：空间内发起、Muse 代理后台改代码
+   构建审计发布，状态与结果回填这里，用户不用回聊天。 */
+export const jjUpgradeRequests = sqliteTable("jj_upgrade_requests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull().default(""),
+  request: text("request").notNull().default(""),
+  source: text("source").notNull().default("manual"),
+  recordId: integer("record_id"),
+  status: text("status", { enum: ["queued", "running", "done", "failed", "cancelled"] }).notNull().default("queued"),
+  step: text("step").notNull().default(""),
+  result: text("result").notNull().default(""),
+  error: text("error").notNull().default(""),
+  taskId: text("task_id").notNull().default(""),
+  countsBefore: text("counts_before").notNull().default(""),
+  countsAfter: text("counts_after").notNull().default(""),
+  reportToken: text("report_token").notNull().default(""),
+  versionBefore: text("version_before").notNull().default(""),
+  versionAfter: text("version_after").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+});

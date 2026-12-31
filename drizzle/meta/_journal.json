@@ -225,6 +225,27 @@
       "when": 1798736712535,
       "tag": "0032_learning_center_records",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1798738432075,
+      "tag": "0033_upgrade_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1798738577289,
+      "tag": "0034_upgrade_report_token",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1798738702532,
+      "tag": "0035_upgrade_versions",
+      "breakpoints": true
     }
   ]
 }

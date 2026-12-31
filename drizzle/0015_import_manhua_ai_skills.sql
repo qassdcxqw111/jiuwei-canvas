@@ -1,2 +1,2 @@
--- Personal data migration (skill imports / renames) intentionally not distributed with the open-source snapshot.
+-- Personal data migration intentionally not distributed.
 SELECT 1;

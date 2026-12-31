@@ -52,9 +52,25 @@ export function LearnCenter({ onBack }: { onBack: () => void }) {
     onSuccess: (r) => { setNotice(r.message); invalidate(); },
     onError: (e) => setNotice(`存技能失败：${e instanceof Error ? e.message : String(e)}`),
   });
-  const saveUpgrade = useMutation({
-    mutationFn: (id: number) => api.jjLearnSaveUpgrade({ id }),
-    onSuccess: (r) => { setNotice(r.message); invalidate(); },
+  const [upgradeText, setUpgradeText] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [pendingUpgrade, setPendingUpgrade] = useState<{ text: string; source: "manual" | "learn" | "rollback"; recordId: number | null } | null>(null);
+  const upgrades = useQuery({
+    queryKey: ["jj-upgrades"],
+    queryFn: () => api.jjUpgradeList({}),
+    refetchInterval: (q) => q.state.data?.items.some((i) => i.status === "running" || i.status === "queued") ? 5000 : false,
+  });
+  const requestUpgrade = useMutation({
+    mutationFn: (v: { text: string; source: "manual" | "learn" | "rollback"; recordId: number | null }) =>
+      api.jjUpgradeRequest(v),
+    onSuccess: (r) => { setNotice(r.message); setConfirming(false); setUpgradeText("");
+      void queryClient.invalidateQueries({ queryKey: ["jj-upgrades"] }); invalidate(); },
+    onError: (e) => setNotice(`发起升级失败：${e instanceof Error ? e.message : String(e)}`),
+  });
+  const retryUpgrade = useMutation({
+    mutationFn: (id: number) => api.jjUpgradeRetry({ id }),
+    onSuccess: (r) => { setNotice(r.message); void queryClient.invalidateQueries({ queryKey: ["jj-upgrades"] }); },
+    onError: (e) => setNotice(`重试失败：${e instanceof Error ? e.message : String(e)}`),
   });
   const del = useMutation({
     mutationFn: (id: number) => api.jjLearnDelete({ id }),
@@ -81,6 +97,79 @@ export function LearnCenter({ onBack }: { onBack: () => void }) {
             {notice}
           </p>
         ) : null}
+
+        {pendingUpgrade ? (
+          <div role="alertdialog" aria-label="确认代码升级改动范围" className="mt-4 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm leading-6">
+            <p><strong>确认改动范围：</strong>{pendingUpgrade.text}</p>
+            <p className="text-[var(--dim)]">只改九尾空间代码；不动项目、节点、技能、供应商与已存 Key、对话，改前改后计数对比。确认后派发 Muse 代理后台执行。</p>
+            <div className="mt-2 flex gap-2">
+              <button type="button" aria-label="确认并派发代码升级" className={btnPrimary} disabled={requestUpgrade.isPending}
+                onClick={() => { requestUpgrade.mutate(pendingUpgrade); setPendingUpgrade(null); }}>确认派发</button>
+              <button type="button" aria-label="取消代码升级" className={btn} onClick={() => setPendingUpgrade(null)}>取消</button>
+            </div>
+          </div>
+        ) : null}
+        <section aria-label="代码升级" className={`${cardCls} mt-6`}>
+          <h2 className="text-lg font-bold">代码升级 · 空间内改代码</h2>
+          <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+            说一句想改什么，空间内发起、Muse 代理后台真正改代码、构建、审计、发布新版，进度全程可见，关页面不丢。
+            改动范围：只改九尾空间代码；不动你的项目、节点、技能、供应商与已存 Key、对话，改前改后计数对比。
+            请求里不要带任何 Key，疑似密钥会被拦截。
+          </p>
+          <textarea {...FIELDS.jjUpgradeRequest.text} aria-label="想升级改什么"
+            className="mt-3 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm"
+            rows={3} placeholder="例如：把首页懒人入口改得更醒目；或：画布加一个批量导出按钮"
+            value={upgradeText} onChange={(e) => { setUpgradeText(e.target.value); setConfirming(false); }} />
+          <div className="mt-3 flex flex-wrap gap-2">
+            {!confirming ? (
+              <button type="button" aria-label="发起代码升级" className={btnPrimary}
+                disabled={upgradeText.trim().length < 2}
+                onClick={() => setConfirming(true)}>发起升级</button>
+            ) : (
+              <>
+                <button type="button" aria-label="确认改动范围并派发升级" className={btnPrimary}
+                  disabled={requestUpgrade.isPending}
+                  onClick={() => requestUpgrade.mutate({ text: upgradeText.trim(), source: "manual", recordId: null })}>
+                  确认：只改代码、数据全保留，派发
+                </button>
+                <button type="button" aria-label="取消升级确认" className={btn} onClick={() => setConfirming(false)}>再想想</button>
+              </>
+            )}
+            <button type="button" aria-label="请求回滚到上一版" className={btn}
+              disabled={requestUpgrade.isPending}
+              onClick={() => setPendingUpgrade({ text: "回滚九尾到上一个已发布版本，保留全部生产数据，说明回滚前后版本与计数", source: "rollback", recordId: null })}>
+              回滚到上一版
+            </button>
+          </div>
+          <h3 className="mt-5 font-bold">升级历史</h3>
+          {(upgrades.data?.items ?? []).length === 0 ? (
+            <p className="mt-1 text-sm text-[var(--dim)]">还没有升级请求。在上面说一句想改什么即可发起。</p>
+          ) : (
+            <ul className="mt-2 space-y-3">
+              {(upgrades.data?.items ?? []).map((u) => (
+                <li key={u.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-3 text-sm leading-6">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong>#{u.id} {u.title}</strong>
+                    <span className={u.status === "done" ? "text-emerald-300" : u.status === "failed" ? "text-red-300" : "text-[var(--accent)]"}>
+                      {u.status === "queued" ? "排队中" : u.status === "running" ? "执行中" : u.status === "done" ? "已完成" : u.status === "failed" ? "失败" : "已取消"}
+                    </span>
+                    <span className="text-xs text-[var(--dim)]">{new Date(u.updatedAt).toLocaleString()}</span>
+                    {u.status === "failed" ? (
+                      <button type="button" aria-label={`重试升级请求${u.id}`} className={btn}
+                        disabled={retryUpgrade.isPending} onClick={() => retryUpgrade.mutate(u.id)}>一键重试</button>
+                    ) : null}
+                  </div>
+                  {u.step ? <p className="text-[var(--dim)]">当前步骤：{u.step}</p> : null}
+                  {u.result ? <p className="whitespace-pre-wrap">{u.result}</p> : null}
+                  {u.error ? <p className="text-red-300">{u.error}</p> : null}
+                  {u.versionBefore ? <p className="text-xs text-[var(--dim)]">版本：{u.versionBefore}{u.versionAfter ? ` → ${u.versionAfter}` : ""}</p> : null}
+                  {u.countsBefore ? <p className="text-xs text-[var(--dim)]">改前：{u.countsBefore}{u.countsAfter ? ` ｜ 改后：${u.countsAfter}` : ""}</p> : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
         <section aria-label="开始学习" className={`${cardCls} mt-5`}>
           <label className="block text-sm font-semibold" htmlFor="learn-input">
             GitHub 仓库链接 / 教程链接 / 想学的主题
@@ -149,6 +238,11 @@ export function LearnCenter({ onBack }: { onBack: () => void }) {
                       {r.savedSkillId ? " · 已存技能" : ""}{r.upgradeSaved ? " · 升级待办" : ""}
                     </span>
                   </button>
+                  <button type="button" aria-label={`在空间内按学习记录${r.title}升级`}
+                    onClick={() => setPendingUpgrade({ text: `按学习记录《${r.title}》升级方案升级`, source: "learn", recordId: r.id })}
+                    className="mt-1 mr-3 text-xs font-semibold text-[var(--accent)] underline">
+                    在空间内升级
+                  </button>
                   <button type="button" aria-label={`删除学习记录${r.title}`}
                     onClick={() => del.mutate(r.id)}
                     className="mt-1 text-xs text-[var(--dim)] underline">
@@ -204,17 +298,18 @@ export function LearnCenter({ onBack }: { onBack: () => void }) {
               {d.upgradePlan.map((u, i) => <li key={i}>{u}</li>)}
             </ol>
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <button type="button" aria-label="交给Claude升级（存为待办）" className={btn}
-                disabled={saveUpgrade.isPending}
-                onClick={() => saveUpgrade.mutate(d.id)}>
-                交给 Muse 升级
+              <button type="button" aria-label="在空间内直接按此方案升级" className={btnPrimary}
+                disabled={requestUpgrade.isPending}
+                onClick={() => setPendingUpgrade({ text: `按学习记录《${d.title}》升级方案升级`, source: "learn", recordId: d.id })}>
+                在空间内直接升级
               </button>
               <span className="text-xs text-[var(--dim)]">
-                空间内不能自改代码：存为待办后，在聊天里让 Muse 按方案执行升级。
+                空间内发起、Muse 代理后台改代码构建发布，你不用离开空间；进度见上方升级历史。
               </span>
             </div>
           </section>
         ) : null}
+
       </div>
     </div>
   );
