@@ -1368,10 +1368,12 @@ async function extHttpErrorText(res: Response): Promise<string> {
   return `外部接口返回 HTTP ${res.status}${detail ? `：${detail}` : ""}`;
 }
 
-/* 对话通道：POST {base}/chat/completions，取第一条回复的文本。
-   content 可能是纯字符串，也可能是 [{type:"text",text}] 分片。 */
-async function extChatCompletion(
+/* 对话通道单次请求：POST {base}/chat/completions，取第一条回复
+   的文本。content 可能是纯字符串，也可能是 [{type:"text",text}]
+   分片。HTTP 错误带上 status，供故障转移判断是否值得换模型。 */
+async function extChatOnce(
   cfg: ExtConfig,
+  model: string,
   messages: { role: string; content: unknown }[],
 ): Promise<string> {
   const res = await extFetch(
@@ -1380,11 +1382,17 @@ async function extChatCompletion(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: cfg.model, messages }),
+      body: JSON.stringify({ model, messages }),
     },
     120_000,
   );
-  if (!res.ok) throw new Error(await extHttpErrorText(res));
+  if (!res.ok) {
+    const err = new Error(await extHttpErrorText(res)) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
   const data = (await res.json()) as {
     choices?: {
       message?: { content?: unknown };
@@ -1403,6 +1411,54 @@ async function extChatCompletion(
     if (text.trim()) return text;
   }
   throw new Error("外部接口返回成功，但回复正文是空的（choices 里没有文本内容）");
+}
+
+/* 对话通道自动故障转移（2026-12-31 使用者报障：选 OpenRouter
+   免费模型发消息回 HTTP 429，空间直接报错让重发）：先用选中的
+   模型，遇到 429 限流 / 5xx / 超时连不上 / 空回复时，按通道勾选
+   清单顺序自动换下一个模型重试（跳过刚失败的，最多试 3 个不同
+   模型，间隔短暂退避）。401/403/400 这类换模型也救不了的错误
+   立刻报。全部失败才抛错，并汇总每个模型的失败原因；含 429 时
+   提示免费模型限额。成功返回实际用的模型与失败过的清单，调用方
+   据此在回复里注明切换。 */
+async function extChatCompletion(
+  cfg: ExtConfig,
+  messages: { role: string; content: unknown }[],
+): Promise<{ text: string; model: string; failed: string[] }> {
+  const candidates = [
+    cfg.model,
+    ...cfg.models.filter((m) => m !== cfg.model),
+  ]
+    .filter(Boolean)
+    .slice(0, 3);
+  const failures: { model: string; reason: string; status?: number }[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i] as string;
+    if (i > 0)
+      await new Promise((r) => setTimeout(r, 800 * i));
+    try {
+      const text = await extChatOnce(cfg, model, messages);
+      return { text, model, failed: failures.map((f) => f.model) };
+    } catch (e) {
+      const status = (e as { status?: number }).status;
+      failures.push({
+        model,
+        reason: e instanceof Error ? e.message : String(e),
+        status,
+      });
+      const retryable =
+        status === undefined || status === 429 || status >= 500;
+      if (!retryable) break;
+    }
+  }
+  const lines = failures.map((f) => `· ${f.model}：${f.reason}`);
+  const rateLimited = failures.some((f) => f.status === 429);
+  throw new Error(
+    `外部对话试了 ${failures.length} 个模型都没成功：\n${lines.join("\n")}` +
+      (rateLimited
+        ? "\n其中有限流（HTTP 429）：免费模型通常约 20 次/分钟、50 次/天，稍等一会儿再发，或在下拉里换个模型。"
+        : ""),
+  );
 }
 
 /* 生图通道的画幅 → OpenAI 兼容 size。标准三档（1024x1024 /
@@ -5006,7 +5062,11 @@ const jinjieActions = {
               });
             }
           });
-          reply = await extChatCompletion(cfg, msgs);
+          const ext = await extChatCompletion(cfg, msgs);
+          reply =
+            ext.failed.length > 0
+              ? `${ext.text}\n\n（注：${ext.failed.join("、")} 暂时不可用，已自动切换 ${ext.model} 回复）`
+              : ext.text;
         } catch (e) {
           reply = `刚才回复失败了：${e instanceof Error ? e.message : String(e)}。可以再发一次试试。`;
         }
