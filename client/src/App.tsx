@@ -54,6 +54,9 @@ const BatchProgressBar = lazy(async () => ({
 const LazyWorkshop = lazy(async () => ({
   default: (await import("./lazyWorkshop")).LazyWorkshop,
 }));
+const StyleLab = lazy(async () => ({
+  default: (await import("./styleLab")).StyleLab,
+}));
 const LearnCenter = lazy(async () => ({
   default: (await import("./learnCenter")).LearnCenter,
 }));
@@ -13148,7 +13151,7 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
 function PortalHome({
   onEnter,
 }: {
-  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn") => void;
+  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style") => void;
 }) {
   /* 懒人入口轻量汇总：只发一次 jjLazyHome（计数+最近项目名），
      不拉技能正文、不初始化 3D、不轮询。 */
@@ -13182,6 +13185,12 @@ function PortalHome({
       title: "学习中心 · 代码升级",
       sub: "学开源沉淀技能；空间内发起改代码",
       label: "进入学习中心与代码升级：学开源沉淀技能，空间内发起改代码",
+    },
+    {
+      view: "style" as const,
+      title: "画风实验室",
+      sub: "画风卡库、A/B对比、锚点校验、一致性定版",
+      label: "进入画风实验室：画风选型与一致性定版",
     },
     {
       view: "api" as const,
@@ -15360,7 +15369,7 @@ export function JinjieApp({
 /* 空间入口：先到门户首页（九尾），点「九尾画布」才进九尾。 */
 export function App() {
   const [view, setView] = useState<
-    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn"
+    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "style"
   >("home");
   const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
   if (view === "lazy") {
@@ -15408,7 +15417,14 @@ export function App() {
           </div>
         }
       >
-        <LearnCenter onBack={() => setView("home")} />
+        <LearnCenter onBack={() => setView("home")} onOpenStyle={() => setView("style")} />
+      </Suspense>
+    );
+  }
+  if (view === "style") {
+    return (
+      <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">画风实验室加载中…</div>}>
+        <StyleLab onBack={() => setView("home")} />
       </Suspense>
     );
   }

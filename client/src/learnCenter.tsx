@@ -17,7 +17,7 @@ const btnPrimary =
 const cardCls =
   "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4";
 
-export function LearnCenter({ onBack }: { onBack: () => void }) {
+export function LearnCenter({ onBack, onOpenStyle }: { onBack: () => void; onOpenStyle?: () => void }) {
   const queryClient = useQueryClient();
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
@@ -91,6 +91,7 @@ export function LearnCenter({ onBack }: { onBack: () => void }) {
           <span className="text-sm text-[var(--dim)]">
             学开源与教程，只读不运行代码，沉淀成技能
           </span>
+          {onOpenStyle ? <button type="button" aria-label="打开画风实验室" className={btn} onClick={onOpenStyle}>画风实验室</button> : null}
         </div>
         {notice ? (
           <p role="status" className="mt-4 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm leading-6">
@@ -101,10 +102,10 @@ export function LearnCenter({ onBack }: { onBack: () => void }) {
         {pendingUpgrade ? (
           <div role="alertdialog" aria-label="确认代码升级改动范围" className="mt-4 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm leading-6">
             <p><strong>确认改动范围：</strong>{pendingUpgrade.text}</p>
-            <p className="text-[var(--dim)]">只改九尾空间代码；不动项目、节点、技能、供应商与已存 Key、对话，改前改后计数对比。确认后派发 Muse 代理后台执行。</p>
+            <p className="text-[var(--dim)]">只改九尾空间代码；不动项目、节点、技能、供应商与已存 Key、对话，改前改后计数对比。确认后排队，Muse 接单后自动执行。</p>
             <div className="mt-2 flex gap-2">
               <button type="button" aria-label="确认并派发代码升级" className={btnPrimary} disabled={requestUpgrade.isPending}
-                onClick={() => { requestUpgrade.mutate(pendingUpgrade); setPendingUpgrade(null); }}>确认派发</button>
+                onClick={() => { requestUpgrade.mutate(pendingUpgrade); setPendingUpgrade(null); }}>确认排队</button>
               <button type="button" aria-label="取消代码升级" className={btn} onClick={() => setPendingUpgrade(null)}>取消</button>
             </div>
           </div>
@@ -304,7 +305,7 @@ export function LearnCenter({ onBack }: { onBack: () => void }) {
                 在空间内直接升级
               </button>
               <span className="text-xs text-[var(--dim)]">
-                空间内发起、Muse 代理后台改代码构建发布，你不用离开空间；进度见上方升级历史。
+                空间内发起排队，Muse 接单后自动改代码发布，你不用离开空间；进度见上方升级历史。
               </span>
             </div>
           </section>

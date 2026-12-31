@@ -505,3 +505,13 @@ export const jjUpgradeRequests = sqliteTable("jj_upgrade_requests", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
 });
+
+/* 画风实验室记录（2027-01-01）：A/B对比/一致性清单/复现测试/权利核查。 */
+export const jjStyleLabRecords = sqliteTable("jj_style_lab_records", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["ab", "consistency", "repro", "rights"] }).notNull().default("ab"),
+  title: text("title").notNull().default(""),
+  dataJson: text("data_json").notNull().default("{}"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+});

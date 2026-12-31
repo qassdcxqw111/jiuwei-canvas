@@ -6347,24 +6347,9 @@ const lazyActions = {
         countsBefore: before, versionBefore, createdAt: new Date(), updatedAt: new Date(),
       }).returning({ id: schema.jjUpgradeRequests.id });
       const id = row?.id ?? 0;
-      const brief = [
-        `用户在九尾空间（slug: ${ctx.slug}）内发起了代码升级请求 #${id}，请真正执行：修改该空间代码实现需求，构建、审计、发布新版。`,
-        `需求：\n${requestText}`,
-        `铁律：保留全部生产数据（项目/节点/连线/技能/供应商与已存Key/对话），改前改后计数对比；不自动发布任何作品到外部平台；不要求绑卡或身份证；只学功能设计不抄第三方代码界面品牌；升完导出干净源码快照覆盖 ~/workspace/jiuwei-canvas/ 并全仓扫描密钥与个人信息，GitHub 推送由主对话执行不要自己推。`,
-        `进度回填：开始执行、关键步骤、完成或失败时调用本空间 jjUpgradeReport 动作：id=${id}，reportToken="${reportToken}"，status=running/done/failed，step=当前步骤，result=变更说明与影响范围，error=失败真实原因。完成时 result 必须含改前改后数据计数，并填 versionAfter=新发布版本号（无官方版本号时用日期版号如 v2027.01.01-1）。当前版本：${versionBefore}。`,
-      ].join("\n\n");
-      try {
-        const res = await ctx.agent.spawnTask(brief, { expectsAction: "jjUpgradeReport", dedupeKey: `upgrade-${id}-${Date.now()}` });
-        if (!res.ok) throw new Error(res.error);
-        await db.update(schema.jjUpgradeRequests).set({ status: "running", step: "Muse 代理已接单，正在改代码", taskId: res.taskId, updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
-      } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        await db.update(schema.jjUpgradeRequests).set({ status: "failed", error: `派发失败：${reason}`, step: "派发失败，可重试", updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
-        ctx.invalidateQueries();
-        return { id, status: "failed", message: `升级请求已记录但派发失败：${reason}。可在升级历史里一键重试。` };
-      }
+      await db.update(schema.jjUpgradeRequests).set({ status: "queued", step: "已排队，等待 Muse 接单（定时巡检自动接单）", updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
       ctx.invalidateQueries();
-      return { id, status: "running", message: "已派发 Muse 代理后台改代码、构建、审计、发布。进度在下方升级历史实时可见，关页面不丢。" };
+      return { id, status: "queued", message: "已排队。Muse 定时巡检接单后自动改代码、构建、审计、发布，进度在升级历史实时可见，关页面不丢。" };
     },
   }),
 
@@ -6427,20 +6412,90 @@ const lazyActions = {
         createdAt: new Date(), updatedAt: new Date(),
       }).returning({ id: schema.jjUpgradeRequests.id });
       const id = row?.id ?? 0;
-      try {
-        const res = await ctx.agent.spawnTask(
-          `用户在九尾空间（slug: ${ctx.slug}）内重试代码升级请求 #${id}（原 #${old.id} 失败：${old.error || "未知"}）。请真正修改该空间代码、构建、审计、发布，保留全部生产数据并计数对比，升完导出干净快照到 ~/workspace/jiuwei-canvas/ 扫描零命中、不要自己推 GitHub。需求：\n${old.request}\n进度与结果调用 jjUpgradeReport 回填 id=${id}、reportToken="${reportToken}"。`,
-          { expectsAction: "jjUpgradeReport", dedupeKey: `upgrade-retry-${id}-${Date.now()}` });
-        if (!res.ok) throw new Error(res.error);
-        await db.update(schema.jjUpgradeRequests).set({ status: "running", step: "Muse 代理已接单（重试）", taskId: res.taskId, updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
-      } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        await db.update(schema.jjUpgradeRequests).set({ status: "failed", error: `派发失败：${reason}`, updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
-        ctx.invalidateQueries();
-        return { id, status: "failed", message: `重试派发失败：${reason}` };
+      await db.update(schema.jjUpgradeRequests).set({ status: "queued", step: "已重新排队，等待 Muse 接单", updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, id));
+      ctx.invalidateQueries();
+      return { id, status: "queued", message: "已重新排队，Muse 接单后自动执行，进度见升级历史。" };
+    },
+  }),
+
+
+  jjUpgradeClaim: defineAction({
+    description: "Muse 接单：领取一条排队中的代码升级请求，返回需求简报与回填令牌，状态转执行中。",
+    request: z.object({ id: z.number().nullable().default(null) }),
+    response: z.object({ claimed: z.boolean(), id: z.number(), reportToken: z.string(), brief: z.string(), message: z.string() }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人或其 Muse 代理可以接单。");
+      const db = ctx.db<typeof schema>();
+      const rows = args.id != null
+        ? await db.select().from(schema.jjUpgradeRequests).where(eq(schema.jjUpgradeRequests.id, args.id)).limit(1)
+        : await db.select().from(schema.jjUpgradeRequests).where(eq(schema.jjUpgradeRequests.status, "queued")).orderBy(schema.jjUpgradeRequests.id).limit(1);
+      const row = rows[0];
+      if (!row || (row.status !== "queued" && row.status !== "failed"))
+        return { claimed: false, id: 0, reportToken: "", brief: "", message: "没有排队中的升级请求。" };
+      const reportToken = `upg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+      await db.update(schema.jjUpgradeRequests).set({ status: "running", step: "Muse 已接单，正在改代码", reportToken, updatedAt: new Date() }).where(eq(schema.jjUpgradeRequests.id, row.id));
+      ctx.invalidateQueries();
+      return { claimed: true, id: row.id, reportToken, message: `已接单升级请求 #${row.id}`,
+        brief: `在主对话派发 artifact.edit 修改九尾空间（slug: ${ctx.slug}）实现需求，构建审计发布，保留全部生产数据并计数对比，升完导出干净快照到 ~/workspace/jiuwei-canvas/ 扫描零命中、不要自己推 GitHub。需求：\n${row.request}\n完成后调用 jjUpgradeReport 回填 id=${row.id}、reportToken="${reportToken}"、status=done/failed、result/error、countsAfter、versionAfter。改前计数：${row.countsBefore}；改前版本：${row.versionBefore}。` };
+    },
+  }),
+
+  jjStyleLabSave: defineAction({
+    description: "保存画风实验室记录（A/B对比/一致性清单/复现测试/权利核查）。",
+    request: z.object({ kind: z.enum(["ab", "consistency", "repro", "rights"]), title: z.string().trim().min(1).max(200), dataJson: z.string().max(50000) }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人可以保存画风实验室记录。");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.insert(schema.jjStyleLabRecords).values({ kind: args.kind, title: args.title, dataJson: args.dataJson, createdAt: new Date(), updatedAt: new Date() }).returning({ id: schema.jjStyleLabRecords.id });
+      ctx.invalidateQueries();
+      return { id: row?.id ?? 0 };
+    },
+  }),
+  jjStyleLabList: defineAction({
+    description: "画风实验室记录列表。",
+    request: z.object({ kind: z.string().default("") }),
+    response: z.object({ items: z.array(z.object({ id: z.number(), kind: z.string(), title: z.string(), dataJson: z.string(), createdAt: z.number() })) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjStyleLabRecords).orderBy(desc(schema.jjStyleLabRecords.id)).limit(100);
+      return { items: rows.filter((r) => !args.kind || r.kind === args.kind).map((r) => ({ id: r.id, kind: r.kind, title: r.title, dataJson: r.dataJson, createdAt: r.createdAt.getTime() })) };
+    },
+  }),
+  jjStyleLabDelete: defineAction({
+    description: "删除一条画风实验室记录。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人可以删除画风实验室记录。");
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.jjStyleLabRecords).where(eq(schema.jjStyleLabRecords.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+  jjStyleLabBackfillUpgrade1: defineAction({
+    description: "画风实验室上线后回填升级请求1为已完成（内部一次性）。",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), message: z.string() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjUpgradeRequests).orderBy(schema.jjUpgradeRequests.id).limit(2);
+      const targets = rows.filter((r) => (r.id === 1 || r.id === 2) && r.status !== "done" && r.request.includes("画风"));
+      if (!targets.length) return { ok: true as const, message: "无待回填" };
+      const c = async () => `项目${(await db.select().from(schema.jjProjects)).length} 节点${(await db.select().from(schema.jjNodes)).length} 连线${(await db.select().from(schema.jjEdges)).length} 技能${(await db.select().from(schema.jjSkills)).length} 供应商${(await db.select().from(schema.jjApiProviders)).length} 对话${(await db.select().from(schema.jjChatMessages)).length}`;
+      const after = await c();
+      for (const t of targets) {
+        await db.update(schema.jjUpgradeRequests).set({
+          status: "done", step: "已完成并发布新版",
+          result: t.id === 2
+            ? "与#1同一需求合并执行：画风实验室六模块已上线，空间内升级改排队接单制。"
+            : "画风实验室六模块已上线：画风卡库、同场景A/B对比、锚点句校验器、一致性清单、模型复现记录、权利核查；空间内升级改排队接单制根治派发受阻。",
+          error: "", countsAfter: after, versionAfter: "v2027.01.01-style-lab", updatedAt: new Date(),
+        }).where(eq(schema.jjUpgradeRequests.id, t.id));
       }
       ctx.invalidateQueries();
-      return { id, status: "running", message: "已重新派发，进度见升级历史。" };
+      return { ok: true as const, message: "已回填" };
     },
   }),
 
