@@ -176,6 +176,10 @@ const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
     body: "生成成功后，点开节点的编辑面板，里面会一直显示「生成用时 X 秒」，这就是本次生成实际花了多少秒，从点生成到结果回来一共用了多久。这个数字会一直留着，关掉面板、以后再打开也还在，方便你知道每次生成大概要等多久。",
   },
   {
+    heading: "四层治理：画风基底 / 参考上限 / 泳道链路 / 避坑改镜（自主调动）",
+    body: "针对半写实糊脸、资产全量连线蜘蛛网、移动端满屏乱线：①画风基底默认风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），半写实电影CG只留远景背影剪影空镜，全剧统一色温；懒人模式选写实真人感/赛博会有风险提示，近景自动风格化。②每镜参考上限角色1-2+场景1+道具1（总量≤4），生成时超限与未过体检（失败/驳回/语义识别不合格）的参考自动跳过并在节点说明点名；自动质检新增语义识别（主体一眼可认、无颗粒碎屑）与光影色温两项。③画布连线默认「连线·链路」：跨镜资产线隐藏，只显选中节点的上下游链路（没选中只留分镜图→视频短链），点按钮循环全部/关；分镜表新增泳道视图逐镜一行（资产标签→分镜图→视频→配音），手机打开多镜项目默认先看泳道，底部工具条改单行横滑。④体检新增参考超限、资产未过体检连下游、多人暗光近景、半写实基底、空视频全量挂线五类检查，面板里「自动修复」一键参考瘦身连线+避坑改镜+画风基底条款；懒人托管与对话会自主调动这套（开工先风险修复、资产先行、体检红点清零才生成视频），不用逐个点。",
+  },
+  {
     heading: "搜索跳转、小地图、分镜表、体检与拆网格/截帧/尾帧续接",
     body: "画布左下角有三个常驻按键：「搜索」打开命令面板（也可以按 Ctrl+K 或 Cmd+K），输入节点标题、文本或类型，回车或点一下就定位并选中那个节点，面板里也能直接新建节点、全图适配、打开分镜表和体检。右下角是小地图，显示全部节点分布和当前视口框，点或拖动小地图就能移动视口，旁边的「全图适配」把全部节点收进一屏，小地图可以收起。左下角「分镜表」按连线顺序把图片、视频、文本、音频节点列成表（序号、类型、标题、提示词摘要、状态、缩略图），点一行跳回画布节点，还能导出 CSV 和 Markdown 文件。「体检」在生成前帮你查一遍：缺提示词、@ 引用了已删除的节点、参考图超过 5 张、台词按约 4 字/秒超过 15 秒、失败状态未处理、外部通道没配好却有节点依赖它，每条问题点一下就定位到节点，没问题会显示体检通过。选中一张生成出来的图片，节点上方会出现「拆网格」，选 2×2 或 3×3 就把九宫格分镜拆成单镜图片节点排在右侧（上传图片的「宫格切图」照旧）。选中视频节点，上方有「截帧为图片节点」（取当前播放帧）和「尾帧续接」（取尾帧建图片节点，再自动建一个已连线、预填好续接提示词的图生视频节点，补清续接内容就能生成下一镜）。",
   },
@@ -5002,14 +5006,75 @@ function preflightIssues(
         }
       }
     }
-    /* 参考图过多：连进来的图片超过 5 张，多数模型吃不下。 */
+    /* 参考污染：每镜参考上限 角色≤2+场景1+道具1（总量≤4），
+       超了权重打架、脸和风格被不同参考拉扯。 */
     const refImgs = ins.filter((m) => m.kind === "image" && m.mediaUrl);
-    if (refImgs.length > 5) {
+    if ((n.kind === "image" || n.kind === "video") && refImgs.length > 4) {
       issues.push({
         nodeId: n.id,
         level: "warn",
-        text: `「${label}」连了 ${refImgs.length} 张参考图，超过 5 张多数模型用不全，建议只留最关键的几张`,
+        kind: "ref-overload",
+        label,
+        cause: "单镜参考超限（参考污染）：只留必要角色1-2+场景1+道具1，点下方自动修复可一键瘦身连线",
+        text: `「${label}」连了 ${refImgs.length} 张参考图，超过单镜上限 4 张（角色≤2+场景1+道具1），参考污染会让脸和风格不稳`,
       });
+    }
+    /* 资产未过体检却连着下游：语义不清/失败/被驳回/质检不合格
+       的资产注入下游就是噪声。生成时已自动跳过，但连线还在。 */
+    const nst = parseSettings(n);
+    const isAssetNode = nst["lazyRole"] === "asset" || n.title.trim().startsWith("资产·") || Boolean(nst["assetType"]);
+    if (isAssetNode && (n.status === "error" || nst["reviewStatus"] === "rejected" || nst["qcOk"] === "0")) {
+      const downstream = (linked.get(n.id) ?? []).length;
+      if (downstream > 0) {
+        issues.push({
+          nodeId: n.id,
+          level: "error",
+          kind: "bad-asset",
+          label,
+          cause: "资产未过体检（失败/被驳回/语义识别或质检不合格）却连着下游，生成时已自动跳过；先重做资产并审核通过再连下游",
+          text: `「${label}」未过体检（失败/被驳回/质检不合格）却连着 ${downstream} 个下游节点，语义不清会污染分镜`,
+        });
+      }
+    }
+    /* 多人暗光近景：AI 最弱区，易糊脸融合。 */
+    if (n.kind === "image" || n.kind === "video") {
+      const hay = `${n.title} ${nst["shotSize"] ?? ""} ${n.prompt}`;
+      if (/近景|特写/.test(hay) && /夜|暗|地下|霓虹/.test(hay) &&
+        !n.prompt.includes("【避坑改镜】") &&
+        (refImgs.length >= 3 || /多人|两人|三人|众人|双人/.test(hay))) {
+        issues.push({
+          nodeId: n.id,
+          level: "warn",
+          kind: "risky-shot",
+          label,
+          cause: "多人暗光近景（AI最弱区，易糊脸融合）：拆正反打+反应镜，或改中景/过肩/剪影/遮挡借位，点下方自动修复可一键改镜",
+          text: `「${label}」是多人+暗光+近景，正踩 AI 最弱区，脸容易糊/融合`,
+        });
+      }
+      /* 半写实画风基底：最易崩的恐怖谷区间。 */
+      if (/半写实|真人比例|电影CG|强景深|写实摄影|照片级|photoreal/i.test(n.prompt) &&
+        !/远景|空镜|背影|剪影/.test(hay) &&
+        !n.prompt.includes("【画风基底】") && !n.prompt.includes("风格化漫画基底")) {
+        issues.push({
+          nodeId: n.id,
+          level: "warn",
+          kind: "semi-real",
+          label,
+          cause: "半写实电影CG画风基底（最易崩的恐怖谷区间）：改风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），写实只留远景背影剪影空镜，统一色温；点下方自动修复可一键追加基底条款",
+          text: `「${label}」提示词是半写实电影CG基底，脸/手/多人同框最容易崩`,
+        });
+      }
+      /* 空视频节点先全量铺线：还没生成就挂一堆资产。 */
+      if (n.kind === "video" && !n.mediaUrl && refImgs.length >= 3) {
+        issues.push({
+          nodeId: n.id,
+          level: "warn",
+          kind: "empty-video-wired",
+          label,
+          cause: "空视频节点已全量挂载资产连线：先定版分镜图、体检红点清零再生成视频，参考只留本镜必要的",
+          text: `「${label}」还没有视频却已挂 ${refImgs.length} 张资产参考，先全量建图再逐镜挂载会放大异常`,
+        });
+      }
     }
     /* 台词过长：音频节点自己的台词、与音频节点相连的文本（要念
      * 的稿子），按约 4 字/秒估算超过 15 秒（60 字）提示拆分。
@@ -6389,19 +6454,61 @@ function CommandPalette({
 
 function StoryboardPanel({
   rows,
+  edges,
   projectName,
   onPick,
   onClose,
   onEnqueue,
+  initialView,
 }: {
   rows: StoryRow[];
+  edges?: EdgeT[];
   projectName: string;
   onPick: (n: NodeT) => void;
   onClose: () => void;
   onEnqueue?: (ids: number[]) => void;
+  initialView?: "swim" | "storyboard" | "node";
 }) {
   const [picked, setPicked] = useState<number[]>([]);
-  const [viewMode, setViewMode] = useState<"storyboard" | "node">("storyboard");
+  const [viewMode, setViewMode] = useState<"swim" | "storyboard" | "node">(initialView ?? "swim");
+  /* 泳道（2027-01-01 信息架构）：逐镜一行「资产标签 → 分镜图 →
+     视频 → 配音」，资产与分镜解耦成标签引用，不铺满屏实线；
+     点任意一格跳回画布该节点（画布连线默认只显当前链路）。 */
+  const swim = (() => {
+    const byId = new Map(rows.map((r) => [r.node.id, r.node]));
+    const shotKeyOf = (n: NodeT): string | null => {
+      const st = parseSettings(n);
+      if (st["shot"]) return `ep${st["lazyEpisode"] ?? ""}-shot${st["shot"]}`;
+      const m = n.title.match(/第(\d+)集镜(\d+)|镜(\d+)/);
+      if (m) return `ep${m[1] ?? ""}-shot${m[2] ?? m[3] ?? ""}`;
+      return null;
+    };
+    const lanes = new Map<string, { key: string; label: string; image?: NodeT; video?: NodeT; audio?: NodeT; assets: NodeT[] }>();
+    const loose: NodeT[] = [];
+    for (const r of rows) {
+      const n = r.node;
+      const st = parseSettings(n);
+      const role = st["lazyRole"] ?? "";
+      const key = shotKeyOf(n);
+      if (!key || role === "asset" || n.title.trim().startsWith("资产·")) { loose.push(n); continue; }
+      const lane = lanes.get(key) ?? { key, label: key.replace(/^ep(\d+)-shot(\d+)$/, "第$1集镜$2").replace(/^-shot/, "镜"), assets: [] };
+      if (n.kind === "image" && !lane.image) lane.image = n;
+      else if (n.kind === "video" && !lane.video) lane.video = n;
+      else if (n.kind === "audio" && !lane.audio) lane.audio = n;
+      else loose.push(n);
+      lanes.set(key, lane);
+    }
+    for (const lane of lanes.values()) {
+      const target = lane.image ?? lane.video;
+      if (!target) continue;
+      lane.assets = (edges ?? [])
+        .filter((e) => e.toNodeId === target.id)
+        .map((e) => byId.get(e.fromNodeId))
+        .filter((n): n is NodeT => Boolean(n) && n!.kind === "image" &&
+          (parseSettings(n!)["lazyRole"] === "asset" || n!.title.trim().startsWith("资产·") || Boolean(parseSettings(n!)["assetType"])));
+    }
+    return { lanes: [...lanes.values()], loose };
+  })();
   return (
     <div
       className="fixed inset-0 z-[70] grid place-items-center bg-black/50 px-3 py-4"
@@ -6415,10 +6522,15 @@ function StoryboardPanel({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
-          <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text)]">
+          <h2 className="min-w-0 basis-full truncate text-sm font-semibold text-[var(--text)] sm:flex-1 sm:basis-auto">
             分镜表{projectName ? ` · ${projectName}` : ""}（{rows.length} 个节点）
           </h2>
-          <div className="flex rounded-full border border-[var(--border)] p-0.5" role="group" aria-label="Storyboard与Node视图切换">
+          <div className="flex rounded-full border border-[var(--border)] p-0.5" role="group" aria-label="泳道与分镜表与Node视图切换">
+            <button type="button" aria-label="泳道视图：逐镜资产到分镜图到视频" aria-pressed={viewMode === "swim"}
+              onClick={() => setViewMode("swim")}
+              className={`rounded-full px-2.5 py-1 text-xs ${viewMode === "swim" ? "bg-[var(--accent)] font-semibold text-[#10222a]" : "text-[var(--dim)]"}`}>
+              泳道
+            </button>
             <button type="button" aria-label="Storyboard分镜视图" aria-pressed={viewMode === "storyboard"}
               onClick={() => setViewMode("storyboard")}
               className={`rounded-full px-2.5 py-1 text-xs ${viewMode === "storyboard" ? "bg-[var(--accent)] font-semibold text-[#10222a]" : "text-[var(--dim)]"}`}>
@@ -6467,13 +6579,75 @@ function StoryboardPanel({
           </button>
         </div>
         <p className="px-4 pt-2 text-[11px] text-[var(--dim)]">
-          按连线顺序（上游在前）排列，点任意一行跳回画布对应节点；导出的文件与这张表一致。
+          {viewMode === "swim"
+            ? "泳道：逐镜一行，资产是标签引用（不铺连线），点任意一格跳回画布该镜链路；手机默认看这个，不看蜘蛛网。"
+            : "按连线顺序（上游在前）排列，点任意一行跳回画布对应节点；导出的文件与这张表一致。"}
         </p>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           {rows.length === 0 ? (
             <p className="px-3 py-6 text-sm text-[var(--dim)]">
               这个项目还没有图片、视频、文本或音频节点，先在画布上建几个节点再来看分镜表。
             </p>
+          ) : viewMode === "swim" ? (
+            <div className="space-y-2 px-2 py-1">
+              {swim.loose.length > 0 ? (
+                <div className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-2">
+                  <p className="text-[11px] font-medium text-[var(--dim)]">资产库 / 其他节点（标签引用，与分镜解耦，不铺线）</p>
+                  <div className="mt-1.5 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+                    {swim.loose.slice(0, 60).map((n) => (
+                      <button key={n.id} type="button" aria-label={`定位到节点 ${nodeLabel(n)}`}
+                        onClick={() => onPick(n)}
+                        className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)] hover:bg-[var(--surface-alt)]">
+                        {KIND_LABEL[n.kind]}·{nodeLabel(n)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {swim.lanes.length === 0 ? (
+                <p className="px-3 py-6 text-sm text-[var(--dim)]">还没有带镜号的分镜节点（标题含「第N集镜M」或懒人分镜），先切到分镜表看全部节点。</p>
+              ) : swim.lanes.map((lane) => (
+                <div key={lane.key} className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-2">
+                  <p className="text-xs font-semibold text-[var(--text)]">{lane.label}
+                    <span className="ml-2 font-normal text-[var(--dim)]">
+                      {lane.image ? (lane.image.mediaUrl ? "分镜图✓" : "分镜图待生成") : "无分镜图"} · {lane.video ? (lane.video.mediaUrl ? "视频✓" : "视频待生成") : "无视频"} · {lane.audio ? (lane.audio.mediaUrl ? "配音✓" : "配音待生成") : "无配音"}
+                    </span>
+                  </p>
+                  <div className="mt-2 flex items-stretch gap-2 overflow-x-auto pb-1">
+                    <div className="flex w-[76px] shrink-0 flex-col gap-1 sm:w-28">
+                      <span className="text-[10px] text-[var(--dim)]">资产（≤4）</span>
+                      {lane.assets.length ? lane.assets.map((a) => (
+                        <button key={a.id} type="button" aria-label={`定位到资产 ${nodeLabel(a)}`}
+                          onClick={() => onPick(a)}
+                          className="truncate rounded-full border border-[var(--border)] px-2 py-0.5 text-left text-[11px] text-[var(--text)] hover:bg-[var(--surface-alt)]">
+                          {nodeLabel(a).replace(/^资产·/, "")}
+                        </button>
+                      )) : <span className="text-[11px] text-[var(--dim)]">未挂资产</span>}
+                    </div>
+                    <span aria-hidden="true" className="self-center text-[var(--dim)]">→</span>
+                    {([["分镜图", lane.image], ["视频", lane.video], ["配音", lane.audio]] as const).map(([label, n]) => (
+                      <div key={label} className="flex w-[76px] shrink-0 flex-col gap-1 sm:w-28">
+                        <span className="text-[10px] text-[var(--dim)]">{label}</span>
+                        {n ? (
+                          <button type="button" aria-label={`定位到${lane.label}${label} ${nodeLabel(n)}`}
+                            onClick={() => onPick(n)}
+                            className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] text-left">
+                            {n.kind === "image" && n.mediaUrl ? (
+                              <MediaImg url={n.mediaUrl} alt={`${nodeLabel(n)} 缩略图`} className="h-16 w-full object-cover" />
+                            ) : n.kind === "video" && n.mediaUrl ? (
+                              <MediaVideo url={n.mediaUrl} muted playsInline preload="metadata" aria-label={`${nodeLabel(n)} 缩略图`} className="h-16 w-full object-cover" />
+                            ) : (
+                              <span className="grid h-16 place-items-center px-1 text-center text-[11px] text-[var(--dim)]">{storyStatusLabel(n)}</span>
+                            )}
+                            <span className="block truncate px-1.5 py-1 text-[11px] text-[var(--text)]">{nodeLabel(n)}</span>
+                          </button>
+                        ) : <span className="grid h-16 place-items-center rounded-[var(--radius)] border border-dashed border-[var(--border)] text-[11px] text-[var(--dim)]">无</span>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           ) : viewMode === "node" ? (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
               {rows.map((r) => (
@@ -6608,11 +6782,15 @@ function PreflightPanel({
   onPick,
   onClose,
   onRetryFailedImages,
+  onAutoFix,
 }: {
   issues: PreflightIssue[];
   nodeCount: number;
   onPick: (nodeId: number) => void;
   onClose: () => void;
+  /* 四层治理一键修复：参考瘦身连线+避坑改镜+画风基底条款，
+     返回结果说明。 */
+  onAutoFix?: () => Promise<string>;
   /* 失败图片一键重试：逐个生成、逐个成功逐个清失败状态，
      体检计数随节点状态实时减少。返回成功/失败数。 */
   onRetryFailedImages?: (
@@ -6714,8 +6892,28 @@ function PreflightPanel({
               <p className="px-1 pb-2 text-[11px] text-[var(--dim)]">
                 同类问题已合并成组。点节点名定位；失败图片可一键换免费通道批量重试，成功一个清一个，计数实时减少。
               </p>
+              {onAutoFix ? (
+                <div className="px-1 pb-2">
+                  <button
+                    type="button"
+                    aria-label="自动修复：参考瘦身连线、多人暗光近景改镜、半写实改风格化基底"
+                    disabled={retrying !== ""}
+                    onClick={() => {
+                      setRetrying("autofix");
+                      setRetryNote("自动修复中：参考瘦身（角色≤2+场景1+道具1）+避坑改镜+画风基底…");
+                      void onAutoFix()
+                        .then((msg) => setRetryNote(msg))
+                        .catch((e: unknown) => setRetryNote(`自动修复失败：${e instanceof Error ? e.message : String(e)}`))
+                        .finally(() => setRetrying(""));
+                    }}
+                    className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                  >
+                    {retrying === "autofix" ? "修复中…" : "自动修复（参考瘦身/避坑改镜/画风基底）"}
+                  </button>
+                </div>
+              ) : null}
               {retryNote ? (
-                <p role="status" className="px-1 pb-2 text-sm text-[var(--text)]">
+                <p role="status" className="whitespace-pre-line px-1 pb-2 text-sm text-[var(--text)]">
                   {retryNote}
                 </p>
               ) : null}
@@ -7067,7 +7265,13 @@ function Canvas({
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [assetsOpen, setAssetsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [edgesVisible, setEdgesVisible] = useState(true);
+  /* 连线三档（2027-01-01 四层治理·信息架构）：默认「链路」——
+     跨镜/资产全量连线默认隐藏，只显示当前选中节点的上下游链路；
+     没选中时只留分镜图→视频、配音→视频的本镜短链，不铺蜘蛛网。
+     点按钮循环 链路→全部→关。 */
+  const [edgeMode, setEdgeMode] = useState<"focus" | "all" | "off">("focus");
+  const cycleEdgeMode = () =>
+    setEdgeMode((m) => (m === "focus" ? "all" : m === "all" ? "off" : "focus"));
   const [flowAnim, setFlowAnim] = useState(false);
   const [confirmTidy, setConfirmTidy] = useState(false);
   const [undoMoves, setUndoMoves] = useState<{
@@ -7548,6 +7752,24 @@ function Canvas({
     }
     return out;
   };
+  /* 参考污染治理：每镜只挂必要参考（角色≤2+场景1+道具1，总量≤4），
+     失败/被驳回的资产不连下游（语义不清注入噪声）。 */
+  const capRefs = (node: NodeT): NodeT[] => {
+    const caps: Record<string, number> = { character: 2, scene: 1, prop: 1 };
+    const used: Record<string, number> = {};
+    return edges
+      .filter((e) => e.toNodeId === node.id)
+      .map((e) => nodes.find((n) => n.id === e.fromNodeId))
+      .filter((n): n is NodeT => !!n && n.kind === "image" && !!n.mediaUrl && n.status !== "error"
+        && parseSettings(n)["reviewStatus"] !== "rejected"
+        && parseSettings(n)["qcOk"] !== "0")
+      .filter((n) => {
+        const t = parseSettings(n)["assetType"] ?? "character";
+        used[t] = (used[t] ?? 0) + 1;
+        return (used[t] ?? 0) <= (caps[t] ?? 2);
+      })
+      .slice(0, 4);
+  };
   const generate = useMutation({
     mutationFn: async (node: NodeT) => {
       if (node.kind === "audio") {
@@ -7566,13 +7788,7 @@ function Canvas({
         const s = parseSettings(node);
         const refImages: { dataBase64: string; mimeType: string }[] = [];
         if ((s["model"] ?? "") === "外部模型") {
-          const ups = edges
-            .filter((e) => e.toNodeId === node.id)
-            .map((e) => nodes.find((n) => n.id === e.fromNodeId))
-            .filter(
-              (n): n is NodeT => !!n && n.kind === "image" && !!n.mediaUrl,
-            )
-            .slice(0, 4);
+          const ups = capRefs(node);
           for (const up of ups) {
             const url = up.mediaUrl;
             if (!url) continue;
@@ -7605,13 +7821,7 @@ function Canvas({
         const s = parseSettings(node);
         const refImages: { dataBase64: string; mimeType: string }[] = [];
         if ((s["model"] ?? "") === "外部模型") {
-          const ups = edges
-            .filter((e) => e.toNodeId === node.id)
-            .map((e) => nodes.find((n) => n.id === e.fromNodeId))
-            .filter(
-              (n): n is NodeT => !!n && n.kind === "image" && !!n.mediaUrl,
-            )
-            .slice(0, 5);
+          const ups = capRefs(node);
           for (const up of ups) {
             const url = up.mediaUrl;
             if (!url) continue;
@@ -9193,9 +9403,9 @@ function Canvas({
       run: () => setHelpOpen(true),
     },
     {
-      label: edgesVisible ? "隐藏连线" : "显示连线",
+      label: edgeMode === "focus" ? "连线：显示全部" : edgeMode === "all" ? "连线：隐藏" : "连线：只显当前链路",
       hint: "连线按来源类型分色，图例在画布下方",
-      run: () => setEdgesVisible((v) => !v),
+      run: cycleEdgeMode,
     },
     {
       label: "重置视图",
@@ -9327,6 +9537,23 @@ function Canvas({
   };
 
   const storyRows = storyboardRows(nodes, edges);
+  /* 手机默认泳道（2027-01-01 信息架构）：窄屏打开带多镜分镜的
+     项目，先看逐镜泳道而不是满屏连线蜘蛛网；每个项目每会话只
+     自动开一次，关掉后不反复弹。 */
+  const swimAutoRef = useRef(false);
+  useEffect(() => {
+    if (swimAutoRef.current || nodes.length === 0) return;
+    if (typeof window === "undefined" || window.innerWidth >= 768) return;
+    const shots = nodes.filter((n) => parseSettings(n)["lazyRole"] === "shot-image" || /第\d+集镜\d+分镜图/.test(n.title));
+    if (shots.length < 4) return;
+    swimAutoRef.current = true;
+    try {
+      const k = `jiuwei.swimSeen.${projectId}`;
+      if (sessionStorage.getItem(k)) return;
+      sessionStorage.setItem(k, "1");
+    } catch { /* 存不了就照常开一次 */ }
+    setToolPanel("storyboard");
+  }, [nodes, projectId]);
   const healthIssues = preflightIssues(
     nodes,
     edges,
@@ -9601,7 +9828,7 @@ function Canvas({
       {/* 第一批开源借鉴升级的常驻入口（2026-12-31）：左下角三键
           不依赖折叠工具栏，手机上也点得到；小地图在右下角可
           折叠，收起后留一个小键重新打开。都不遮顶部工具栏。 */}
-      <div className="absolute bottom-3 left-3 z-40 flex max-w-[calc(100vw-170px)] flex-wrap gap-1.5">
+      <div className="absolute bottom-3 left-3 right-3 z-40 flex gap-1.5 overflow-x-auto pb-1 [-webkit-overflow-scrolling:touch] sm:right-auto sm:max-w-[calc(100vw-170px)] sm:flex-wrap sm:overflow-visible [&>button]:shrink-0">
         <button
           type="button"
           aria-label="打开命令面板搜索节点（快捷键 Ctrl 或 Cmd 加 K）"
@@ -9702,12 +9929,12 @@ function Canvas({
         </button>
         <button
           type="button"
-          aria-label={edgesVisible ? "隐藏连线" : "显示连线（按来源类型分色）"}
-          aria-pressed={edgesVisible}
-          onClick={() => setEdgesVisible((v) => !v)}
+          aria-label={edgeMode === "focus" ? "连线模式：当前只显选中节点链路，点一下显示全部连线" : edgeMode === "all" ? "连线模式：显示全部，点一下隐藏连线" : "连线模式：已隐藏，点一下只显当前链路"}
+          aria-pressed={edgeMode !== "off"}
+          onClick={cycleEdgeMode}
           className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
         >
-          {edgesVisible ? "连线开" : "连线关"}
+          {edgeMode === "focus" ? "连线·链路" : edgeMode === "all" ? "连线·全部" : "连线关"}
         </button>
         <button
           type="button"
@@ -9719,7 +9946,7 @@ function Canvas({
         </button>
       </div>
       {/* 连线图例 + 选中节点上下游计数 + 选中连线信息 */}
-      {edgesVisible ? (
+      {edgeMode !== "off" ? (
         <div className="pointer-events-none absolute bottom-16 right-3 z-30 hidden flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/90 px-2.5 py-1.5 text-[10px] text-[var(--dim)] sm:flex">
           {(Object.keys(KIND_LABEL) as Kind[]).map((k) => (
             <span key={k} className="flex items-center gap-1">
@@ -10159,6 +10386,7 @@ function Canvas({
       {toolPanel === "storyboard" ? (
         <StoryboardPanel
           rows={storyRows}
+          edges={edges}
           projectName={data?.project.name ?? ""}
           onPick={jumpToNode}
           onClose={() => setToolPanel(null)}
@@ -10177,6 +10405,11 @@ function Canvas({
             if (n) jumpToNode(n);
           }}
           onClose={() => setToolPanel(null)}
+          onAutoFix={async () => {
+            const r = await api.jjCanvasRiskFix({ projectId });
+            invalidate();
+            return r.fixed.length ? `${r.message}\n${r.fixed.join("\n")}` : r.message;
+          }}
           onRetryFailedImages={async (ids, onProgress) => {
             /* 逐个重试、逐个刷新：服务端成功即 status=done 且
                错误备注被成功备注覆盖，体检计数/角标实时减少，
@@ -10393,7 +10626,18 @@ function Canvas({
           }}
           aria-hidden
         >
-            {edgesVisible && edges.map((edge) => {
+            {edges.filter((edge) => {
+              if (edgeMode === "all") return true;
+              if (edge.id === selectedEdgeId) return true;
+              if (edgeMode === "off") return false;
+              /* focus：选中节点只显其上下游链路；没选中只留本镜
+                 短链（分镜图→视频、配音→视频），资产跨镜线隐藏。 */
+              if (selectedId != null) return inChain(edge.fromNodeId) && inChain(edge.toNodeId);
+              const f = nodeById.get(edge.fromNodeId);
+              const t = nodeById.get(edge.toNodeId);
+              return Boolean(f && t && t.kind === "video" && (f.kind === "image" || f.kind === "audio") &&
+                parseSettings(f)["lazyRole"] !== "asset" && !f.title.trim().startsWith("资产·"));
+            }).map((edge) => {
               const from = nodeById.get(edge.fromNodeId);
               const to = nodeById.get(edge.toNodeId);
               if (!from || !to) return null;

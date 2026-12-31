@@ -803,9 +803,35 @@ async function referenceChecklist(
   const lines: string[] = [];
   const missing: string[] = [];
   let n = 0;
+  /* 参考污染中央门禁（2027-01-01 四层治理）：图片/视频参考每镜
+     上限 角色≤2 + 场景≤1 + 道具≤1、总量≤4；失败/被驳回/质检
+     不合格（含资产语义识别不过）的参考不连下游——语义不清的
+     资产图注入生成只会变成噪声。跳过的如实记进 missing，
+     生成说明里会点名，不静默。文本/导演台参考不受此限。 */
+  const refCaps: Record<string, number> = { character: 2, scene: 1, prop: 1 };
+  const refUsed: Record<string, number> = {};
+  let mediaRefs = 0;
   for (const up of ups) {
-    n += 1;
     const label = up.title.trim() || `节点 ${up.id}`;
+    if (up.kind === "image" || up.kind === "video") {
+      const us = parseSettings(up);
+      if (
+        up.status === "error" ||
+        us["reviewStatus"] === "rejected" ||
+        us["qcOk"] === "0"
+      ) {
+        missing.push(`${label}（未过体检，已跳过防参考污染）`);
+        continue;
+      }
+      const t = us["assetType"] ?? "character";
+      refUsed[t] = (refUsed[t] ?? 0) + 1;
+      mediaRefs += 1;
+      if ((refUsed[t] ?? 0) > (refCaps[t] ?? 2) || mediaRefs > 4) {
+        missing.push(`${label}（超单镜参考上限 角色≤2+场景1+道具1，已跳过）`);
+        continue;
+      }
+    }
+    n += 1;
     if (up.kind === "text" || up.kind === "search") {
       const body = up.content.trim() || up.prompt.trim();
       lines.push(
@@ -5314,6 +5340,10 @@ async function lazyTextStage(
       "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
       "资产要能跨集复用：角色写清面部、发型、五官、体型、服装、标志物、负面词和音色；场景写固定布局与光线；道具写形状材质与标志。",
       "分镜每镜写景别、运镜、动作、台词、旁白、时长、涉及资产名、出图提示词、视频提示词。视频提示词写清动作受力、镜头跟随和承接上一镜，不写隔空比划。",
+      "画风基底铁律：风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），禁止半写实电影CG、真人比例、强景深、恐怖谷糊脸；全剧统一色温与光源方向（同一套冷暖与主光），不逐镜跳橙蓝/粉青/紫白色温；写实感只许远景、背影、剪影、局部、空镜。",
+      "资产语义锚定：每个资产描述必须让生成图一眼可识别——主体单一居中、轮廓完整、标志特征放大写清、纯色或简洁背景、无颗粒噪点无碎屑感；道具写清形状/材质/大小参照，禁止只写氛围词。",
+      "参考上限：每镜涉及资产名最多 4 个——必要角色 1-2 个 + 场景 1 个 + 关键道具 1 个，多余人物用台词/画外音交代，不全量挂载防参考污染。",
+      "分镜避坑：多人同框不用暗光近景侧脸（AI最弱区）；多人改中景/过肩/剪影，对话拆正反打+反应镜，敏感脸用侧脸/背影/遮挡/远景借位；近景只给单人且光线充足。",
     ]
       .filter(Boolean)
       .join("\n\n"),
@@ -5488,7 +5518,7 @@ async function lazyTextStage(
     const assetNode = await lazyUpsertNode(db, run, `asset-${asset.type}-${asset.name}`, {
       kind: "image",
       title: `资产·${asset.name}`,
-      prompt: `${config.style}，${asset.description}。统一画风，主体完整清晰，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}。画面无文字、无字幕、无水印、无 logo。`,
+      prompt: `${config.style}风格化漫画基底（非半写实电影CG、非真人比例），${asset.description}。资产语义锚定：主体单一居中、轮廓完整、一眼可识别、标志特征清晰、简洁纯色背景、无颗粒噪点无碎屑。统一画风与色温光影，主体完整清晰，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}、半写实、恐怖谷、糊脸、融化五官。画面无文字、无字幕、无水印、无 logo。`,
       content: asset.description,
       x: baseX + 1520,
       y: epY + i * 250,
@@ -5567,7 +5597,7 @@ async function lazyTextStage(
       {
         kind: "image",
         title: `第${ep}集镜${shot.number}分镜图·${shot.scene.slice(0, 18)}`,
-        prompt: `${config.style}，${shot.imagePrompt}。景别：${shot.shotSize}；运镜参考：${shot.camera}。提示词强度 ${config.promptStrength}。避免：${config.negative}。画面无文字、无字幕、无水印、无 logo。`,
+        prompt: `${config.style === "写实真人感" ? "写实只用于远景/背影/剪影/局部/空镜，人物近景仍风格化处理（脸型嘴型不夸张、非恐怖谷糊脸）" : `${config.style}风格化漫画基底（非半写实电影CG、非真人比例、非强景深）`}，${shot.imagePrompt}。景别：${shot.shotSize}；运镜参考：${shot.camera}。全剧统一色温与光源方向，不逐镜跳色温。提示词强度 ${config.promptStrength}。避免：${config.negative}、半写实、恐怖谷、糊脸、多人脸融合。画面无文字、无字幕、无水印、无 logo。`,
         content: `${shot.action}\n台词：${shot.dialogue}\n旁白：${shot.narration}`,
         x: baseX + 2280,
         y,
@@ -5604,7 +5634,7 @@ async function lazyTextStage(
       {
         kind: "video",
         title: `第${ep}集镜${shot.number}视频·${shot.scene.slice(0, 18)}`,
-        prompt: `${config.style}，${shot.videoPrompt}。景别：${shot.shotSize}；运镜：${shot.camera}；时长约 ${shot.durationSec} 秒。承接上一镜结尾姿态与场景状态。画面无文字、无字幕、无水印、无 logo。`,
+        prompt: `${config.style}风格化漫画基底（非半写实电影CG），${shot.videoPrompt}。景别：${shot.shotSize}；运镜：${shot.camera}；时长约 ${shot.durationSec} 秒。承接上一镜结尾姿态与场景状态，统一色温光影。画面无文字、无字幕、无水印、无 logo。`,
         content: shot.action,
         x: baseX + 2660,
         y,
@@ -5664,16 +5694,21 @@ async function lazyTextStage(
     await lazyEnsureEdge(db, run.projectId, shotImage.id, shotVideo.id);
     await lazyEnsureEdge(db, run.projectId, shotAudio.id, shotVideo.id);
     await lazyEnsureEdge(db, run.projectId, shotVideo.id, finalNode.id);
-    for (const name of shot.assetNames) {
-      const assetNode = assetNodes.get(name);
-      if (assetNode) {
-        await lazyEnsureEdge(db, run.projectId, assetNode.id, shotImage.id);
-        await lazyEnsureEdge(db, run.projectId, assetNode.id, shotVideo.id);
-      }
-      const packNode = packNodes.get(name);
-      if (packNode) {
-        await lazyEnsureEdge(db, run.projectId, packNode.id, shotImage.id);
-        await lazyEnsureEdge(db, run.projectId, packNode.id, shotVideo.id);
+    /* 参考污染治理（2027-01-01）：每镜只挂必要参考——角色≤2 +
+       场景≤1 + 道具≤1（总量≤4），且只连到分镜图（视频经分镜图
+       承接，不再资产全量连视频铺蜘蛛网）。 */
+    {
+      const typeOf = new Map(result.assets.map((a) => [a.name, a.type]));
+      const caps: Record<string, number> = { character: 2, scene: 1, prop: 1 };
+      const used: Record<string, number> = {};
+      for (const name of shot.assetNames) {
+        const t = typeOf.get(name) ?? "prop";
+        used[t] = (used[t] ?? 0) + 1;
+        if ((used[t] ?? 0) > (caps[t] ?? 1)) continue;
+        const assetNode = assetNodes.get(name);
+        if (assetNode) await lazyEnsureEdge(db, run.projectId, assetNode.id, shotImage.id);
+        const packNode = packNodes.get(name);
+        if (packNode) await lazyEnsureEdge(db, run.projectId, packNode.id, shotImage.id);
       }
     }
     const subtitle = voiceText || shot.action;
@@ -5827,6 +5862,7 @@ async function lazySpawnAgent(
     "开始前先调用 jjLazyGetRun(runId) 核对状态。若 status=paused/completed/waiting_publish_review，立即用 jjLazyAgentReport 如实报告并停止。若合规有红灯且 state.complianceOverride 不是 true，停下报告。",
     phase === "images"
       ? [
+          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动做参考瘦身（角色≤2+场景1+道具1）与多人暗光近景避坑改镜；再按资产图→分镜图→封面顺序生成，资产图全部 done 后才生成引用它的分镜图，失败/语义不清的资产先重做、不带着坏资产进分镜。画风基底风格化漫画，禁止半写实电影CG，统一色温光影。",
           "本阶段只生成图片：资产图（lazyRole=asset）、分镜图（shot-image）、封面（cover）。逐个调用 jjGenerateImage(nodeId, refImages=[])；外部参考图像素无法由 agent 内联时，靠连线文字清单与角色锁定包，不要谎称像素锁脸。每个节点生成后用 jjGetProject 或 jjLazyGetRun 确认 status；error 只重试该节点一次。",
           config.fullAuto
             ? "用户已打开「全自动到底」并授权跳过出图审核：全部图片 done 后仍调用 jjLazyAgentReport（status=waiting_image_review，stage=image_review，progress=55），服务端会自动审图并推进视频阶段，你不要自己生成视频。"
@@ -5834,7 +5870,7 @@ async function lazySpawnAgent(
           "若某张图两次失败，继续其他图，最后报告 status=waiting_image_review 并在 error/message 点名失败节点，用户可单张重做；不要整集重跑。",
         ].join("\n")
       : [
-          "本阶段先确认资产图/分镜图/封面全部 reviewStatus=approved；没全通过就报告 waiting_image_review 并停止，绝不绕过出图审核关。",
+          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动参考瘦身+避坑改镜，再确认资产图/分镜图/封面全部 reviewStatus=approved 且无失败/质检不合格节点（体检红点清零）；没清零就报告 waiting_image_review 并点名红点停止，绝不绕过出图审核关、绝不带着红点生成视频。",
           "依次生成逐镜视频（shot-video，jjGenerateVideo 后轮询 jjGetProject 直到 done/error）、逐镜配音（shot-audio，jjGenerateAudio；无台词节点跳过）、确认字幕节点存在。已 done 跳过；失败单镜只重试一次。每完成一镜用 jjLazyAgentReport 更新进度。",
           "视频和配音齐后调用 jjLazyComposeEpisode(runId) 真合成整集（配音、烧录字幕、氛围配乐、AI生成标识、默认1080×1920/25fps）。若合成报素材缓存缺失，报告 status=paused、stage=compose，message 明确让用户打开懒人模式点「补传素材并合成」，不要假装成片完成。",
           "合成成功后核对发布文案与过审预检节点，调用 jjLazyAgentReport：status=waiting_publish_review，stage=publish，progress=95，message 说明成片和文案待确认。绝不发布到抖音/小红书/快手/B站或任何平台。",
@@ -6319,6 +6355,23 @@ async function lazyConsistencyOf(db: DB, run: LazyRunRow): Promise<{ items: Lazy
   const failed = nodes.filter((n) => n.status === "error");
   if (failed.length) add("yellow", "有失败节点未处理", `${failed.length} 个节点失败状态（${failed.slice(0, 3).map((n) => n.title).join("、")}等）`, "在体检里换免费通道批量重试，成功自动清状态");
   else add("green", "无失败节点", "全部节点状态干净", "");
+  /* 参考污染/分镜避坑/资产体检（2027-01-01 四层治理） */
+  {
+    const shotsAll = nodes.filter((n) => lazyRoleOf(n) === "shot-image");
+    const overloaded = shotsAll.filter((n) => (parseSettings(n)["assetNames"] ?? "").split("、").filter(Boolean).length > 4);
+    if (overloaded.length) add("yellow", "单镜参考超限（参考污染）", `${overloaded.length} 镜挂载资产超过 4 个（角色≤2+场景1+道具1）`, "点「分镜风险修复」自动瘦身参考，只留必要角色/场景/道具");
+    else add("green", "参考数量受控", "每镜参考 ≤4，不全量挂载", "");
+    const risky = shotsAll.filter((n) => {
+      const st = parseSettings(n);
+      const people = (st["assetNames"] ?? "").split("、").filter(Boolean).length;
+      return people >= 3 && /近景|特写/.test(st["shotSize"] ?? "") && /夜|暗|地下|霓虹/.test(`${n.title}${n.prompt}`);
+    });
+    if (risky.length) add("yellow", "多人暗光近景（AI最弱区）", `${risky.length} 镜多人+暗光+近景，易糊脸融合`, "拆正反打/反应镜，或改中景/过肩/剪影/遮挡借位");
+    else add("green", "分镜避坑", "无多人暗光近景高风险镜", "");
+    const badAssets = nodes.filter((n) => lazyRoleOf(n) === "asset" && (n.status === "error" || (n.blobKey && parseSettings(n)["reviewStatus"] === "rejected")));
+    if (badAssets.length) add("yellow", "资产未过体检", `${badAssets.length} 个资产失败或被驳回（${badAssets.slice(0, 3).map((n) => n.title).join("、")}），语义不清会污染下游`, "先重做资产并审核通过，再生成引用它的分镜；生成时已自动跳过不合格参考");
+    else add("green", "资产体检", "无失败/驳回资产污染下游", "");
+  }
   const unreviewed = nodes.filter((n) => ["asset", "shot-image", "cover"].includes(lazyRoleOf(n)) && n.blobKey && parseSettings(n)["reviewStatus"] !== "approved" && !config.fullAuto);
   if (unreviewed.length) add("yellow", "有图未过审核关", `${unreviewed.length} 张图已生成但未审核通过`, "在出图审核关逐张通过或重做");
   const hay = `${run.story}\n${script?.content ?? ""}\n${storyboard?.content ?? ""}`;
@@ -6983,7 +7036,7 @@ const lazyActions = {
         }
       }
       const decision = await ctx.inference.complete(
-        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/2D国风/日系/韩漫/写实真人感/水墨/赛博 里选），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
+        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/2D国风/日系/韩漫/写实真人感/水墨/赛博 里选；画风基底铁律：默认风格化漫画基底——2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张、稳定漫画感；禁止半写实电影CG/真人比例/强景深/材质写实（最易崩的恐怖谷区间），除非想法明确要求写实；赛博/都市题材也用风格化国漫或韩漫承载霓虹，不用半写实；写实只留远景、背影、剪影、局部与空镜；全剧统一色温与光源方向，不逐镜跳色温），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
         {
           schema: z.object({
             title: z.string().min(1).max(40),
@@ -8485,9 +8538,135 @@ const lazyActions = {
     },
   }),
 
+  jjLazyShotRiskFix: defineAction({
+    description:
+      "分镜风险修复：单镜参考瘦身（角色≤2+场景1+道具1）、多人暗光近景自动改中景过肩借位、资产未过体检清单；体检红点清零前不建议生成视频。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({ ok: z.boolean(), message: z.string(), fixed: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const assets = nodes.filter((n) => lazyRoleOf(n) === "asset");
+      const typeOf = new Map(assets.map((n) => [(parseSettings(n)["assetName"] ?? n.title), parseSettings(n)["assetType"] ?? "prop"]));
+      const shots = nodes.filter((n) => lazyRoleOf(n) === "shot-image");
+      const fixed: string[] = [];
+      for (const n of shots) {
+        const st = parseSettings(n);
+        const names = (st["assetNames"] ?? "").split("、").filter(Boolean);
+        const caps: Record<string, number> = { character: 2, scene: 1, prop: 1 };
+        const used: Record<string, number> = {};
+        const kept = names.filter((name) => {
+          const t = typeOf.get(name) ?? "prop";
+          used[t] = (used[t] ?? 0) + 1;
+          return (used[t] ?? 0) <= (caps[t] ?? 1);
+        });
+        const risky = names.length >= 3 && /近景|特写/.test(st["shotSize"] ?? "") && /夜|暗|地下|霓虹/.test(`${n.title}${n.prompt}`);
+        if (kept.length === names.length && !risky) continue;
+        const newSize = risky ? "中景过肩" : (st["shotSize"] ?? "");
+        await db.update(schema.jjNodes).set({
+          prompt: risky && !n.prompt.includes("【避坑改镜】")
+            ? `${n.prompt}【避坑改镜】多人暗光近景改为中景过肩+反应镜拆分，脸不挤同一近景，敏感脸用侧脸/背影/遮挡借位，光线补足面部。`
+            : n.prompt,
+          settingsJson: JSON.stringify({ ...st, assetNames: kept.join("、"), shotSize: newSize }),
+        }).where(eq(schema.jjNodes.id, n.id));
+        fixed.push(`镜${st["shot"] ?? "?"}：参考 ${names.length}→${kept.length}${risky ? "，多人暗光近景改中景过肩" : ""}`);
+      }
+      const badAssets = assets.filter((n) => n.status === "error" || (n.blobKey && parseSettings(n)["reviewStatus"] === "rejected"));
+      ctx.invalidateQueries();
+      return {
+        ok: true, fixed,
+        message: `分镜风险修复完成：改 ${fixed.length} 镜。${badAssets.length ? `资产未过体检 ${badAssets.length} 个（${badAssets.map((n) => n.title).join("、")}），先重做审核再生成下游，生成时已自动跳过不合格参考。` : "资产全部过体检。"}建议先草图/低清预演确认构图，再高清生成；体检红点清零再生成视频。`,
+      };
+    },
+  }),
+
+
+  jjCanvasRiskFix: defineAction({
+    description:
+      "画布四层治理一键修复（任意项目，不限懒人模式）：单镜参考瘦身——资产连到分镜图/视频超过角色≤2+场景1+道具1（总量≤4）的多余连线删掉，资产本身不动；多人暗光近景提示词自动追加避坑改镜（中景过肩+正反打/反应镜/遮挡借位）；半写实电影CG提示词自动追加风格化漫画基底（写实只留远景/背影/剪影/空镜、统一色温）。失败/驳回/质检不合格资产只点名不删，生成时已自动跳过。返回逐条修复清单。",
+    request: z.object({ projectId: z.number() }),
+    response: z.object({ ok: z.boolean(), message: z.string(), fixed: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const nodes = await db.select().from(schema.jjNodes).where(eq(schema.jjNodes.projectId, args.projectId));
+      const edges = await db.select().from(schema.jjEdges).where(eq(schema.jjEdges.projectId, args.projectId));
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const fixed: string[] = [];
+      const isAsset = (n: NodeRow) => {
+        const st = parseSettings(n);
+        return st["lazyRole"] === "asset" || n.title.trim().startsWith("资产·") || Boolean(st["assetType"]);
+      };
+      /* ① 参考瘦身：只动「资产 → 分镜图/视频」的超限连线。 */
+      const caps: Record<string, number> = { character: 2, scene: 1, prop: 1 };
+      for (const target of nodes) {
+        if (target.kind !== "image" && target.kind !== "video") continue;
+        const tst = parseSettings(target);
+        const isShot = tst["lazyRole"] === "shot-image" || tst["lazyRole"] === "shot-video" || /分镜图|镜\d+视频/.test(target.title);
+        if (!isShot) continue;
+        /* 未过体检的资产排最后，瘦身时先被断开。 */
+        const incoming = [...edges].sort((x, y) => {
+          const bad = (id: number) => { const n = byId.get(id); const st = n ? parseSettings(n) : {}; return n && (n.status === "error" || st["reviewStatus"] === "rejected" || st["qcOk"] === "0") ? 1 : 0; };
+          return bad(x.fromNodeId) - bad(y.fromNodeId);
+        }).filter((e) => e.toNodeId === target.id)
+          .map((e) => ({ edge: e, from: byId.get(e.fromNodeId) }))
+          .filter((x): x is { edge: typeof x.edge; from: NodeRow } => Boolean(x.from) && x.from!.kind === "image" && isAsset(x.from!));
+        if (incoming.length <= 4 && incoming.every((x) => {
+          const t = parseSettings(x.from)["assetType"] ?? "prop";
+          return incoming.filter((y) => (parseSettings(y.from)["assetType"] ?? "prop") === t).length <= (caps[t] ?? 1);
+        })) continue;
+        const used: Record<string, number> = {};
+        let kept = 0;
+        const dropped: string[] = [];
+        for (const x of incoming) {
+          const t = parseSettings(x.from)["assetType"] ?? "prop";
+          used[t] = (used[t] ?? 0) + 1;
+          if ((used[t] ?? 0) <= (caps[t] ?? 1) && kept < 4) { kept += 1; continue; }
+          await db.delete(schema.jjEdges).where(eq(schema.jjEdges.id, x.edge.id));
+          dropped.push(x.from.title || `节点${x.from.id}`);
+        }
+        if (dropped.length) fixed.push(`「${target.title || target.id}」参考瘦身：断开超限资产连线 ${dropped.join("、")}（资产节点保留，只留角色≤2+场景1+道具1）`);
+      }
+      /* ② 避坑改镜 + ③ 画风基底：只追加条款，不改写用户原文。 */
+      for (const n of nodes) {
+        if (n.kind !== "image" && n.kind !== "video") continue;
+        const st = parseSettings(n);
+        const hay = `${n.title} ${st["shotSize"] ?? ""} ${n.prompt}`;
+        const refCount = edges.filter((e) => e.toNodeId === n.id && byId.get(e.fromNodeId)?.kind === "image").length;
+        const risky = /近景|特写/.test(hay) && /夜|暗|地下|霓虹/.test(hay) &&
+          (refCount >= 3 || /多人|两人|三人|众人|双人/.test(hay));
+        const semiReal = /半写实|真人比例|电影CG|强景深|写实摄影|照片级|photoreal/i.test(n.prompt) &&
+          !/远景|空镜|背影|剪影|局部特写/.test(hay);
+        let prompt = n.prompt;
+        const notes: string[] = [];
+        if (risky && !prompt.includes("【避坑改镜】")) {
+          prompt += "【避坑改镜】多人暗光近景改为中景过肩，拆正反打+反应镜，脸不挤同一近景，敏感脸用侧脸/背影/遮挡借位，面部补光；先草图/低清预演确认构图再高清。";
+          notes.push("多人暗光近景改中景过肩+正反打");
+        }
+        if (semiReal && !prompt.includes("【画风基底】") && !prompt.includes("风格化漫画基底")) {
+          prompt += "【画风基底】风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），脸型嘴型不夸张、稳定漫画感，禁止半写实电影CG/真人比例/强景深恐怖谷；全剧统一色温与光源方向不逐镜跳色温；写实感只留远景、背影、剪影、局部与空镜。";
+          notes.push("半写实改风格化漫画基底");
+        }
+        if (notes.length) {
+          await db.update(schema.jjNodes).set({
+            prompt,
+            settingsJson: JSON.stringify(risky ? { ...st, shotSize: "中景过肩" } : st),
+          }).where(eq(schema.jjNodes.id, n.id));
+          fixed.push(`「${n.title || n.id}」：${notes.join("；")}`);
+        }
+      }
+      const badAssets = nodes.filter((n) => isAsset(n) && (n.status === "error" || parseSettings(n)["reviewStatus"] === "rejected" || parseSettings(n)["qcOk"] === "0"));
+      ctx.invalidateQueries();
+      return {
+        ok: true, fixed,
+        message: `四层治理修复完成：改 ${fixed.length} 处。${badAssets.length ? `资产未过体检 ${badAssets.length} 个（${badAssets.slice(0, 5).map((n) => n.title).join("、")}），语义不清先重做并审核，生成时已自动跳过不连下游。` : "资产全部过体检。"}体检红点清零再生成视频。`,
+      };
+    },
+  }),
+
   jjLazyQcImages: defineAction({
     description:
-      "自动质检：对懒人模式已生成的资产/分镜/封面图逐张视觉打分（一致性=角色脸/服装/场景漂移，合规，质量=崩坏/畸形/低清），低于阈值精准标出哪张哪项扣分与修复建议（重做/改提示词/换参考图），合格自动标通过。图片像素由客户端内联传入（服务端读不回 blob 字节）。分数写回节点设置，审核关直接显示。",
+      "自动质检+资产语义体检：对懒人模式已生成的资产/分镜/封面图逐张视觉打分（一致性=角色脸/服装/场景漂移，合规，质量=崩坏/畸形/低清，语义识别=资产主体是否一眼可识别为标题所指、轮廓完整、无颗粒噪点碎屑糊成一团，光影色温=是否与全剧统一色温光源一致、不跳橙蓝粉青紫白、非半写实恐怖谷）。任一低于阈值精准标出哪张哪项扣分与修复建议，不合格资产生成时自动跳过不连下游；合格自动标通过。图片像素由客户端内联传入。分数写回节点设置，审核关直接显示。",
     request: z.object({
       runId: z.number(),
       images: z.array(z.object({
@@ -8504,6 +8683,7 @@ const lazyActions = {
       results: z.array(z.object({
         nodeId: z.number(), title: z.string(),
         consistency: z.number(), compliance: z.number(), quality: z.number(),
+        semantic: z.number(), lighting: z.number(),
         ok: z.boolean(), deductions: z.array(z.string()), fix: z.string(),
       })),
     }),
@@ -8517,7 +8697,7 @@ const lazyActions = {
       const items = args.images.filter((i) => byId.has(i.nodeId) && (i.mimeType === "image/jpeg" || i.mimeType === "image/png"));
       if (items.length === 0) throw new Error("没有可质检的图片（需已生成且为 jpeg/png，webp 请在页面端转码后重试）");
       const scored = await ctx.inference.complete(
-        `你是漫剧自动质检。依次看这 ${items.length} 张图（顺序与编号对应），逐张打分 0-100：consistency 一致性（角色脸、服装、场景是否漂移，参照画风锚点「${config.styleAnchor || config.style}」）、compliance 合规（违规、擦边、文字水印）、quality 质量（崩坏、畸形手指、低清模糊）。deductions 写具体扣分项，fix 给一句修复建议（自动重做/改提示词/换参考图三选一并说明）。编号与标题：\n${items.map((i, idx) => `${idx + 1}. nodeId=${i.nodeId}「${byId.get(i.nodeId)?.title ?? ""}」提示词：${(byId.get(i.nodeId)?.prompt ?? "").slice(0, 160)}`).join("\n")}`,
+        `你是漫剧自动质检兼资产语义体检。依次看这 ${items.length} 张图（顺序与编号对应），逐张打分 0-100：consistency 一致性（角色脸、服装、场景是否漂移，参照画风锚点「${config.styleAnchor || config.style}」）、compliance 合规（违规、擦边、文字水印）、quality 质量（崩坏、畸形手指、低清模糊、多人脸融合）、semantic 语义识别（画面主体是否一眼可识别为标题所指的角色/场景/道具，轮廓是否完整清晰；像灰沙石粒、红黑碎屑、发光糊盒这类认不出主体的给低分）、lighting 光影色温（是否风格化漫画基底而非半写实电影CG恐怖谷，色温光源是否统一、不逐镜跳橙蓝/粉青/紫白）。deductions 写具体扣分项，fix 给一句修复建议（自动重做/改提示词/换参考图三选一并说明）。编号与标题：\n${items.map((i, idx) => `${idx + 1}. nodeId=${i.nodeId}「${byId.get(i.nodeId)?.title ?? ""}」提示词：${(byId.get(i.nodeId)?.prompt ?? "").slice(0, 160)}`).join("\n")}`,
         {
           schema: z.object({
             results: z.array(z.object({
@@ -8525,6 +8705,8 @@ const lazyActions = {
               consistency: z.number().min(0).max(100),
               compliance: z.number().min(0).max(100),
               quality: z.number().min(0).max(100),
+              semantic: z.number().min(0).max(100),
+              lighting: z.number().min(0).max(100),
               deductions: z.array(z.string().max(160)).max(6),
               fix: z.string().max(240),
             })).max(16),
@@ -8537,19 +8719,21 @@ const lazyActions = {
       for (const r of scored.results) {
         const node = byId.get(r.nodeId);
         if (!node) continue;
-        const ok = r.consistency >= threshold && r.compliance >= threshold && r.quality >= threshold;
+        const ok = r.consistency >= threshold && r.compliance >= threshold && r.quality >= threshold && r.semantic >= threshold && r.lighting >= threshold;
         const settings = {
           ...parseSettings(node),
           qcConsistency: String(Math.round(r.consistency)),
           qcCompliance: String(Math.round(r.compliance)),
           qcQuality: String(Math.round(r.quality)),
+          qcSemantic: String(Math.round(r.semantic)),
+          qcLighting: String(Math.round(r.lighting)),
           qcThreshold: String(threshold),
           qcOk: ok ? "1" : "0",
           qcNote: ok ? "质检合格，自动放行" : `扣分：${r.deductions.join("；") || "低于阈值"}。修复：${r.fix}`,
           ...(ok ? { reviewStatus: "approved" } : {}),
         };
         await db.update(schema.jjNodes).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.jjNodes.id, node.id));
-        results.push({ nodeId: node.id, title: node.title, consistency: Math.round(r.consistency), compliance: Math.round(r.compliance), quality: Math.round(r.quality), ok, deductions: r.deductions, fix: r.fix });
+        results.push({ nodeId: node.id, title: node.title, consistency: Math.round(r.consistency), compliance: Math.round(r.compliance), quality: Math.round(r.quality), semantic: Math.round(r.semantic), lighting: Math.round(r.lighting), ok, deductions: r.deductions, fix: r.fix });
       }
       const passed = results.filter((r) => r.ok).length;
       const failed = results.length - passed;
@@ -8558,7 +8742,7 @@ const lazyActions = {
         threshold, passed, failed,
         note: failed === 0
           ? `自动质检全部合格（${passed} 张，阈值 ${threshold}），已自动放行，不打扰你。`
-          : `自动质检：合格 ${passed} 张已放行，${failed} 张低于阈值 ${threshold} 精准停下（${results.filter((r) => !r.ok).map((r) => `「${r.title}」一致性${r.consistency}/合规${r.compliance}/质量${r.quality}`).join("、")}），按每张修复建议一键重做或改提示词。`,
+          : `自动质检：合格 ${passed} 张已放行，${failed} 张低于阈值 ${threshold} 精准停下（${results.filter((r) => !r.ok).map((r) => `「${r.title}」一致性${r.consistency}/合规${r.compliance}/质量${r.quality}/语义${r.semantic}/光影${r.lighting}`).join("、")}），不合格资产已自动隔离不连下游，按每张修复建议一键重做或改提示词。`,
         results,
       };
     },
@@ -11221,6 +11405,23 @@ const jinjieActions = {
       const base = node.prompt.trim();
       if (!base) throw new Error("请先在提示词框里写下视频描述");
       const settings = parseSettings(node);
+      /* 体检红点门禁（2027-01-01 四层治理）：懒人逐镜视频的上游
+         分镜图失败/被驳回/质检不合格（含语义识别不过）时不生成
+         视频，异常不沿链路放大；先重做分镜图并审核通过。手动
+         画布视频节点不受此限。 */
+      if (settings["lazyRole"] === "shot-video") {
+        const ups = await upstreamNodes(db, node);
+        const bad = ups.filter((u) => {
+          const us = parseSettings(u);
+          return u.kind === "image" && (u.status === "error" || us["reviewStatus"] === "rejected" || us["qcOk"] === "0");
+        });
+        if (bad.length) {
+          return {
+            ok: false,
+            note: `体检红点未清零，不生成视频：上游「${bad.map((u) => u.title || u.id).join("、")}」失败/被驳回/质检不合格。先重做该分镜图并审核通过，再生成这一镜视频。`,
+          };
+        }
+      }
       if (node.status === "generating") {
         const startedAt = Number(settings["genStartedAt"] ?? 0);
         // 外部视频任务没有后台任务可心跳：它在网关那边跑着，窗口
@@ -12614,7 +12815,7 @@ const jinjieActions = {
           `【第一步：报进度 + 新建项目】先调用本空间的 jjUpdateChatProgress 动作（messageId=${pending.id}），写一句「已经开始全自动制作：先新建项目、写完整剧本，再逐段生成…」。然后调用 jjCreateProject 新建一个九尾项目，专门放这次的全部节点和视频：项目名按题材起一个贴切的名字（不要加日期后缀，不要问用户）。之后所有动作都用这个新项目的 id，用户正在看的其他项目一点不动。`,
           `【剧本先行：先写完整剧本，再按段拆开做】进了新项目先写剧本：按总时长 ${totalSec} 秒写一份完整剧本——完整故事线、每个出场人物、全部台词、镜头顺序，内容量够演满 ${totalSec} 秒；剧本先落成一个节点留在新项目画布上：jjCreateNode(projectId=新项目, kind="text")，再 jjUpdateNode 写入标题「{按题材取的片名}完整剧本」，prompt 和 content 都写剧本全文。它是全片的主文本，后面所有分段剧本都从它拆。写完剧本再拆段：按剧本顺序拆成 ${segments} 段（每段约 10 秒能演完的内容），同时定下全片统一设定并逐字写死：每个出场人物的外貌、发型、服装，固定场景的样貌，全片画面风格与色调（统一设定须与剧本一致）。后面每一段的剧情、出图提示词和视频提示词都从这份完整剧本里来——每段剧情是剧本对应段落的展开，不许另编一套、不许和剧本对不上。每一段的出图提示词和视频提示词都原样复用统一设定描述、一字不改。`,
           `【节点命名规矩：每个节点都按自己的内容取名】这条流水线建的每一个节点，标题都不许用默认名、不许用「剧情 / 参考图 / 视频提示词」这类通用词糊弄：一律写成「第N段·{短名}」，短名从这个节点自己的内容里提炼（剧情节点按本段剧情、图片节点按画面内容、视频提示词节点和视频节点按本段内容），一眼能看出这个节点装的是什么，例如「第2段·雨夜站台等车」「第2段·湿发少女近景」。同一段的几个节点各按各自内容取、名字彼此不同；第几段的前缀保留（用户靠它认顺序）。后面步骤里凡说「标题写第N段·…」都按这条规矩执行；@ 引用时必须写被引用节点的完整真实标题，不许写记错或简化的名字。`,
-          `【@ 引用规矩：提示词里必须 @ 节点】写任何出图提示词、视频提示词、分镜提示词时，都要用 @ + 节点的完整真实标题，把对应的参考节点引上——人物图、场景图、道具图、音色音频节点、上一段视频，一个都不能漏：模型只看提示词正文和 @ 引用，才知道每个参考是谁、是什么；没 @ 上，就等于没给它参考。@ 和连线配套：凡 @ 了的节点，都要用 jjCreateEdge 把它连到正在写的这个节点上（参考清单靠连线决定）。同一人物、场景、道具在后面的段落再次出现时，不许凭文字重新生成一张新的：出图提示词里 @ 它第一次建好的资产图节点、连线连过来作参考出图，保持长相和样貌一致。`,
+          `【@ 引用规矩：提示词里必须 @ 节点】写任何出图提示词、视频提示词、分镜提示词时，都要用 @ + 节点的完整真实标题，把本镜真正需要的参考节点引上——必要角色1-2个+场景1个+关键道具1个（总量≤4），禁止资产全量 @/全量连线（参考污染：多参考权重打架、脸和风格被拉扯，画布变蜘蛛网）；多余人物用台词/画外音交代。失败或语义不清（认不出主体）的资产不 @ 不连，先重做过体检。模型只看提示词正文和 @ 引用，才知道每个参考是谁；@ 和连线配套：凡 @ 了的节点，都要用 jjCreateEdge 把它连到正在写的这个节点上（参考清单靠连线决定）。画风基底默认风格化漫画、统一色温，禁止半写实电影CG；多人暗光近景拆正反打/改中景过肩。同一人物、场景、道具在后面的段落再次出现时，不许凭文字重新生成一张新的：出图提示词里 @ 它第一次建好的资产图节点、连线连过来作参考出图，保持长相和样貌一致。`,
           `【全片铁律：禁字幕、禁文字】本片所有视频一律不加字幕、不加任何文字：每段的出图提示词和视频提示词里都要明确写上「画面纯净，无任何文字、字幕、标题、标语、水印或 logo」，视频提示词还要写明「无字幕、无字幕轨」。台词只靠表演传达，绝不烧字幕、不生成字幕轨；接续检查时发现画面里乱入文字，按漂移处理、重做该段。`,
           `【九尾通道的真实边界——不许谎称】九尾没有尾帧续接通道：参考只能以文字清单的形式传入生成（节点连线决定清单内容），拿不到上一段的真实尾帧作锚点。接续靠统一设定逐字复用 + 每段提示词写明承接上一段结尾画面（人物姿态、站位、场景状态）来锁，不许对用户谎称有尾帧锚定或 100% 保证接得上。配音已接通（外部模型「配音」通道，jjGenerateAudio）：有台词的段落，每段建一个音频节点、把该段台词写进节点 prompt，再调 jjGenerateAudio 生成真配音，音频节点连到对应段的视频节点上作参考；配音通道没配置好（jjGenerateAudio 会把缺什么写回节点）或某段生成失败时，不许假装有配音——台词照常写进各段剧情与提示词，最终回复里如实说明哪几段没配上、原因是什么。`,
           `【音色锚定】配音由 jjGenerateAudio 真生成（外部配音通道），音色锚定双轨并行：①提示词层面——第 1 段的视频提示词里给每个出声角色写明的音色描述（年龄感、声线、语气特点）就是全片锚点，把「角色 → 音色描述」写进统一设定存档；第 2 段起，同一角色在每段视频提示词里的音色描述必须与第 1 段逐字一致，不许换说法、不许漂移，为的是保持声音一致。新角色在首次出场那一段定下音色描述、补进表里，之后同样锚定。②配音生成层面——同一角色每段调 jjGenerateAudio 时用同一个音色：音频节点设置里的 voice（voice_id）全程一致，角色第一次配音用哪个音色就把「角色 → voice_id」补进统一设定存档，后面每段照抄；模型没有可选 voice_id（如按音色描述生成的）就把音色描述原样写进每段音频节点的 prompt 开头。最终回复里写明每个角色锚定的音色描述与实际用的音色。连线层面同样这样走：哪一段有现成的人物音色音频节点（用户上传或已有的），就把它单独连到下一段的视频节点上做参考音色（jjCreateEdge），下一段 prompt 里用 @ + 这个音频节点的完整真实标题引作参考音色，后面每段都这样往后传；某段配音生成失败或通道未配置时，那一段就以提示词里的音色描述锚定为准并如实标注未配音，不许假装有音频参考。九尾没有主体节点，九尾只走上面这条（有音色音频节点就往下传，没有就靠提示词里的音色描述锚定）。`,
@@ -12624,9 +12825,9 @@ const jinjieActions = {
           `2）资产提示词文本节点：每段从它的分段剧本节点再开一个文本节点：jjCreateNode(kind="text")，jjUpdateNode 写入标题「第N段·{按内容取的短名}」（按命名规矩），prompt 和 content 都写这一段剧本需要的全部资产提示词——人物、场景、道具逐个列全，每个资产一条完整的出图提示词（带写死的统一设定原文 + 禁文字铁律）。用 jjCreateEdge 把分段剧本节点连到这个资产提示词节点。`,
           `3）资产图节点：资产提示词是文本，要逐个变成图：按资产提示词节点里的每一条提示词建一个图片节点 jjCreateNode(kind="image")，jjUpdateNode 写入标题「第N段·{按画面内容取的短名}」（按命名规矩）、prompt 写那一条出图提示词全文；jjCreateEdge 把资产提示词节点连到每个资产图节点；再调 jjGenerateImage(图片节点 id) 出图（同步返回，出图后用 jjGetProject 确认该节点 status=done）。第 2 段起，涉及承接的资产图在提示词里写明承接上一段结尾画面。全部 ${segments} 段的资产图都生成完、逐个确认已经出图，阶段二才算完——缺哪个资产先补哪个，不许带着缺资产进分镜阶段。`,
           `【阶段三 · 分镜与视频：全部资产出来之后才开始】`,
-          `4）完整分镜提示词节点：建一个文本节点 jjCreateNode(kind="text")，jjUpdateNode 写入标题（按命名规矩按内容取，例如「{片名}·完整分镜」），prompt 和 content 都写全片完整分镜提示词——依据完整剧本和全部资产，把 ${segments} 段每一段的镜头、分镜画面、运镜、台词逐段写全。用 jjCreateEdge 把全部资产图节点都连到这个节点（资产是分镜的依据，连线必须连全）。`,
+          `4）完整分镜提示词节点：建一个文本节点 jjCreateNode(kind="text")，jjUpdateNode 写入标题（按命名规矩按内容取，例如「{片名}·完整分镜」），prompt 和 content 都写全片完整分镜提示词——依据完整剧本和全部资产，把 ${segments} 段每一段的镜头、分镜画面、运镜、台词逐段写全。不要把全部资产图全量连到这个节点（参考污染+蜘蛛网）：资产清单写进正文作依据即可，连线只连本段真正用到的资产（角色≤2+场景1+道具1）。`,
           `5）单片段分镜提示词节点：把完整分镜提示词按段拆开：每段建一个文本节点 jjCreateNode(kind="text")，jjUpdateNode 写入标题「第N段·{按本段内容取的短名}」（按命名规矩），prompt 和 content 都只写这一段的分镜提示词全文（与完整分镜里本段的部分一字不差）。用 jjCreateEdge 把完整分镜提示词节点连到每个单片段节点。`,
-          `6）视频节点：每个单片段分镜提示词节点拉出一个视频节点：jjCreateNode(kind="video")，jjUpdateNode 写入标题「第N段·{按本段内容取的小标题}」、prompt（与本段单片段分镜提示词节点正文一字不差，保留 @ 引用和禁文字铁律）、settingsJson 写 {"aspect":"16:9","duration":"10s","model":"Muse Video"}（只有最后一段把 duration 改成 "${lastSegSec}s"——总时长除不尽时最后一段是余数，不许凑整）；用 jjCreateEdge 把单片段分镜提示词节点连到视频节点，再把这一段视频需要的资产图节点逐个连到视频节点（参考清单靠连线决定，必须连全）；prompt 里用 @ + 资产图节点的完整真实标题逐个引用这些资产，第 2 段起再 @ 上一段视频节点的完整标题。`,
+          `6）视频节点：每个单片段分镜提示词节点拉出一个视频节点：jjCreateNode(kind="video")，jjUpdateNode 写入标题「第N段·{按本段内容取的小标题}」、prompt（与本段单片段分镜提示词节点正文一字不差，保留 @ 引用和禁文字铁律）、settingsJson 写 {"aspect":"16:9","duration":"10s","model":"Muse Video"}（只有最后一段把 duration 改成 "${lastSegSec}s"——总时长除不尽时最后一段是余数，不许凑整）；用 jjCreateEdge 把单片段分镜提示词节点连到视频节点，再只把这一段视频真正需要的资产图连到视频节点（参考上限：角色≤2+场景1+道具1，总量≤4，禁止全量挂载防参考污染；失败/语义不清的资产不连）；prompt 里用 @ + 资产图节点的完整真实标题引用这些资产，第 2 段起再 @ 上一段视频节点的完整标题。`,
           `7）生成并等待：jjGenerateVideo(视频节点 id) 发起这一段的视频生成（后台任务回填），然后轮询 jjGetProject(新项目 id)，等这一段节点 status 变成 done 或 error 再继续——一段约 2～3 分钟，耐心等。这一段没出片之前绝对不要发起下一段，也不要并发。`,
           `8）接续检查（第 2 段起，每段出片后必做）：拿这一段的开头画面跟上一段结尾应有的画面比对（按统一设定和承接描述核对）——画幅是否一致、有没有乱入文字、人物脸型/发型/服装有没有漂移、场景有没有跳。漂了就只重做这一段：jjUpdateNode 改准它的 prompt，再 jjGenerateVideo 重新生成；最多重做 2 次。2 次后仍接不上：如实记下、继续往下做，最后在回复里点名哪一段接续弱、用户可以点开那一段单独重做——不要整条重来，更不要谎称已经接上了。`,
           `9）失败如实：某一段节点 status 是 error，或某一步动作报错，就停下整条流水线，已经建好的节点和做好的段全部留在画布上，用 jjSaveChatReply(messageId=${pending.id}) 如实报告失败在第几段、真实原因是什么。不要谎报成功，不要拿别的内容冒充成片。`,
@@ -12743,7 +12944,7 @@ const jinjieActions = {
       /* 系统提示两条应用内回复路径共用（画布 Muse 与外部模型），
          保证选哪个模型，技能注入与选项单规矩都一致。 */
       const chatSystem =
-        "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
+        "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。【四层治理·自主调动】涉及画风/资产/分镜/生成时不用等用户逐个点功能，默认自动按这套走并在回复里明示调动了什么：①画风基底默认风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张），禁止半写实电影CG/真人比例/强景深恐怖谷，写实只留远景背影剪影局部空镜，全剧统一色温光源不逐镜跳色温；②资产先过语义体检（主体一眼可识别、轮廓完整、无颗粒碎屑），不合格不连下游；③每镜参考上限角色1-2+场景1+道具1，禁止资产全量连线造成参考污染；④多人暗光近景自动拆正反打/反应镜或改中景过肩剪影遮挡，先草图低清预演再高清，体检红点清零再生成视频；⑤画布默认分镜泳道+连线只显当前镜链路。用户明确要求写实/全量连线时尊重用户，但提醒风险。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
         (skillBlockForPrompt ? `\n\n${skillBlockForPrompt}` : "") +
         (searchBlock ? `\n\n${searchBlock}` : "") +
         (upgradeDraft

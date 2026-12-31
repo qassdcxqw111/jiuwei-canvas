@@ -24,9 +24,9 @@ const STYLES = [
   { name: "2D国风", desc: "平面国风插画", swatch: "linear-gradient(135deg,#264653,#2a9d8f 55%,#f4a261)" },
   { name: "日系", desc: "日系动画感", swatch: "linear-gradient(135deg,#4361ee,#4cc9f0 55%,#f72585)" },
   { name: "韩漫", desc: "韩漫条漫感", swatch: "linear-gradient(135deg,#5a189a,#9d4edd 55%,#ff8fab)" },
-  { name: "写实真人感", desc: "写实人物与场景", swatch: "linear-gradient(135deg,#3a3a3a,#8a7967 55%,#d9c7a7)" },
+  { name: "写实真人感", desc: "高风险：只宜远景空镜，近景自动风格化", swatch: "linear-gradient(135deg,#3a3a3a,#8a7967 55%,#d9c7a7)" },
   { name: "水墨", desc: "水墨留白", swatch: "linear-gradient(135deg,#111111,#5c6770 55%,#e8e3d9)" },
-  { name: "赛博", desc: "赛博霓虹", swatch: "linear-gradient(135deg,#0f0c29,#302b63 55%,#00f5d4)" },
+  { name: "赛博", desc: "风格化赛博国漫（非半写实）", swatch: "linear-gradient(135deg,#0f0c29,#302b63 55%,#00f5d4)" },
 ] as const;
 type StyleName = (typeof STYLES)[number]["name"];
 
@@ -743,7 +743,12 @@ export function LazyWorkshop({
           </div>
 
           <fieldset className="mt-4">
-            <legend className="text-sm font-semibold">画风（默认 3D国漫）</legend>
+            <legend className="text-sm font-semibold">画风（默认 3D国漫 · 风格化漫画基底）</legend>
+            <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+              基底铁律：2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张；半写实电影CG是最易崩的恐怖谷区间，写实只留远景/背影/剪影/空镜，全剧统一色温光影。
+              {styleName === "写实真人感" ? "你选了写实真人感：人物近景仍会自动风格化处理防糊脸，写实只用于远景空镜。" : ""}
+              {styleName === "赛博" ? "赛博题材用风格化国漫承载霓虹，不走半写实暗黑CG。" : ""}
+            </p>
             <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
               {STYLES.map((s) => (
                 <button
@@ -1766,6 +1771,10 @@ function GuardPanel({
             onClick={() => void runAction("参考编号", async () => { const r = await api.jjLazyRefNumbering({ runId: run.id }); setDetail(r.mapping.join("\n")); return r.message; })}>
             参考图 @编号用途
           </button>
+          <button type="button" aria-label="分镜风险修复参考瘦身" className={btn}
+            onClick={() => void runAction("分镜风险修复", async () => { const r = await api.jjLazyShotRiskFix({ runId: run.id }); setDetail(r.fixed.join("\n") || "无高风险镜"); return r.message; })}>
+            分镜风险修复（参考瘦身/避坑改镜）
+          </button>
           <button type="button" aria-label="同质化差异化预检" className={btn}
             onClick={() => void runAction("差异化预检", async () => {
               const r = await api.jjLazyDiffCheck({ runId: run.id });
@@ -1855,6 +1864,20 @@ function RunDetail({
       (STAGE_LABEL[run.stage] ?? "").includes(p.replace("关", "")),
     ),
   );
+
+  /* 自主调动：进入出图审核关自动跑分镜风险修复（参考瘦身+
+     避坑改镜），不用用户去点保障面板的按钮；每 run/集/状态
+     只自动跑一次，结果明示。 */
+  const autoFixRef = useRef("");
+  useEffect(() => {
+    if (run.status !== "waiting_image_review") return;
+    const key = `${run.id}-${ep}-${run.status}`;
+    if (autoFixRef.current === key) return;
+    autoFixRef.current = key;
+    void api.jjLazyShotRiskFix({ runId: run.id })
+      .then((r) => { if (r.fixed.length) setNotice(`已自动调动分镜风险修复：${r.message}`); })
+      .catch(() => { /* 自动修复失败不打扰，手动按钮还在 */ });
+  }, [run.id, run.status, ep, setNotice]);
 
   const approveGate = (override: boolean) =>
     runAction("通过出图审核关", async () => {
@@ -2101,7 +2124,7 @@ function RunDetail({
       <p className="mt-1 text-sm text-[var(--dim)]">
         资产图、分镜图、封面先经你审核，全部通过才批量做视频。单张可改描述重做，不重跑整集。
         画风实验室一致性清单逐镜自查：剪影/识别色/比例/服装结构/关键物品，异常镜驳回重做并回溯负面词（脸部漂移、服装变化等已在负面词里）。
-        自动质检逐张打分（一致性/合规/质量），合格自动放行，低于阈值精准停在该张并写明扣分与修复法。
+        自动质检+资产语义体检逐张打分（一致性/合规/质量/语义识别/光影色温），合格自动放行；语义不清（认不出主体、颗粒碎屑）或色温跳变的资产不合格、生成时自动隔离不连下游，低于阈值精准停在该张并写明扣分与修复法。体检红点清零才生成视频。
       </p>
       <div className="mt-2 flex flex-wrap gap-2">
         <button type="button" aria-label="自动质检全部已生成图片" className={btnPrimary} disabled={busy !== ""}
@@ -2505,7 +2528,7 @@ const ReviewCard = memo(function ReviewCard({
         ) : null}
         {s["qcOk"] ? (
           <p className={`mt-1 text-xs leading-5 ${s["qcOk"] === "1" ? "text-emerald-300" : "text-red-300"}`}>
-            自动质检{s["qcOk"] === "1" ? "合格 ✓" : "未过 ✕"}：一致性 {s["qcConsistency"]} / 合规 {s["qcCompliance"]} / 质量 {s["qcQuality"]}（阈值 {s["qcThreshold"]}）。{s["qcNote"]}
+            自动质检{s["qcOk"] === "1" ? "合格 ✓" : "未过 ✕"}：一致性 {s["qcConsistency"]} / 合规 {s["qcCompliance"]} / 质量 {s["qcQuality"]}{s["qcSemantic"] ? ` / 语义识别 ${s["qcSemantic"]} / 光影色温 ${s["qcLighting"]}` : ""}（阈值 {s["qcThreshold"]}）。{s["qcNote"]}
           </p>
         ) : null}
         {editing ? (
