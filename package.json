@@ -1,13 +1,13 @@
 {
   "dependencies": {
-    "@hatch/space-sdk": "file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz",
+    "@hatch/space-sdk": "*",
     "@tanstack/react-query": "5.100.10",
-    "@types/three": "0.187.0",
+    "@types/three": "^0.180.0",
     "drizzle-orm": "0.45.2",
     "react": "19.2.5",
     "react-dom": "19.2.5",
     "recharts": "2.15.3",
-    "three": "0.187.0",
+    "three": "^0.180.0",
     "zod": "4.4.3"
   },
   "devDependencies": {

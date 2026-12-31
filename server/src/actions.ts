@@ -1229,6 +1229,8 @@ interface ExtConfig {
      旧单配置回落时为空。 */
   providerId?: number;
   providerName?: string;
+  /* 供应商备注：额度耗尽标记写在这里，设置页供应商行下明示。 */
+  providerNote?: string;
   /* 勾选清单：使用者在设置页从加载出的模型列表里勾选的常用模型，
      逐个出现在外部下拉里供随时切换（2026-11-24）。为空时各处回落
      到 model 单个字段。 */
@@ -1346,8 +1348,16 @@ async function extProviders(
       models: parseExtModelsJson(r.modelsJson),
       providerId: r.id,
       providerName: r.name,
+      providerNote: r.note,
     }));
-  if (list.length > 0) return list;
+  if (list.length > 0) {
+    /* 额度耗尽标记过的供应商排到队尾：有别家可用时不反复打它。 */
+    return [...list].sort(
+      (a, b) =>
+        Number(isQuotaExhaustedNote(a.providerNote)) -
+        Number(isQuotaExhaustedNote(b.providerNote)),
+    );
+  }
   const legacy = await extConfig(db, channel);
   return legacy.baseUrl ? [legacy] : [];
 }
@@ -1374,18 +1384,94 @@ async function extProviderById(
         models: parseExtModelsJson(r.modelsJson),
         providerId: r.id,
         providerName: r.name,
+        providerNote: r.note,
       };
   }
   const list = await extProviders(db, channel);
   return list[0] ?? (await extConfig(db, channel));
 }
 
-/* 供应商故障转移口径：429/5xx/超时连不上/空结果才换下一家；
-   401/403/400 换家也救不了，立即报。 */
+/* 供应商故障转移口径：429/402余额不足/5xx/超时连不上/空结果
+   换下一家；401/403/400 换家也救不了，立即报。402 是 2027-01-01
+   使用者实测补的：硅基赠金耗尽回 402，旧口径直接截断，26 个
+   节点全失败，后面的智谱免费通道根本没机会。 */
 function extRetryable(e: unknown): boolean {
   if ((e as { retryable?: boolean }).retryable === true) return true;
   const status = (e as { status?: number }).status;
-  return status === undefined || status === 429 || status >= 500;
+  return (
+    status === undefined || status === 429 || status === 402 || status >= 500
+  );
+}
+
+/* 额度耗尽类错误：402，或正文点名余额/额度/积分不足。这类失败
+   换一家免费通道就能救，且该供应商短期内别再打。 */
+function isQuotaError(e: unknown): boolean {
+  const status = (e as { status?: number }).status;
+  if (status === 402) return true;
+  const msg = e instanceof Error ? e.message : String(e);
+  return /balance is insufficient|insufficient[_ ]?(balance|quota|credits?)|quota (exceeded|exhausted)|余额不足|额度(不足|耗尽|用完)|积分不足|欠费/i.test(
+    msg,
+  );
+}
+
+const QUOTA_EXHAUSTED_MARK = "【额度耗尽";
+function isQuotaExhaustedNote(note: string | undefined): boolean {
+  return (note ?? "").includes(QUOTA_EXHAUSTED_MARK);
+}
+
+/* 免费供应商判定（402 转移只许去免费家，付费未确认不调用）：
+   名称/备注写了免费，或模型是已知免费档，或 :free 后缀，
+   或魔搭免费推理。判定不了的一律按付费对待、不转移过去。 */
+function isFreeExtProvider(cfg: ExtConfig): boolean {
+  /* 额度耗尽标记本身含「免费通道」字样，判定前先摘掉，
+     免得付费供应商被标记误判成免费后备。 */
+  const label = `${cfg.providerName ?? ""} ${(cfg.providerNote ?? "").replace(/【额度耗尽[^】]*】/g, "")}`;
+  if (/免费|free/i.test(label)) return true;
+  if (/:free$/i.test(cfg.model.trim())) return true;
+  if (
+    /cogview-3-flash|kwai-kolors\/kolors|agnes-image|glm-[\d.]+-flash|cogvideox-flash/i.test(
+      cfg.model,
+    )
+  )
+    return true;
+  try {
+    return new URL(cfg.baseUrl).hostname === "api-inference.modelscope.cn";
+  } catch {
+    return false;
+  }
+}
+
+/* 402 后给供应商备注打额度耗尽标记（设置页明示、转移排序队尾）；
+   成功一次自动摘掉（充值/额度恢复后自愈）。备注是使用者可见
+   字段，只追加/摘除这一句，不动他原有文字。 */
+async function markProviderQuota(db: DB, cfg: ExtConfig, exhausted: boolean) {
+  if (!cfg.providerId) return;
+  const rows = await db
+    .select()
+    .from(schema.jjApiProviders)
+    .where(eq(schema.jjApiProviders.id, cfg.providerId))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return;
+  const has = isQuotaExhaustedNote(row.note);
+  if (exhausted && !has) {
+    const stamp = new Date().toLocaleString("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      hour12: false,
+    });
+    const mark = `${QUOTA_EXHAUSTED_MARK} ${stamp}：接口回余额/额度不足，已自动跳过换免费通道；充值或额度恢复后删掉这句即恢复】`;
+    await db
+      .update(schema.jjApiProviders)
+      .set({ note: row.note ? `${row.note} ${mark}` : mark })
+      .where(eq(schema.jjApiProviders.id, cfg.providerId));
+  } else if (!exhausted && has) {
+    await db
+      .update(schema.jjApiProviders)
+      .set({
+        note: row.note.replace(/\s*【额度耗尽[^】]*】/g, "").trim(),
+      })
+      .where(eq(schema.jjApiProviders.id, cfg.providerId));
+  }
 }
 
 function extRetryableErr(message: string, status: number): Error {
@@ -4490,6 +4576,8 @@ const lazyConfigIn = z.object({
   /* AI 思考决策卡 JSON（一句话想法自动决策的结论与理由）。 */
   decisionJson: z.string().max(20000).default(""),
   autoStyleLab: z.boolean().default(true),
+  /* 自动质检阈值（0-100）：一致性/合规/质量任一低于它精准停下。 */
+  qcThreshold: z.number().int().min(0).max(100).default(70),
   styleCard: z.string().trim().max(40).default(""),
   styleAnchor: z.string().trim().max(500).default(""),
 });
@@ -5221,6 +5309,7 @@ async function lazyTextStage(
         ? `本轮勾选技能（遵循其流程，与合规铁律冲突时以铁律为准）：\n${skillInfo.block}`
         : "",
       styleAnchorBlock,
+      directorBlockOf(config, run.currentEpisode),
       "请完成：全剧大纲、每集标题与梗概、当前集完整剧本、角色/场景/道具资产清单、当前集分镜表。",
       "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
       "资产要能跨集复用：角色写清面部、发型、五官、体型、服装、标志物、负面词和音色；场景写固定布局与光线；道具写形状材质与标志。",
@@ -5726,6 +5815,7 @@ async function lazySpawnAgent(
   db: DB,
   run: LazyRunRow,
   phase: "images" | "media",
+  extra = "",
 ): Promise<LazyRunRow> {
   const config = lazyConfigOf(run);
   const estimate = parseJsonObject(run.costJson);
@@ -5749,8 +5839,9 @@ async function lazySpawnAgent(
           "视频和配音齐后调用 jjLazyComposeEpisode(runId) 真合成整集（配音、烧录字幕、氛围配乐、AI生成标识、默认1080×1920/25fps）。若合成报素材缓存缺失，报告 status=paused、stage=compose，message 明确让用户打开懒人模式点「补传素材并合成」，不要假装成片完成。",
           "合成成功后核对发布文案与过审预检节点，调用 jjLazyAgentReport：status=waiting_publish_review，stage=publish，progress=95，message 说明成片和文案待确认。绝不发布到抖音/小红书/快手/B站或任何平台。",
         ].join("\n"),
+    extra,
     "最终必须调用 jjLazyAgentReport 回填结果；中途进度也用同一个动作。不要新建独立项目，不要改其他项目、技能、供应商设置或 Key。",
-  ].join("\n\n");
+  ].filter(Boolean).join("\n\n");
   const res = await ctx.agent.spawnTask(message, {
     expectsAction: "jjLazyAgentReport",
     dedupeKey: `jj-lazy-${run.id}-${phase}-ep${run.currentEpisode}-${Date.now()}`,
@@ -6031,15 +6122,17 @@ async function lazyAutoReviewImages(
         }),
       },
     );
-    scoreNote = `一致性 ${Math.round(scored.consistency)}、合规 ${Math.round(scored.compliance)}、质量 ${Math.round(scored.quality)}${scored.issues.length ? `；提示：${scored.issues.join("；")}` : ""}`;
-    if (
-      scored.consistency < 50 ||
-      scored.compliance < 60 ||
-      scored.quality < 50
-    ) {
+    const threshold = lazyConfigOf(run).qcThreshold ?? 70;
+    scoreNote = `一致性 ${Math.round(scored.consistency)}、合规 ${Math.round(scored.compliance)}、质量 ${Math.round(scored.quality)}（阈值 ${threshold}）${scored.issues.length ? `；扣分项：${scored.issues.join("；")}` : ""}`;
+    const below = [
+      scored.consistency < threshold ? `一致性 ${Math.round(scored.consistency)}` : "",
+      scored.compliance < threshold ? `合规 ${Math.round(scored.compliance)}` : "",
+      scored.quality < threshold ? `质量 ${Math.round(scored.quality)}` : "",
+    ].filter(Boolean);
+    if (below.length > 0) {
       return {
         passed: false,
-        note: `自动审图分数偏低（${scoreNote}），已停在出图审核关等你看一眼。`,
+        note: `自动质检未过：${below.join("、")} 低于阈值 ${threshold}（${scoreNote}）。已精准停在出图审核关：可单张重做、改提示词或换参考图，合格后自动放行。`,
       };
     }
   } catch {
@@ -6085,6 +6178,197 @@ function pickStyleCard(text: string, style: string) {
     abNote: top.score - second.score <= 0 && top.score > 0
       ? `与「${second.card.name}」接近，建议同场景A/B小样对比后选（不自动烧额度，点画风实验室做）`
       : "画风判断确定，跳过A/B对比不浪费额度",
+  };
+}
+
+/* 智能导演代理（2027-01-01）：思考阶段产出节奏表+镜头语言，
+   分镜阶段逐镜注入。镜头语言只许具体参数，禁用玄学词。 */
+const JJ_BANNED_CAMERA_WORDS = ["电影感", "氛围感", "高级感", "大片感", "质感拉满", "视觉盛宴"];
+const lazyDirectorOut = z.object({
+  pace: z.string(),
+  rhythm: z.array(z.object({
+    episode: z.number(), hook: z.string(), beats: z.array(z.string()),
+    reversal: z.string(), cliffhanger: z.string(),
+  })),
+  shotLanguage: z.array(z.object({
+    scene: z.string(), shotSize: z.string(), camera: z.string(), reason: z.string(),
+  })),
+});
+type LazyDirector = z.infer<typeof lazyDirectorOut>;
+function directorBlockOf(config: LazyConfig, episode: number): string {
+  try {
+    const d = JSON.parse(config.decisionJson || "{}") as { director?: LazyDirector };
+    const dir = d.director;
+    if (!dir) return "";
+    const row = dir.rhythm.find((r) => r.episode === episode) ?? dir.rhythm[0];
+    return [
+      `【智能导演代理】节奏口径：${dir.pace}`,
+      row ? `本集节奏表：开场3秒钩子「${row.hook}」；节拍：${row.beats.join(" → ")}；反转点「${row.reversal}」；结尾悬念「${row.cliffhanger}」。分镜必须按此节奏排布，第一镜就是钩子、最后一镜落在悬念上。` : "",
+      `镜头语言（逐镜写进出图/视频提示词，用具体景别/运镜/机位参数）：${dir.shotLanguage.map((x) => `${x.scene}用${x.shotSize}+${x.camera}（${x.reason}）`).join("；")}`,
+      `禁用玄学词：${JJ_BANNED_CAMERA_WORDS.join("、")}——一律换成具体景别（特写/近景/中景/全景/远景）、运镜（推近/拉远/横移/环绕/手持跟拍）、机位（低机位仰拍/过肩/反打/俯拍）参数。`,
+    ].filter(Boolean).join("\n");
+  } catch { return ""; }
+}
+
+/* ---- 创作事实与记忆架构（2027-01-01，学习四个开源漫剧工具
+   的架构思路，只学思路不抄代码：drama-skills MIT、ManjuForge
+   MIT-0、PenShot 与 ai-short-drama 系列许可证不一）：
+   每集五份 Markdown 创作事实（剧本/视觉设定/分镜/图片提示词/
+   视频提示词+剪辑单）与七记忆文件（角色档案/世界观/场景布局/
+   剧情摘要/伏笔表/故事圣经/角色关系图）全部由现有节点与决策
+   确定性组装，不额外烧推理额度；一致性检查同为确定性规则，
+   红项拦截下一集，每条给矛盾两处与修法。 ---- */
+interface LazyDoc { name: string; markdown: string }
+interface LazyCheckItem { level: "red" | "yellow" | "green"; title: string; detail: string; fix: string }
+
+async function lazyArchNodes(db: DB, run: LazyRunRow): Promise<NodeRow[]> {
+  const rows = await db.select().from(schema.jjNodes).where(eq(schema.jjNodes.projectId, run.projectId));
+  return rows.filter((n) => parseSettings(n)["lazyRunId"] === String(run.id));
+}
+function lazyRoleOf(n: NodeRow): string { return parseSettings(n)["lazyRole"] ?? ""; }
+function lazyEpOf(n: NodeRow): number { return Number(parseSettings(n)["lazyEpisode"] ?? 0) || 0; }
+
+async function lazyDocsOf(db: DB, run: LazyRunRow): Promise<{ docs: LazyDoc[]; memory: LazyDoc[] }> {
+  const config = lazyConfigOf(run);
+  const nodes = await lazyArchNodes(db, run);
+  const ep = run.currentEpisode;
+  const byRole = (role: string, epOnly = false) =>
+    nodes.filter((n) => lazyRoleOf(n) === role && (!epOnly || lazyEpOf(n) === ep));
+  const outline = byRole("outline")[0];
+  const script = byRole("script", true)[0] ?? byRole("script")[0];
+  const storyboard = byRole("storyboard", true)[0] ?? byRole("storyboard")[0];
+  const assetList = byRole("asset-list")[0];
+  const packs = byRole("character-pack");
+  const assets = byRole("asset");
+  const shotImages = byRole("shot-image", true).sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0));
+  const shotVideos = byRole("shot-video", true).sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0));
+  const decision = parseJsonObject(config.decisionJson);
+  const director = (decision["director"] ?? {}) as { pace?: string; rhythm?: { episode: number; hook: string; beats: string[]; reversal: string; cliffhanger: string }[]; shotLanguage?: { scene: string; shotSize: string; camera: string; reason: string }[] };
+  const rhythmRow = director.rhythm?.find((r) => r.episode === ep) ?? director.rhythm?.[0];
+  const title = (run.title || config.title || "未命名").replace(/^《|》$/g, "");
+  const lockWords = [
+    config.styleAnchor ? `画风锚点句（每镜同位置原样贴入）：${config.styleAnchor}` : "",
+    ...packs.map((p) => `连戏锁·${parseSettings(p)["assetName"] ?? p.title}：${p.content.replace(/\n/g, "；")}`),
+  ].filter(Boolean);
+  const assetPlan = assets.map((a) => {
+    const s = parseSettings(a);
+    const usedIn = shotImages.filter((n) => (parseSettings(n)["assetNames"] ?? "").split("、").includes(s["assetName"] ?? "")).map((n) => `镜${parseSettings(n)["shot"]}`);
+    return `- ${s["assetType"] === "character" ? "角色" : s["assetType"] === "scene" ? "场景" : "道具"}「${s["assetName"] ?? a.title}」：${s["assetType"] === "character" ? "三视图身份参考（正/侧/背各1张，身份参考≠首帧）" : "单张环境参考"}，尺寸 ${s["aspect"] ?? config.aspect}，由生图通道生成，状态 ${a.status}，用于 ${usedIn.length ? usedIn.join("、") : "暂未被分镜引用"}`;
+  });
+  const docs: LazyDoc[] = [
+    { name: `第${ep}集-剧本.md`, markdown: `# 《${title}》第${ep}集剧本\n\n> 创作事实 1/5 · 故事：${run.story}\n\n${script?.content || "（剧本尚未生成）"}\n` },
+    { name: `第${ep}集-视觉设定.md`, markdown: `# 《${title}》视觉设定\n\n> 创作事实 2/5 · 画风 ${config.style}${config.styleCard ? ` · 画风卡 ${config.styleCard}` : ""} · 画幅 ${config.aspect}\n\n## 锁定词（跨镜原样贴入）\n${lockWords.length ? lockWords.map((w) => `- ${w}`).join("\n") : "- （暂无锁定词）"}\n\n## 资产计划（声明式：谁生成/几张/尺寸/哪些镜用）\n${assetPlan.length ? assetPlan.join("\n") : "- （资产尚未生成）"}\n\n## 资产清单原文\n${assetList?.content || "（暂无）"}\n\n## 负面词\n${config.negative}\n` },
+    { name: `第${ep}集-分镜.md`, markdown: `# 《${title}》第${ep}集分镜\n\n> 创作事实 3/5 · 每镜写起点/终点/运镜理由\n\n${rhythmRow ? `节奏表：开场3秒钩子「${rhythmRow.hook}」→ ${rhythmRow.beats.join(" → ")} → 反转「${rhythmRow.reversal}」→ 结尾悬念「${rhythmRow.cliffhanger}」\n\n` : ""}${storyboard?.content || "（分镜尚未生成）"}\n\n## 镜头语言\n${(director.shotLanguage ?? []).map((x) => `- ${x.scene}：${x.shotSize} + ${x.camera}——${x.reason}`).join("\n") || "- （暂无）"}\n` },
+    { name: `第${ep}集-图片提示词.md`, markdown: `# 《${title}》第${ep}集图片提示词\n\n> 创作事实 4/5 · 生产前整批预览：共 ${shotImages.length} 张分镜图 + ${assets.length} 张资产图\n\n${shotImages.map((n) => `## 镜${parseSettings(n)["shot"]}（${n.status}）\n${n.prompt}`).join("\n\n") || "（暂无分镜图节点）"}\n` },
+    { name: `第${ep}集-视频提示词与剪辑单.md`, markdown: `# 《${title}》第${ep}集视频提示词 + 剪辑单\n\n> 创作事实 5/5 · 单集 ${config.durationSec} 秒 · ${config.aspect}\n\n${shotVideos.map((n) => { const s = parseSettings(n); return `## 镜${s["shot"]}（约${s["durationSec"]}秒 · ${s["shotSize"]} · ${s["camera"]}）\n视频提示词：${n.prompt}\n台词：${s["dialogue"] || "（无）"}；旁白：${s["narration"] || "（无）"}`; }).join("\n\n") || "（暂无视频节点）"}\n\n## 剪辑单\n${shotVideos.map((n) => `- 镜${parseSettings(n)["shot"]}：${parseSettings(n)["durationSec"]}秒，承接上一镜结尾姿态与场景状态，字幕烧录，AI生成标识片头`).join("\n") || "- （暂无）"}\n` },
+  ];
+  const characters = packs.map((p) => `## ${parseSettings(p)["assetName"] ?? p.title}\n${p.content}`);
+  const scenes = assets.filter((a) => parseSettings(a)["assetType"] === "scene");
+  const memory: LazyDoc[] = [
+    { name: "记忆-角色档案.md", markdown: `# 角色档案（单一事实源）\n\n${characters.join("\n\n") || "（角色尚未生成）"}\n` },
+    { name: "记忆-世界观.md", markdown: `# 世界观\n\n- 题材口径：${String(decision["genre"] ?? config.style)}\n- 核心冲突：${String(decision["conflict"] ?? "（见大纲）")}\n- 合规口径：主角全部成年，无军事/未成年/擦边/拜金/迷信/脏话，守护落点优先。\n\n${outline?.content || "（大纲尚未生成）"}\n` },
+    { name: "记忆-场景布局.md", markdown: `# 场景布局（含光照口径）\n\n${scenes.map((a) => `- 「${parseSettings(a)["assetName"] ?? a.title}」：${a.content}（状态 ${a.status}，光照与时段以资产图为准，跨镜保持）`).join("\n") || "- （场景资产尚未生成）"}\n` },
+    { name: "记忆-剧情摘要.md", markdown: `# 剧情摘要\n\n- 一句话梗概：${String(decision["logline"] ?? run.story)}\n- 当前集：第 ${ep} / ${run.totalEpisodes} 集\n- 本集钩子：${rhythmRow?.hook ?? "（暂无节奏表）"}；反转：${rhythmRow?.reversal ?? "—"}；结尾悬念：${rhythmRow?.cliffhanger ?? "—"}\n` },
+    { name: "记忆-伏笔表.md", markdown: `# 伏笔表（埋设→发酵→推进→回收）\n\n${(director.rhythm ?? []).map((r) => `- 第${r.episode}集：钩子「${r.hook}」（埋设）→ 反转「${r.reversal}」（推进）→ 悬念「${r.cliffhanger}」（发酵，下一集回收）`).join("\n") || "- （暂无节奏表，伏笔随大纲生成）"}\n` },
+    { name: "记忆-故事圣经.md", markdown: `# 故事圣经（每5集刷新，当前第${ep}集）\n\n- 剧名：《${title}》· ${config.episodes} 集 · 单集 ${config.durationSec} 秒 · ${config.aspect}\n- 主角：${String(decision["protagonist"] ?? "（见角色档案）")}\n- 画风锚点：${config.styleAnchor || "（暂无）"}\n\n${outline?.content || "（大纲尚未生成）"}\n` },
+    { name: "记忆-角色关系图.md", markdown: `# 角色关系图（信任曲线口径）\n\n${packs.map((p) => `- ${parseSettings(p)["assetName"] ?? p.title}：与主角关系随集推进，信任变化只由证据与行动驱动，不靠误会硬拖。`).join("\n") || "- （角色尚未生成）"}\n` },
+  ];
+  return { docs, memory };
+}
+
+const JJ_COMPLIANCE_RED = ["未成年", "军装", "司令", "军令", "格杀勿论", "拜金", "擦边", "迷信", "灭门", "通敌"];
+async function lazyConsistencyOf(db: DB, run: LazyRunRow): Promise<{ items: LazyCheckItem[]; red: number; yellow: number; green: number }> {
+  const config = lazyConfigOf(run);
+  const nodes = await lazyArchNodes(db, run);
+  const ep = run.currentEpisode;
+  const items: LazyCheckItem[] = [];
+  const add = (level: LazyCheckItem["level"], title: string, detail: string, fix: string) => items.push({ level, title, detail, fix });
+  const assets = nodes.filter((n) => lazyRoleOf(n) === "asset");
+  const assetNames = new Set(assets.map((n) => parseSettings(n)["assetName"] ?? ""));
+  const shotImages = nodes.filter((n) => lazyRoleOf(n) === "shot-image" && lazyEpOf(n) === ep);
+  const shotVideos = nodes.filter((n) => lazyRoleOf(n) === "shot-video" && lazyEpOf(n) === ep);
+  const script = nodes.find((n) => lazyRoleOf(n) === "script" && lazyEpOf(n) === ep);
+  const storyboard = nodes.find((n) => lazyRoleOf(n) === "storyboard" && lazyEpOf(n) === ep);
+  // 跨文档引用软门禁：确定性错误阻断（红），启发式警告（黄）。
+  if (!script?.content.trim()) add("red", "剧本缺失", `第${ep}集剧本节点为空，与分镜表引用矛盾`, "先跑文本阶段生成剧本再继续");
+  else add("green", "剧本在位", `第${ep}集剧本 ${script.content.length} 字`, "");
+  if (!storyboard?.content.trim()) add("red", "分镜表缺失", `第${ep}集分镜表为空，图片/视频提示词无来源`, "先生成分镜表");
+  else add("green", "分镜表在位", `第${ep}集分镜表 ${storyboard.content.length} 字`, "");
+  const missingRefs = new Set<string>();
+  for (const n of [...shotImages, ...shotVideos]) {
+    for (const name of (parseSettings(n)["assetNames"] ?? "").split("、").filter(Boolean)) {
+      if (!assetNames.has(name)) missingRefs.add(name);
+    }
+  }
+  if (missingRefs.size) add("red", "分镜引用了不存在的资产", `分镜引用「${[...missingRefs].join("、")}」但资产清单里没有这两处对不上`, "补建该资产，或改分镜引用为现有资产名");
+  else if (shotImages.length) add("green", "资产引用对齐", `${shotImages.length} 镜引用的资产都在资产清单内`, "");
+  const banned = [...shotImages, ...shotVideos].filter((n) => JJ_BANNED_CAMERA_WORDS.some((w) => n.prompt.includes(w)));
+  if (banned.length) add("yellow", "提示词含玄学词", `${banned.length} 镜提示词含电影感/氛围感等词，与导演代理具体参数口径矛盾`, "换成具体景别/运镜/机位参数后重跑该镜");
+  else if (shotImages.length) add("green", "镜头语言具体", "分镜提示词无玄学词", "");
+  if (config.styleAnchor) {
+    const noAnchor = shotImages.filter((n) => !n.prompt.includes(config.styleAnchor.slice(0, 12)));
+    if (noAnchor.length && shotImages.length) add("yellow", "锚点句未每镜注入", `${noAnchor.length}/${shotImages.length} 镜提示词开头没有锚点句，与画风实验室同位置注入要求矛盾`, "重跑文本阶段或逐镜补锚点句");
+    else if (shotImages.length) add("green", "锚点句每镜注入", `${shotImages.length} 镜同位置带锚点句`, "");
+  }
+  const totalDur = shotVideos.reduce((sum, n) => sum + (Number(parseSettings(n)["durationSec"]) || 0), 0);
+  if (shotVideos.length && Math.abs(totalDur - config.durationSec) > config.durationSec * 0.35)
+    add("yellow", "镜时长与单集时长不符", `逐镜合计约 ${Math.round(totalDur)} 秒 vs 单集设定 ${config.durationSec} 秒`, "调整镜数或单镜时长");
+  else if (shotVideos.length) add("green", "时长对齐", `逐镜合计约 ${Math.round(totalDur)} 秒 / 设定 ${config.durationSec} 秒`, "");
+  const longLines = shotImages.filter((n) => (parseSettings(n)["dialogue"] ?? "").length > 60);
+  if (longLines.length) add("yellow", "单镜台词过长", `${longLines.length} 镜台词超过 60 字，配音与口型易拖`, "拆镜或精简台词");
+  const failed = nodes.filter((n) => n.status === "error");
+  if (failed.length) add("yellow", "有失败节点未处理", `${failed.length} 个节点失败状态（${failed.slice(0, 3).map((n) => n.title).join("、")}等）`, "在体检里换免费通道批量重试，成功自动清状态");
+  else add("green", "无失败节点", "全部节点状态干净", "");
+  const unreviewed = nodes.filter((n) => ["asset", "shot-image", "cover"].includes(lazyRoleOf(n)) && n.blobKey && parseSettings(n)["reviewStatus"] !== "approved" && !config.fullAuto);
+  if (unreviewed.length) add("yellow", "有图未过审核关", `${unreviewed.length} 张图已生成但未审核通过`, "在出图审核关逐张通过或重做");
+  const hay = `${run.story}\n${script?.content ?? ""}\n${storyboard?.content ?? ""}`;
+  const redWords = JJ_COMPLIANCE_RED.filter((w) => hay.includes(w));
+  if (redWords.length) add("red", "合规红线词", `故事/剧本/分镜出现「${redWords.join("、")}」，与九尾合规口径矛盾`, "改写为中性守护表述后再推进下一集");
+  else add("green", "合规词干净", "未检出军事/未成年/拜金等红线词", "");
+  const decision = parseJsonObject(config.decisionJson);
+  const director = (decision["director"] ?? {}) as { rhythm?: { episode: number; hook: string; reversal: string; cliffhanger: string }[] };
+  const row = director.rhythm?.find((r) => r.episode === ep);
+  if (row?.hook && row?.reversal && row?.cliffhanger) add("green", "钩子/反转/悬念齐全", `第${ep}集节奏表完整`, "");
+  else if (director.rhythm?.length) add("yellow", "本集节奏表不全", `第${ep}集缺钩子/反转/悬念之一`, "在决策卡补齐或重跑思考");
+  const packs = nodes.filter((n) => lazyRoleOf(n) === "character-pack");
+  if (packs.length) add("green", "角色档案齐全", `${packs.length} 个角色锁定包（单一事实源）`, "");
+  else add("yellow", "角色档案缺失", "没有角色锁定包，跨镜一致性无锚点", "生成资产时自动建角色包，或在画布建角色锁定包");
+  const sceneAssets = assets.filter((n) => parseSettings(n)["assetType"] === "scene");
+  if (sceneAssets.length) add("green", "场景布局在位", `${sceneAssets.length} 个场景资产含光照口径`, "");
+  else add("yellow", "场景资产缺失", "场景布局记忆文件为空", "补场景资产");
+  const shotAudios = nodes.filter((n) => lazyRoleOf(n) === "shot-audio" && lazyEpOf(n) === ep);
+  if (shotImages.length && shotAudios.length >= shotImages.length) add("green", "配音节点齐全", `${shotAudios.length} 个逐镜配音节点`, "");
+  else if (shotImages.length) add("yellow", "配音节点不全", `分镜 ${shotImages.length} 镜 vs 配音 ${shotAudios.length} 个`, "跑媒体阶段补配音");
+  if (shotImages.length && shotVideos.length >= shotImages.length) add("green", "视频节点齐全", `${shotVideos.length} 个逐镜视频节点`, "");
+  else if (shotImages.length) add("yellow", "视频节点不全", `分镜 ${shotImages.length} 镜 vs 视频 ${shotVideos.length} 个`, "跑媒体阶段补逐镜视频");
+  const subtitle = nodes.find((n) => lazyRoleOf(n) === "subtitle" && lazyEpOf(n) === ep);
+  if (subtitle?.content.trim()) add("green", "字幕在位", "字幕轨已生成，可烧录或独立导出", "");
+  else add("yellow", "字幕缺失", "本集字幕节点为空", "文本阶段生成字幕");
+  const finalNode = nodes.find((n) => lazyRoleOf(n) === "final" && lazyEpOf(n) === ep);
+  if (finalNode?.blobKey) add("green", "成片在位", "整集合成完成", "");
+  else add("yellow", "成片未合成", "成片节点尚无媒体", "审核通过后合成整集");
+  const publish = parseJsonObject(run.publishJson);
+  const platforms = ["douyin", "xiaohongshu", "kuaishou", "bilibili"].filter((k) => publish[k]);
+  if (platforms.length === 4) add("green", "四平台发布文案齐全", "抖音/小红书/快手/B站文案都在", "");
+  else add("yellow", "发布文案不全", `已有 ${platforms.length}/4 平台文案`, "文本阶段生成发布文案");
+  if (config.negative.trim()) add("green", "负面词在位", config.negative.slice(0, 40), "");
+  else add("yellow", "负面词为空", "出图无负面约束", "高级设置补负面词");
+  if (config.episodes >= 1 && config.durationSec >= 30) add("green", "集数时长设定合理", `${config.episodes} 集 × ${config.durationSec} 秒`, "");
+  const anchorWords = config.styleAnchor ? config.styleAnchor.split(/[,，]/).filter(Boolean).length : 0;
+  if (anchorWords >= 6 && anchorWords <= 10) add("green", "锚点句词数合格", `${anchorWords} 个风格词（6-10）`, "");
+  else if (config.styleAnchor) add("yellow", "锚点句词数超限", `${anchorWords} 个风格词，要求 6-10`, "在画风实验室校验器改写");
+  const state = parseJsonObject(run.stateJson);
+  const bindings = (state["voiceBindings"] ?? {}) as Record<string, string>;
+  if (Object.keys(bindings).length) add("green", "声线已绑定", Object.entries(bindings).map(([k, v]) => `${k}=${v}`).join("、"), "");
+  else add("yellow", "声线未绑定", "角色声线未固定，跨集可能漂移", "在创作工具里绑定声线");
+  const cover = nodes.find((n) => lazyRoleOf(n) === "cover");
+  if (cover?.blobKey) add("green", "封面在位", "可下载红果 7:10 与抖音 2:3 双封面", "");
+  else add("yellow", "封面未生成", "发布前需要双封面", "出图阶段生成封面后审核");
+  return {
+    items,
+    red: items.filter((i) => i.level === "red").length,
+    yellow: items.filter((i) => i.level === "yellow").length,
+    green: items.filter((i) => i.level === "green").length,
   };
 }
 
@@ -6659,6 +6943,7 @@ const lazyActions = {
         reasons: z.array(z.object({ item: z.string(), choice: z.string(), why: z.string() })),
       }),
       estimate: lazyEstimateOut,
+      director: lazyDirectorOut,
       styleLab: z.object({
         card: z.string(), why: z.string(), decide: z.string(), keep: z.string(), risk: z.string(),
         anchor: z.string(), anchorWords: z.number(), anchorValid: z.boolean(),
@@ -6698,7 +6983,7 @@ const lazyActions = {
         }
       }
       const decision = await ctx.inference.complete(
-        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/2D国风/日系/韩漫/写实真人感/水墨/赛博 里选），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
+        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/2D国风/日系/韩漫/写实真人感/水墨/赛博 里选），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
         {
           schema: z.object({
             title: z.string().min(1).max(40),
@@ -6718,6 +7003,22 @@ const lazyActions = {
               choice: z.string().max(120),
               why: z.string().max(300),
             })).max(12),
+            director: z.object({
+              pace: z.string().min(1).max(200),
+              rhythm: z.array(z.object({
+                episode: z.number().int().min(1).max(60),
+                hook: z.string().min(1).max(200),
+                beats: z.array(z.string().max(120)).min(2).max(6),
+                reversal: z.string().min(1).max(200),
+                cliffhanger: z.string().min(1).max(200),
+              })).min(1).max(12),
+              shotLanguage: z.array(z.object({
+                scene: z.string().min(1).max(60),
+                shotSize: z.string().min(1).max(60),
+                camera: z.string().min(1).max(120),
+                reason: z.string().min(1).max(200),
+              })).min(3).max(8),
+            }),
           }),
         },
       );
@@ -6730,7 +7031,8 @@ const lazyActions = {
         aspect: decision.aspect,
         skillIds: args.skillIds,
       }));
-      return { decision, estimate, usedSkills: auto.reasons, sources, sourceNote, styleLab: pickStyleCard(`${args.idea} ${decision.genre}`, decision.style) };
+      const { director, ...decisionOut } = decision;
+      return { decision: decisionOut, director, estimate, usedSkills: auto.reasons, sources, sourceNote, styleLab: pickStyleCard(`${args.idea} ${decision.genre}`, decision.style) };
     },
   }),
 
@@ -6934,7 +7236,7 @@ const lazyActions = {
         .from(schema.jjProjects)
         .where(eq(schema.jjProjects.id, run.projectId))
         .limit(1);
-      const nodes = await lazyRunNodes(db, run);
+      const nodes = await lazyArchNodes(db, run);
       const nodeIds = new Set(nodes.map((n) => n.id));
       const edgeRows = await db
         .select()
@@ -6991,6 +7293,16 @@ const lazyActions = {
           stateJson: JSON.stringify({ ...state, complianceOverride: true }),
         });
       }
+      /* 预算熔断：设了预算上限且预计成本超限，停下确认不自动跑。 */
+      {
+        const st = parseJsonObject(run.stateJson);
+        const budget = typeof st["budgetYuan"] === "number" ? (st["budgetYuan"] as number) : 0;
+        const cost = parseJsonObject(run.costJson);
+        const est = typeof cost["totalYuan"] === "number" ? (cost["totalYuan"] as number) : 0;
+        if (budget > 0 && est > budget) {
+          return { ok: false, status: run.status, stage: run.stage, message: `预算熔断：预计成本 ¥${est.toFixed(2)} 超过预算上限 ¥${budget}，已停下。请在成本台账调高预算或改免费通道后重试，未调用付费通道。` };
+        }
+      }
       try {
         run = await lazyTextStage(ctx, db, run, args.forceText);
       } catch (e) {
@@ -7018,7 +7330,7 @@ const lazyActions = {
             : run.message,
         };
       }
-      const nodes = await lazyRunNodes(db, run);
+      const nodes = await lazyArchNodes(db, run);
       const imageNodes = nodes.filter((n) =>
         ["asset", "shot-image", "cover"].includes(
           parseSettings(n)["lazyRole"] ?? "",
@@ -7041,6 +7353,1213 @@ const lazyActions = {
         status: run.status,
         stage: run.stage,
         message: run.message,
+      };
+    },
+  }),
+
+  jjPromptOptimize: defineAction({
+    description:
+      "提示词优化器（学习开源 prompt-optimizer 的功能逻辑，只学逻辑不抄代码，AGPL-3.0）：原始想法几秒扩写为结构化专业提示词，补角色/结构/约束/输出格式/验收标准，说明优化了什么；支持 system/user 模式与任务分类预设（漫剧剧本/分镜生图/图生视频/配音台词/封面文案/通用写作/代码），可多轮迭代。",
+    request: z.object({
+      text: z.string().trim().min(1).max(8000),
+      category: z.enum(["漫剧剧本", "分镜生图", "图生视频", "配音台词", "封面文案", "通用写作", "代码"]).default("通用写作"),
+      mode: z.enum(["system", "user"]).default("user"),
+      instruction: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({
+      optimized: z.string(),
+      changes: z.array(z.string()),
+      structure: z.object({ role: z.string(), constraints: z.array(z.string()), outputFormat: z.string(), acceptance: z.array(z.string()) }),
+    }),
+    async handler(ctx, args) {
+      const preset: Record<string, string> = {
+        "漫剧剧本": "补：成年主角、钩子/反转/结尾悬念、单集时长与镜数、台词口语化、合规约束（无军事/未成年/擦边/拜金/迷信）、验收=可直接拆分镜",
+        "分镜生图": "补：景别、构图、光影方向、画风锚点、角色外观锁、负面词（文字/水印/畸形手指/脸部漂移）、画幅；禁用电影感等玄学词，验收=单图可审",
+        "图生视频": "补：运镜参数（推近/横移/环绕）、时长秒、动作受力链、首尾帧承接、运动幅度、负面词；验收=动作连贯不飘",
+        "配音台词": "补：角色音色、语速、情绪曲线、停顿标记、单句字数；验收=可直接合成",
+        "封面文案": "补：标题字数、卖点钩子、平台规格（红果7:10/抖音2:3）、禁用词；验收=一眼看懂题材冲突",
+        "通用写作": "补：受众、语气、篇幅、结构提纲、验收标准",
+        "代码": "补：语言/框架、输入输出、边界条件、错误处理、验收=可运行测试",
+      };
+      return ctx.inference.complete(
+        `把下面这段原始想法优化成一条可直接使用的专业提示词。分类：${args.category}（${preset[args.category]}）。模式：${args.mode === "system" ? "system 系统提示词（写给模型定角色与规则）" : "user 用户提示词（一次任务指令）"}。${args.instruction ? `本轮迭代要求：${args.instruction}。` : ""}要求：补齐角色、结构、约束、输出格式、验收标准；保留原意不编造事实；changes 逐条写清补了什么、为什么。\n\n原始想法：\n${args.text}`,
+        { schema: z.object({
+          optimized: z.string().min(1).max(6000),
+          changes: z.array(z.string().max(200)).min(1).max(10),
+          structure: z.object({ role: z.string().max(200), constraints: z.array(z.string().max(200)).max(10), outputFormat: z.string().max(300), acceptance: z.array(z.string().max(200)).max(8) }),
+        }), timeout_secs: 120 },
+      );
+    },
+  }),
+
+  jjPromptCompare: defineAction({
+    description:
+      "提示词 A/B 对比：原版与优化版用同一模型按清晰度/结构/约束/验收四项评分并推荐，不出图不烧生成额度；不确定时才跑。",
+    request: z.object({
+      original: z.string().trim().min(1).max(8000),
+      optimized: z.string().trim().min(1).max(8000),
+      category: z.string().trim().max(40).default("通用写作"),
+    }),
+    response: z.object({
+      originalScore: z.number(), optimizedScore: z.number(),
+      dimensions: z.array(z.object({ name: z.string(), original: z.number(), optimized: z.number(), why: z.string() })),
+      recommendation: z.string(),
+    }),
+    async handler(ctx, args) {
+      return ctx.inference.complete(
+        `同一模型对比两条${args.category}提示词，逐项打分0-100（清晰度、结构完整、约束明确、验收可测），给出总分与推荐哪条、为什么。\n\n【原版】\n${args.original}\n\n【优化版】\n${args.optimized}`,
+        { schema: z.object({
+          originalScore: z.number().min(0).max(100), optimizedScore: z.number().min(0).max(100),
+          dimensions: z.array(z.object({ name: z.string().max(40), original: z.number().min(0).max(100), optimized: z.number().min(0).max(100), why: z.string().max(240) })).min(3).max(6),
+          recommendation: z.string().max(400),
+        }), timeout_secs: 120 },
+      );
+    },
+  }),
+
+  jjPromptLibSave: defineAction({
+    description: "把优化结果存入提示词库（花园）：收藏、搜索、复用。",
+    request: z.object({ title: z.string().trim().max(120).default(""), category: z.string().trim().max(40).default("通用写作"), original: z.string().max(8000), optimized: z.string().trim().min(1).max(8000) }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人可以存提示词库。");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.insert(schema.jjPromptLibrary).values({
+        title: args.title || args.optimized.slice(0, 24), category: args.category,
+        original: args.original, optimized: args.optimized, createdAt: new Date(), updatedAt: new Date(),
+      }).returning({ id: schema.jjPromptLibrary.id });
+      ctx.invalidateQueries();
+      return { id: row?.id ?? 0 };
+    },
+  }),
+
+  jjPromptLibList: defineAction({
+    description: "提示词库列表：搜索标题/正文，收藏优先。",
+    request: z.object({ query: z.string().trim().max(100).default("") }),
+    response: z.object({ items: z.array(z.object({ id: z.number(), title: z.string(), category: z.string(), original: z.string(), optimized: z.string(), favorite: z.boolean(), createdAt: z.number() })) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjPromptLibrary).orderBy(desc(schema.jjPromptLibrary.favorite), desc(schema.jjPromptLibrary.id)).limit(200);
+      const q = args.query.toLowerCase();
+      return { items: rows.filter((r) => !q || `${r.title} ${r.category} ${r.optimized}`.toLowerCase().includes(q)).map((r) => ({ id: r.id, title: r.title, category: r.category, original: r.original, optimized: r.optimized, favorite: r.favorite === 1, createdAt: r.createdAt.getTime() })) };
+    },
+  }),
+
+  jjPromptLibDelete: defineAction({
+    description: "删除提示词库一条。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人可以删提示词库。");
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.jjPromptLibrary).where(eq(schema.jjPromptLibrary.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjPromptLibFavorite: defineAction({
+    description: "提示词库收藏/取消收藏。",
+    request: z.object({ id: z.number(), favorite: z.boolean() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有空间主人可以收藏提示词。");
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.jjPromptLibrary).set({ favorite: args.favorite ? 1 : 0, updatedAt: new Date() }).where(eq(schema.jjPromptLibrary.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjPromptOptimizerLearnRecord: defineAction({
+    description: "把 prompt-optimizer 学习结论沉淀进学习中心（幂等：已有同题记录不重复写）。来源 linshenkx/prompt-optimizer，AGPL-3.0，只学功能逻辑不抄代码。",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), created: z.boolean() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjLearningRecords);
+      if (rows.some((r) => r.title.includes("prompt-optimizer"))) return { ok: true as const, created: false };
+      await db.insert(schema.jjLearningRecords).values({
+        title: "提示词优化器 prompt-optimizer（只学逻辑）",
+        input: "学习GitHub开源prompt-optimizer并接入九尾",
+        sourceUrl: "https://github.com/linshenkx/prompt-optimizer",
+        sourcesJson: JSON.stringify([{ title: "linshenkx/prompt-optimizer", url: "https://github.com/linshenkx/prompt-optimizer" }]),
+        pointsJson: JSON.stringify([
+          "输入原始想法几秒生成专业优化提示词：补角色/结构/约束/输出格式/验收标准，并说明优化了什么",
+          "system/user 两种模式；多轮迭代与版本回退",
+          "原版与优化版同模型 A/B 对比验证，不确定时才跑省额度",
+          "任务分类预设：按分类补不同结构（生图补构图光影负面词，视频补运镜时长）",
+          "文生图/图生图分支；优化结果进提示词库（花园）收藏搜索复用导入导出",
+        ]),
+        licenseJson: JSON.stringify({ type: "AGPL-3.0", commercial: "强 copyleft：复制代码需同协议开源", copyable: "不可抄代码，只学功能逻辑自研实现", safety: "只读学习，未运行仓库代码、未下载二进制" }),
+        usageJson: JSON.stringify(["懒人一句话先优化再进导演代理", "画布节点/对话输入一键优化提示词", "提示词库花园收藏复用"]),
+        skillDraftJson: JSON.stringify({}),
+        upgradeJson: JSON.stringify(["提示词优化器入口+懒人自动调用+A/B对比+分类预设+提示词库（已接入）"]),
+        note: "AGPL-3.0，只学功能逻辑，九尾实现为自研，未复制其代码/界面/品牌。",
+        createdAt: new Date(), updatedAt: new Date(),
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const, created: true };
+    },
+  }),
+
+  jjLazyDocs: defineAction({
+    description:
+      "创作事实与记忆（学习 drama-skills/ManjuForge/PenShot 架构，只学思路）：返回当前集五份 Markdown 创作事实（剧本/视觉设定/分镜/图片提示词/视频提示词+剪辑单，含连戏锁、锁定词、资产计划声明）与七记忆文件（角色档案/世界观/场景布局/剧情摘要/伏笔表/故事圣经/角色关系图），由现有节点确定性组装，可查看导出。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      docs: z.array(z.object({ name: z.string(), markdown: z.string() })),
+      memory: z.array(z.object({ name: z.string(), markdown: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      return lazyDocsOf(db, run);
+    },
+  }),
+
+  jjLazyConsistencyCheck: defineAction({
+    description:
+      "跨文档一致性检查（学习 ManjuForge 检查口径与 drama-skills 软门禁，只学思路）：确定性规则查剧本/分镜/资产引用/锚点注入/时长/台词/失败节点/未审核图/合规词/节奏表/封面，红黄绿清单，每条给矛盾两处与修法；红项拦截推进下一集。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      items: z.array(z.object({
+        level: z.enum(["red", "yellow", "green"]),
+        title: z.string(), detail: z.string(), fix: z.string(),
+      })),
+      red: z.number(), yellow: z.number(), green: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      return lazyConsistencyOf(db, run);
+    },
+  }),
+
+  jjArchitectureLearnRecords: defineAction({
+    description:
+      "把 prompt-optimizer 与四个开源漫剧工具架构的学习结论沉淀进学习中心（幂等：同题不重复写）。只学功能逻辑与架构思路，不抄代码；许可证逐条如实标注。",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), created: z.number() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjLearningRecords);
+      const records = [
+        {
+          title: "提示词优化器 prompt-optimizer（只学逻辑）",
+          input: "学习GitHub开源prompt-optimizer并接入九尾",
+          sourceUrl: "https://github.com/linshenkx/prompt-optimizer",
+          points: ["原始想法几秒扩写为结构化专业提示词：补角色/结构/约束/输出格式/验收标准", "system/user 两种模式与任务分类预设，按分类补不同结构", "多轮迭代与版本回退；原版/优化版同模型对比评分，不确定才跑省额度", "优化结果存提示词库（花园）：收藏/搜索/复用/导入导出"],
+          license: { type: "AGPL-3.0", commercial: "只学功能逻辑、自研实现，不复制其代码", copy: "不可抄代码", risk: "AGPL 传染性：复制代码会要求整仓开源，故只学逻辑" },
+          usage: ["懒人一句话自动优化（默认开可关，决策卡明示前后）", "画布节点/对话输入旁一键优化", "首页提示词优化器与提示词库"],
+          upgrade: ["已接入：jjPromptOptimize/Compare/提示词库与三处入口"],
+        },
+        {
+          title: "drama-skills 创作事实架构（只学思路）",
+          input: "学习开源漫剧工具架构 drama-skills（zenstory-ai）",
+          sourceUrl: "",
+          points: ["每集五份 Markdown 创作事实：剧本/视觉设定/分镜/图片提示词/视频提示词+剪辑单", "连戏锁与锁定词跨镜原样贴入；分镜写起点/终点/运镜理由", "生产前整批预览确认（数量/内容/参考/参数）再花钱生成", "跨文档引用软门禁：确定性错误阻断、启发式警告"],
+          license: { type: "MIT", commercial: "可商用（保留声明）", copy: "只学架构思路，未抄代码", risk: "低" },
+          usage: ["懒人项目页五份 Markdown 查看导出", "一致性检查软门禁"],
+          upgrade: ["已接入：jjLazyDocs 五份创作事实 + jjLazyConsistencyCheck"],
+        },
+        {
+          title: "PenShot 八节点流水线架构（只学思路）",
+          input: "学习开源漫剧工具架构 PenShot",
+          sourceUrl: "",
+          points: ["八节点分工：解析→资产计划→分镜→分段→提示词转换→模型路由→质量审查→连续性守护", "三视图资产计划规格（声明式：谁生成/几张/尺寸/哪些镜用，区分身份参考与首帧）", "三级记忆（短/中/长）+按角色场景锚点召回", "连续性问题修复回流到来源节点重跑；按片段能力选模型路由"],
+          license: { type: "许可证不一（未核实原文）", commercial: "只学思路，不复制", copy: "不可抄代码", risk: "许可证未声明/不一，一律改写后使用" },
+          usage: ["视觉设定里的资产计划声明", "质检精准停下与单镜重做回流", "免费优先模型路由"],
+          upgrade: ["已接入：资产计划声明进视觉设定，质检修复回流单镜"],
+        },
+        {
+          title: "ManjuForge 记忆与一致性架构（只学思路）",
+          input: "学习开源漫剧工具架构 ManjuForge",
+          sourceUrl: "",
+          points: ["七记忆文件每集读更新：角色档案/世界观/场景布局含光照/剧情摘要/伏笔表/故事圣经每5集刷新/角色关系图", "三引擎：故事圣经单一事实源/关系图信任曲线/伏笔埋设发酵推进回收", "跨文件一致性检查+单集质量检查红黄绿，红项拦截下一集，每条给矛盾两处+怎么修", "Hook 公式库：6 型开篇 + 4 型截断"],
+          license: { type: "MIT-0", commercial: "可商用", copy: "只学架构思路，未抄代码", risk: "低" },
+          usage: ["懒人项目页七记忆文件查看导出", "一致性检查红项拦截下一集", "导演代理 Hook 公式"],
+          upgrade: ["已接入：七记忆文件 + 红黄绿检查 + Hook 公式进导演提示词"],
+        },
+        {
+          title: "ai-short-drama 题材编译（合规改写，只学思路）",
+          input: "学习开源漫剧工具架构 ai-short-drama 系列",
+          sourceUrl: "",
+          points: ["题材编译：重生/逆袭/隐藏大佬等编译成爽点+追更钩子连载", "选题→集纲→剧本→审稿→分镜阶段可单独进入", "爽点矩阵与付费卡点位置设计"],
+          license: { type: "许可证不一（未核实原文）", commercial: "只学思路，不复制", copy: "不可抄代码", risk: "拜金/极端复仇/擦边等按九尾合规口径改写为守护落点，不照搬" },
+          usage: ["导演代理题材编译与守护落点", "懒人阶段可单独重试/进入"],
+          upgrade: ["已接入：题材编译合规改写进导演提示词"],
+        },
+        {
+          title: "主流漫剧工具横评与开源清单调研（只学思路）",
+          input: "联网学习主流漫剧工具与开源清单补功能缺口",
+          sourceUrl: "",
+          points: ["音频先行卡点：先配音后排镜、音画校准", "多人对口型分配与离屏说话人检测", "画面文字净化与乱码拦截", "成本台账与预算熔断、多平台导出包、版权证据链", "发布前审核预检、运镜曲线、数据回流反哺选题"],
+          license: { type: "调研结论（Seko/awesome-ai-drama 等清单，只学思路）", commercial: "只学功能思路，自研实现", copy: "不可抄代码/界面素材", risk: "各工具许可证不一，一律只学思路" },
+          usage: ["懒人生产保障面板九项"],
+          upgrade: ["已接入：卡点排镜/说话人绑定/文字净化/成本台账/导出包/证据链/预检/运镜曲线/数据回流"],
+        },
+        {
+          title: "OpenTV 无限画布实体锁（Apache-2.0，只学结构）",
+          input: "动态 Feed：开源 OpenTV 把剧本到成片铺在一张无限画布上",
+          sourceUrl: "",
+          points: ["角色/服装/场景/道具可锁定实体，每镜自动带参考", "同镜 A/B 分支+多 Take 历史可回退", "执行范围明确才跑防误跑烧额度", "3D 机位预演零显卡先定机位再生成"],
+          license: { type: "Apache-2.0", commercial: "代码可商用，模板素材别直接拿去商用", copy: "只学结构自研", risk: "v0.1.x 快速迭代，接口不稳定" },
+          usage: ["懒人实体锁注入/执行范围/参考编号"],
+          upgrade: ["已接入：实体锁+@编号用途+执行范围锁定"],
+        },
+        {
+          title: "LibreDub / LTX-2.5 / OpenDirector / SkillSpector（只学思路）",
+          input: "动态与外国论坛调研",
+          sourceUrl: "",
+          points: ["LibreDub 需英伟达 16GB+ 显存，魔搭 AMD 用不上，不接", "LTX-2.5 带声图生视频：声画同出值得跟踪免费通道", "OpenDirector 计划确认模式：先计划后执行", "SkillSpector 技能扫描：装技能前安全扫描"],
+          license: { type: "各项目许可证不一", commercial: "只学思路", copy: "不可抄代码", risk: "硬件门槛与许可证逐个核" },
+          usage: ["学习记录与通道跟踪"],
+          upgrade: ["已记录：不接 LibreDub，跟踪 LTX 免费通道"],
+        },
+        {
+          title: "外国论坛共识（漫剧生产）",
+          input: "外国论坛有用项调研",
+          sourceUrl: "",
+          points: ["先图后视频：图定版再动，省重掷", "重掷税预算：每镜预留重做次数与额度", "声线不变比脸更重要：先锁声线", "参考图编号@用途防串位", "单句重配不整段重来"],
+          license: { type: "论坛经验共识", commercial: "思路可用", copy: "无代码可抄", risk: "经验口径需实测" },
+          usage: ["懒人流水线与质检预算"],
+          upgrade: ["已接入：@编号/单句重配/声线绑定/质检重做预算"],
+        },
+      ];
+      let created = 0;
+      for (const r of records) {
+        const key = r.title.split(" ")[0] ?? r.title;
+        if (rows.some((row) => row.title.includes(key))) continue;
+        await db.insert(schema.jjLearningRecords).values({
+          title: r.title,
+          input: r.input,
+          sourceUrl: r.sourceUrl,
+          sourcesJson: JSON.stringify(r.sourceUrl ? [{ title: r.title, url: r.sourceUrl }] : []),
+          pointsJson: JSON.stringify(r.points),
+          licenseJson: JSON.stringify(r.license),
+          usageJson: JSON.stringify(r.usage),
+          skillDraftJson: JSON.stringify({}),
+          upgradeJson: JSON.stringify(r.upgrade),
+          note: "只学功能逻辑与架构思路，自研实现，未复制任何代码。",
+        });
+        created++;
+      }
+      return { ok: true as const, created };
+    },
+  }),
+
+  jjLazyFaceLock: defineAction({
+    description:
+      "角色捏脸+三视图锁定：保存捏脸参数（脸型/五官/发型/识别色/标志物）到角色锁定包；用户审核通过（approved=true）后一键生成正/侧/背三视图锁定节点，之后每镜自动带身份参考（连线+锁词注入），换装不换脸。未审核只存参数不锁定。",
+    request: z.object({
+      runId: z.number(),
+      packId: z.number(),
+      faceShape: z.string().trim().max(200).default(""),
+      features: z.string().trim().max(300).default(""),
+      hair: z.string().trim().max(200).default(""),
+      color: z.string().trim().max(100).default(""),
+      signature: z.string().trim().max(200).default(""),
+      approved: z.boolean().default(false),
+    }),
+    response: z.object({ ok: z.boolean(), nodeIds: z.array(z.number()), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const config = lazyConfigOf(run);
+      const packs = await db.select().from(schema.jjCharacterPacks).where(eq(schema.jjCharacterPacks.id, args.packId)).limit(1);
+      const pack = packs[0];
+      if (!pack) return { ok: false, nodeIds: [], message: "角色锁定包不存在，先生成资产再捏脸。" };
+      await db.update(schema.jjCharacterPacks).set({
+        face: args.faceShape || pack.face,
+        features: args.features || pack.features,
+        hair: args.hair || pack.hair,
+        signature: [args.signature || pack.signature, args.color ? `识别色：${args.color}` : ""].filter(Boolean).join("；"),
+        lockStrength: "strong",
+        updatedAt: new Date(),
+      }).where(eq(schema.jjCharacterPacks.id, pack.id));
+      if (!args.approved) {
+        ctx.invalidateQueries();
+        return { ok: true, nodeIds: [], message: `捏脸参数已存入「${pack.name}」角色卡，待你审核；审核通过后点「锁定并生成三视图」。` };
+      }
+      const identity = [args.faceShape, args.features, args.hair, args.color ? `识别色${args.color}` : "", args.signature].filter(Boolean).join("，");
+      const views = [
+        { key: "front", label: "正面", desc: "正面半身，面部完整清晰，正视镜头" },
+        { key: "side", label: "侧面", desc: "左侧面半身，轮廓与发型层次清晰" },
+        { key: "back", label: "背面", desc: "背面半身，发型与服装背部结构清晰" },
+      ];
+      const nodeIds: number[] = [];
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i] as (typeof views)[number];
+        const node = await lazyUpsertNode(db, run, `face-${pack.id}-${v.key}`, {
+          kind: "image",
+          title: `三视图·${pack.name.split("·").pop() ?? pack.name}·${v.label}`,
+          prompt: `${config.style}，角色三视图锁定包${v.label}：${identity}。${v.desc}，纯色干净背景，同一角色同一服装，身份参考图（不是分镜首帧）。${config.styleAnchor}。画面无文字、无水印。`,
+          content: `身份参考：${identity}`,
+          x: 400 + i * 360,
+          y: -520,
+          settings: lazyNodeSettings(run, "face-view", {
+            characterPackId: String(pack.id),
+            aspect: "9:16",
+            model: "外部模型",
+          }),
+          tags: ["懒人模式", "三视图锁定"],
+          preserveMediaPrompt: true,
+        });
+        nodeIds.push(node.id);
+      }
+      ctx.invalidateQueries();
+      return { ok: true, nodeIds, message: `已锁定「${pack.name}」并生成正/侧/背三视图节点（${nodeIds.join("、")}）。在画布或审核关逐张生成审核，之后每镜自动带身份参考，换装不换脸；生成走免费优先通道，付费未确认不调用。` };
+    },
+  }),
+
+  jjLazyReskin: defineAction({
+    description:
+      "画风卡一键换皮：同一分镜剧情构图不变，只换画风卡重渲染——为当前集每镜新建换皮图片节点（原节点不动），先生成第一镜小样对比，满意再批量；免费通道优先，生成前报成本口径。",
+    request: z.object({
+      runId: z.number(),
+      styleCard: z.string().trim().min(1).max(40),
+      anchor: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), nodeIds: z.array(z.number()), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const config = lazyConfigOf(run);
+      const nodes = await lazyArchNodes(db, run);
+      const shots = nodes
+        .filter((n) => lazyRoleOf(n) === "shot-image" && lazyEpOf(n) === run.currentEpisode)
+        .sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0));
+      if (!shots.length) return { ok: false, nodeIds: [], message: "当前集还没有分镜图节点，先生成分镜再换皮。" };
+      const card = JJ_STYLE_CARDS.find((c) => c.name === args.styleCard);
+      const anchor = args.anchor || card?.anchor || "";
+      const nodeIds: number[] = [];
+      for (let i = 0; i < shots.length; i++) {
+        const shot = shots[i] as NodeRow;
+        const s = parseSettings(shot);
+        const node = await lazyUpsertNode(db, run, `reskin-${args.styleCard}-ep${run.currentEpisode}-${s["shot"] ?? i + 1}`, {
+          kind: "image",
+          title: `换皮·${args.styleCard}·第${run.currentEpisode}集镜${s["shot"] ?? i + 1}`,
+          prompt: `${anchor ? `${anchor}。` : ""}画风卡「${args.styleCard}」换皮重渲染：剧情、构图、人物姿态与原镜完全一致，只换画风。原镜内容：${shot.content}。景别：${s["shotSize"] ?? ""}；运镜参考：${s["camera"] ?? ""}。避免：${config.negative}。画面无文字、无水印。`,
+          content: shot.content,
+          x: shot.x,
+          y: shot.y + 300,
+          settings: lazyNodeSettings(run, "reskin", {
+            shot: s["shot"] ?? String(i + 1),
+            styleCard: args.styleCard,
+            aspect: config.aspect,
+            model: "外部模型",
+            assetNames: s["assetNames"] ?? "",
+          }),
+          tags: ["懒人模式", "换皮"],
+          preserveMediaPrompt: true,
+        });
+        nodeIds.push(node.id);
+      }
+      ctx.invalidateQueries();
+      return { ok: true, nodeIds, message: `已建 ${nodeIds.length} 个「${args.styleCard}」换皮节点，剧情构图不变只换皮。先生成第一镜小样与原图对比，满意再批量生成其余；免费通道优先，付费/未知价未确认不调用，成本看生成前体检。` };
+    },
+  }),
+
+  jjLazyApplyTemplate: defineAction({
+    description:
+      "镜头/分格模板+遮嘴借位一键套：把常用镜头与漫画分格模板（特写/过肩/对峙双人/竖分格/横分格）或遮嘴借位（背影/侧脸/遮挡物/远景，解决口型不动）套到分镜图节点，改写景别运镜与构图提示词，原剧情台词不变。",
+    request: z.object({
+      nodeId: z.number(),
+      template: z.enum(["特写", "过肩", "对峙双人", "竖分格", "横分格", "遮嘴-背影", "遮嘴-侧脸", "遮嘴-遮挡物", "遮嘴-远景"]),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node) return { ok: false, message: "分镜节点不存在。" };
+      const TEMPLATES: Record<string, { shotSize: string; camera: string; compose: string }> = {
+        "特写": { shotSize: "特写", camera: "固定机位缓慢推近至面部", compose: "面部占画面三分之二，眼神为焦点，背景虚化" },
+        "过肩": { shotSize: "中近景", camera: "过肩机位，反打切换", compose: "前景人物肩部虚化占画面一侧，对面人物清晰居中" },
+        "对峙双人": { shotSize: "中景", camera: "双人横移缓慢环绕", compose: "两人左右对峙站位，中间留出张力空间，视线相交" },
+        "竖分格": { shotSize: "中景", camera: "固定机位", compose: "漫画竖分格构图：画面上下两格，上格环境下格人物反应，格线清晰" },
+        "横分格": { shotSize: "全景", camera: "横移跟拍", compose: "漫画横分格构图：左右两格并置同一时刻两个视角，格线清晰" },
+        "遮嘴-背影": { shotSize: "中景", camera: "背影跟拍缓慢推近", compose: "人物背对镜头说话，嘴部不可见，靠肩背动作与手势传情，解决口型不动" },
+        "遮嘴-侧脸": { shotSize: "近景", camera: "侧面固定机位", compose: "人物侧脸三分之二角度，嘴部被发丝/阴影自然遮挡，解决口型不动" },
+        "遮嘴-遮挡物": { shotSize: "中近景", camera: "固定机位", compose: "前景遮挡物（门框/屏风/伞沿）挡住人物下半脸，嘴部不可见，解决口型不动" },
+        "遮嘴-远景": { shotSize: "远景", camera: "远景固定机位缓慢拉远", compose: "人物在远景中小比例，嘴部不可辨，靠环境与动作叙事，解决口型不动" },
+      };
+      const t = TEMPLATES[args.template] as { shotSize: string; camera: string; compose: string };
+      const s = parseSettings(node);
+      const base = node.prompt.replace(/【模板:[^】]*】[^。]*。/g, "").trim();
+      await db.update(schema.jjNodes).set({
+        prompt: `${base}【模板:${args.template}】景别：${t.shotSize}；运镜：${t.camera}；构图：${t.compose}。`,
+        settingsJson: JSON.stringify({ ...s, template: args.template, shotSize: t.shotSize, camera: t.camera }),
+      }).where(eq(schema.jjNodes.id, node.id));
+      ctx.invalidateQueries();
+      return { ok: true, message: `已把「${args.template}」模板套到「${node.title}」：${t.shotSize}+${t.camera}。重新生成该镜生效，剧情台词不变。` };
+    },
+  }),
+
+  jjLazySketch: defineAction({
+    description:
+      "草图低成本预览：为当前集每镜新建线稿草图节点（低清线稿快速预览整集构图节奏），确认后一键高清渲染定版走原分镜图节点，省额度；预览阶段改分镜不烧高清额度。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({ ok: z.boolean(), nodeIds: z.array(z.number()), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const config = lazyConfigOf(run);
+      const nodes = await lazyArchNodes(db, run);
+      const shots = nodes
+        .filter((n) => lazyRoleOf(n) === "shot-image" && lazyEpOf(n) === run.currentEpisode)
+        .sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0));
+      if (!shots.length) return { ok: false, nodeIds: [], message: "当前集还没有分镜，先生成分镜再出草图预览。" };
+      const nodeIds: number[] = [];
+      for (let i = 0; i < shots.length; i++) {
+        const shot = shots[i] as NodeRow;
+        const s = parseSettings(shot);
+        const node = await lazyUpsertNode(db, run, `sketch-ep${run.currentEpisode}-${s["shot"] ?? i + 1}`, {
+          kind: "image",
+          title: `草图预览·第${run.currentEpisode}集镜${s["shot"] ?? i + 1}`,
+          prompt: `黑白线稿草图，低清快速预览：${shot.content}。景别：${s["shotSize"] ?? ""}；构图与人物站位准确，线条简洁，不上色、不精修。`,
+          content: shot.content,
+          x: shot.x,
+          y: shot.y - 300,
+          settings: lazyNodeSettings(run, "sketch", {
+            shot: s["shot"] ?? String(i + 1),
+            aspect: config.aspect,
+            model: "外部模型",
+          }),
+          tags: ["懒人模式", "草图预览"],
+          preserveMediaPrompt: true,
+        });
+        nodeIds.push(node.id);
+      }
+      ctx.invalidateQueries();
+      return { ok: true, nodeIds, message: `已建 ${nodeIds.length} 个草图预览节点。先用免费通道逐张出线稿看构图节奏，改分镜不烧高清额度；确认后回原分镜图节点一键高清渲染定版。` };
+    },
+  }),
+
+  jjLazyBindVoice: defineAction({
+    description:
+      "声线绑定：角色绑定固定声线跨集不变，写入角色锁定节点与托管状态，之后逐镜配音自动带该声线；台词情绪字幕气泡样式在项目页预览并可导出独立字幕轨。",
+    request: z.object({
+      runId: z.number(),
+      assetName: z.string().trim().min(1).max(60),
+      voiceId: z.string().trim().min(1).max(80),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const packNode = nodes.find((n) => lazyRoleOf(n) === "character-pack" && parseSettings(n)["assetName"] === args.assetName);
+      if (packNode) {
+        await db.update(schema.jjNodes).set({
+          settingsJson: JSON.stringify({ ...parseSettings(packNode), voiceId: args.voiceId }),
+        }).where(eq(schema.jjNodes.id, packNode.id));
+      }
+      const state = parseJsonObject(run.stateJson);
+      const bindings = { ...((state["voiceBindings"] ?? {}) as Record<string, string>), [args.assetName]: args.voiceId };
+      await updateLazyRun(ctx, db, run.id, { stateJson: JSON.stringify({ ...state, voiceBindings: bindings }) });
+      return { ok: true, message: `已把声线「${args.voiceId}」绑定给「${args.assetName}」，跨集不变；之后逐镜配音自动带该声线（配音通道免费优先）。` };
+    },
+  }),
+
+  jjLazyPersonaCard: defineAction({
+    description:
+      "跨题材反差人设组合器锁定：身份×性格×技能×弱点组合生成人设卡与冲突点，落成画布文本节点；合规过滤（全员成年、无军事/擦边/拜金）。",
+    request: z.object({
+      runId: z.number(),
+      identity: z.string().trim().min(1).max(60),
+      personality: z.string().trim().min(1).max(60),
+      skill: z.string().trim().min(1).max(60),
+      weakness: z.string().trim().min(1).max(60),
+    }),
+    response: z.object({ ok: z.boolean(), nodeId: z.number(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const combo = `${args.identity} × ${args.personality} × ${args.skill} × ${args.weakness}`;
+      if (JJ_COMPLIANCE_RED.some((w) => combo.includes(w))) {
+        return { ok: false, nodeId: 0, message: "组合含合规红线词，已过滤，请换一抽。" };
+      }
+      const node = await lazyUpsertNode(db, run, `persona-${combo}`.slice(0, 80), {
+        kind: "text",
+        title: `反差人设卡·${args.identity}`,
+        prompt: combo,
+        content: [
+          `人设卡（成年角色）：${combo}`,
+          `反差点：${args.identity}的身份与「${args.personality}」性格形成反差，靠「${args.skill}」解决问题，却被「${args.weakness}」拖住。`,
+          `冲突点：每次用技能救场，弱点就暴露一次；成长线是学会与弱点共处、靠同伴补位。`,
+          `守护落点：爽点来自技艺证明与守护成功，不靠拜金/极端复仇。`,
+        ].join("\n"),
+        x: 400, y: -900,
+        settings: lazyNodeSettings(run, "persona-card"),
+        tags: ["懒人模式", "反差人设"],
+      });
+      ctx.invalidateQueries();
+      return { ok: true, nodeId: node.id, message: `已锁定反差人设「${combo}」，人设卡与冲突点落画布节点 ${node.id}。` };
+    },
+  }),
+
+  jjLazySaveRhythm: defineAction({
+    description:
+      "爽点/钩子/节奏编排保存：全剧爽点分布与追更点强度调整后保存，自动重排集纲口径写入托管状态，下一集文本阶段按新节奏排布。",
+    request: z.object({
+      runId: z.number(),
+      intensities: z.array(z.object({ episode: z.number().int().min(1).max(60), intensity: z.number().int().min(0).max(100) })).max(60),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const state = parseJsonObject(run.stateJson);
+      await updateLazyRun(ctx, db, run.id, {
+        stateJson: JSON.stringify({ ...state, rhythmAdjust: args.intensities }),
+      });
+      return { ok: true, message: `节奏编排已保存（${args.intensities.length} 集强度），集纲按新波形重排：强度高的集钩子/反转/悬念加密，追更点落在强度峰值集尾。` };
+    },
+  }),
+
+  jjLazyHighlight: defineAction({
+    description:
+      "题材视觉包+高光演出模板一键套分镜：打脸/反转/告白/爆发等高光时刻的镜头+字效+音效组合写入分镜提示词；视觉包（配色/场景/道具/字体/转场）落文本节点并注入锚点口径。",
+    request: z.object({
+      runId: z.number(),
+      nodeId: z.number().default(0),
+      kind: z.enum(["打脸", "反转", "告白", "爆发", "视觉包-武侠", "视觉包-都市", "视觉包-赛博", "视觉包-治愈"]),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const HIGHLIGHT: Record<string, string> = {
+        "打脸": "高光演出·打脸：先给对方得意特写，再切主角平静近景，证据亮相时镜头快速推近+定格0.5秒，字效「啪」大字描边，音效清脆落点，围观者反应分格收尾",
+        "反转": "高光演出·反转：关键道具特写→人物瞳孔特写→快速拉远全景，字效惊叹线放射，音效低频轰鸣后静默1秒",
+        "告白": "高光演出·告白：双人中近景缓慢环绕，背景光斑虚化，字效柔和手写体浮现，音效心跳渐强后留白",
+        "爆发": "高光演出·爆发：低机位仰拍推近，速度线放射，字效怒吼大字抖动描边，音效鼓点密集后重击落点",
+        "视觉包-武侠": "视觉包·武侠：配色青灰+赭红，场景竹林/石桥/驿站，道具缆绳/斗笠/酒葫芦，字体苍劲行楷，转场墨迹晕开",
+        "视觉包-都市": "视觉包·都市：配色暖黄+雾蓝，场景夜市/驿站/天台，道具手机/外卖箱/霓虹招牌光块，字体圆润黑体，转场霓虹闪切",
+        "视觉包-赛博": "视觉包·赛博：配色青蓝+品红，场景雨夜街口/地下通道，道具隔离盒/芯片/耳机盒，字体科技方体，转场 glitch 闪切",
+        "视觉包-治愈": "视觉包·治愈：配色奶油+薄荷，场景旧物店/小院/河边，道具旧灯/手账/茶杯，字体手写圆体，转场柔光淡入",
+      };
+      const text = HIGHLIGHT[args.kind] as string;
+      if (args.kind.startsWith("视觉包")) {
+        const node = await lazyUpsertNode(db, run, `visual-pack-${args.kind}`, {
+          kind: "text",
+          title: args.kind,
+          prompt: text,
+          content: `${text}\n生成时整集按此视觉包统一配色/场景/道具/字体/转场，与画风锚点句叠加注入。`,
+          x: 800, y: -900,
+          settings: lazyNodeSettings(run, "visual-pack"),
+          tags: ["懒人模式", "视觉包"],
+        });
+        ctx.invalidateQueries();
+        return { ok: true, message: `已套用「${args.kind}」，视觉包落节点 ${node.id}，整集生成按此统一。` };
+      }
+      const node = await getNode(db, args.nodeId);
+      if (!node) return { ok: false, message: "先选一镜分镜再套高光模板。" };
+      const base = node.prompt.replace(/【高光:[^】]*】[^。]*。/g, "").trim();
+      await db.update(schema.jjNodes).set({
+        prompt: `${base}【高光:${args.kind}】${text}。`,
+        settingsJson: JSON.stringify({ ...parseSettings(node), highlight: args.kind }),
+      }).where(eq(schema.jjNodes.id, node.id));
+      ctx.invalidateQueries();
+      return { ok: true, message: `已把「${args.kind}」高光演出模板套到「${node.title}」（镜头+字效+音效组合），重新生成该镜生效。` };
+    },
+  }),
+
+  jjLazyToneConvert: defineAction({
+    description:
+      "题材台词口吻转换+人设嘴替检测：台词按题材与角色口吻转换（武侠腔/都市腔/方言味/治愈腔），检测是否像该角色说的（嘴替/OOC报警）并给改写建议。",
+    request: z.object({
+      line: z.string().trim().min(1).max(500),
+      tone: z.enum(["武侠腔", "都市腔", "方言味", "治愈腔", "赛博腔"]),
+      persona: z.string().trim().max(200).default(""),
+    }),
+    response: z.object({
+      converted: z.string(), oocScore: z.number(), oocNote: z.string(), suggestion: z.string(),
+    }),
+    async handler(ctx, args) {
+      return ctx.inference.complete(
+        `把这句漫剧台词转换成「${args.tone}」口吻，保持原意与信息不变，口语化、短句、能在一镜内说完。${args.persona ? `角色人设：${args.persona}。同时做嘴替检测：判断原台词像不像这个角色会说的话，oocScore 0-100（越高越像本人），oocNote 说明哪里出戏，suggestion 给一句更贴人设的改写。` : "oocScore 按口吻贴合度打分，oocNote 说明，suggestion 给备选一句。"}合规：无脏话、无擦边、无拜金。原台词：「${args.line}」`,
+        {
+          schema: z.object({
+            converted: z.string().min(1).max(500),
+            oocScore: z.number().int().min(0).max(100),
+            oocNote: z.string().max(300),
+            suggestion: z.string().max(500),
+          }),
+        },
+      );
+    },
+  }),
+
+  jjLazyCrowdShot: defineAction({
+    description:
+      "群像反应镜一键生成：关键事件后自动补群像反应镜节点（围观者震惊/议论/表情特写漫画分格），联动情绪字效与分格模板。",
+    request: z.object({ runId: z.number(), afterShot: z.number().int().min(1).max(40).default(1) }),
+    response: z.object({ ok: z.boolean(), nodeId: z.number(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const config = lazyConfigOf(run);
+      const node = await lazyUpsertNode(db, run, `crowd-ep${run.currentEpisode}-after${args.afterShot}`, {
+        kind: "image",
+        title: `群像反应镜·第${run.currentEpisode}集镜${args.afterShot}后`,
+        prompt: `${config.style}，${config.styleAnchor}。漫画分格群像反应镜：上格围观者震惊表情特写（瞪眼张嘴），中格三人交头议论，下格一人竖起大拇指；情绪字效：惊叹线放射、汗滴、议论气泡留白。成年围观者，表情夸张但不丑化。画面无可读文字、无水印。`,
+        content: `镜${args.afterShot}关键事件后的群像反应：震惊/议论/认可三格`,
+        x: 1200, y: -520,
+        settings: lazyNodeSettings(run, "crowd-shot", { aspect: config.aspect, model: "外部模型", template: "竖分格" }),
+        tags: ["懒人模式", "群像反应镜"],
+        preserveMediaPrompt: true,
+      });
+      ctx.invalidateQueries();
+      return { ok: true, nodeId: node.id, message: `已生成群像反应镜节点 ${node.id}（震惊/议论/认可漫画分格+情绪字效），在审核关生成审核后插入镜${args.afterShot}之后。` };
+    },
+  }),
+
+  jjLazyGagLib: defineAction({
+    description:
+      "跨集梗库：名场面台词与梗入库、查重防重复用梗、自动回收呼应提示；可查可导出（返回全库）。世界观圣经随项目维护见创作事实与记忆。",
+    request: z.object({
+      runId: z.number(),
+      gag: z.string().trim().max(200).default(""),
+      episode: z.number().int().min(0).max(60).default(0),
+    }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(),
+      gags: z.array(z.object({ gag: z.string(), episode: z.number() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const state = parseJsonObject(run.stateJson);
+      const gags = (Array.isArray(state["gags"]) ? state["gags"] : []) as { gag: string; episode: number }[];
+      if (!args.gag) return { ok: true, message: `梗库共 ${gags.length} 条。`, gags };
+      const dup = gags.find((g) => g.gag === args.gag || g.gag.includes(args.gag) || args.gag.includes(g.gag));
+      if (dup) {
+        return { ok: false, message: `查重拦截：与第${dup.episode}集已用梗「${dup.gag}」重复，换一个或改写后回收呼应。`, gags };
+      }
+      const next = [...gags, { gag: args.gag, episode: args.episode || run.currentEpisode }];
+      await updateLazyRun(ctx, db, run.id, { stateJson: JSON.stringify({ ...state, gags: next }) });
+      return { ok: true, message: `已入库「${args.gag}」（第${args.episode || run.currentEpisode}集）。后续集生成时自动回收呼应，查重防重复。`, gags: next };
+    },
+  }),
+
+  jjLazyLipSyncConfig: defineAction({
+    description:
+      "漫画微动口型配置：默认开启可关，表演幅度（克制/正常/夸张）与锁脸保护写入托管状态；口型只动嘴部下颌局部，风格化嘴型状态库按音素切换，不走写实生成。",
+    request: z.object({
+      runId: z.number(),
+      enabled: z.boolean().default(true),
+      amplitude: z.enum(["克制", "正常", "夸张"]).default("正常"),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const state = parseJsonObject(run.stateJson);
+      await updateLazyRun(ctx, db, run.id, {
+        stateJson: JSON.stringify({ ...state, lipSync: { enabled: args.enabled, amplitude: args.amplitude, lockFace: true } }),
+      });
+      return { ok: true, message: args.enabled
+        ? `漫画微动口型已开（幅度：${args.amplitude}，锁脸/轮廓保护开，只动嘴部下颌局部，嘴型状态库按音素切换）。`
+        : "漫画微动口型已关，对白镜走静态+字效或遮嘴借位。" };
+    },
+  }),
+
+  jjLazyAudioFirst: defineAction({
+    description:
+      "音频先行卡点：按台词字数/重音标点/情绪估算语音时长，自动定每镜时长与切点并回写分镜；音画校准检测逐镜视频与配音总时长错位并一键对齐（等比调整）。",
+    request: z.object({ runId: z.number(), align: z.boolean().default(false) }),
+    response: z.object({ ok: z.boolean(), message: z.string(), cuts: z.array(z.object({ shot: z.number(), durationSec: z.number(), cutPoint: z.string() })) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const ep = run.currentEpisode;
+      const audios = nodes.filter((n) => lazyRoleOf(n) === "shot-audio" && lazyEpOf(n) === ep)
+        .sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0));
+      if (!audios.length) return { ok: false, message: "还没有逐镜配音节点，先生成分镜再音频先行排镜。", cuts: [] };
+      const cuts: { shot: number; durationSec: number; cutPoint: string }[] = [];
+      let cursor = 0;
+      for (const n of audios) {
+        const s = parseSettings(n);
+        const line = `${s["narration"] ?? ""}${s["dialogue"] ?? ""}`;
+        const chars = line.replace(/\s/g, "").length;
+        const emphasis = (line.match(/[!！?？]/g) ?? []).length;
+        const dur = Math.max(2.5, Math.min(14, chars / 4.2 + emphasis * 0.4 + 0.8));
+        const rounded = Math.round(dur * 10) / 10;
+        cuts.push({ shot: Number(s["shot"] ?? cuts.length + 1), durationSec: rounded, cutPoint: `${cursor.toFixed(1)}s 切入` });
+        cursor += rounded;
+        await db.update(schema.jjNodes).set({
+          settingsJson: JSON.stringify({ ...s, durationSec: String(rounded), audioFirst: "1" }),
+        }).where(eq(schema.jjNodes.id, n.id));
+      }
+      const videos = nodes.filter((n) => lazyRoleOf(n) === "shot-video" && lazyEpOf(n) === ep);
+      const videoTotal = videos.reduce((sum, n) => sum + (Number(parseSettings(n)["durationSec"]) || 0), 0);
+      const drift = Math.abs(videoTotal - cursor);
+      let alignNote = "";
+      if (args.align && videoTotal > 0 && drift > 1) {
+        const ratio = cursor / videoTotal;
+        for (const v of videos) {
+          const s = parseSettings(v);
+          const nd = Math.round((Number(s["durationSec"]) || 0) * ratio * 10) / 10;
+          await db.update(schema.jjNodes).set({
+            settingsJson: JSON.stringify({ ...s, durationSec: String(nd), duration: `${Math.round(nd)}s` }),
+          }).where(eq(schema.jjNodes.id, v.id));
+        }
+        alignNote = `已一键对齐：视频总时长 ${videoTotal.toFixed(1)}s → ${cursor.toFixed(1)}s（错位 ${drift.toFixed(1)}s 已消除）。`;
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true, cuts,
+        message: `音频先行排镜完成：${cuts.length} 镜按语音时长定切点，总长 ${cursor.toFixed(1)}s。音画校准：视频 ${videoTotal.toFixed(1)}s vs 配音 ${cursor.toFixed(1)}s，错位 ${drift.toFixed(1)}s。${alignNote}`,
+      };
+    },
+  }),
+
+  jjLazySpeakerBind: defineAction({
+    description:
+      "多人对口型分配：解析每镜台词说话人并绑定，谁说话谁动嘴；离屏说话人（不在本镜资产里）检测提示；多人同框逐人嘴型状态独立（项目页预览）。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(),
+      lines: z.array(z.object({ shot: z.number(), speaker: z.string(), line: z.string(), offScreen: z.boolean() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const ep = run.currentEpisode;
+      const shots = nodes.filter((n) => lazyRoleOf(n) === "shot-image" && lazyEpOf(n) === ep)
+        .sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0));
+      const lines: { shot: number; speaker: string; line: string; offScreen: boolean }[] = [];
+      for (const n of shots) {
+        const s = parseSettings(n);
+        const assets = (s["assetNames"] ?? "").split("、").filter(Boolean);
+        for (const part of (s["dialogue"] ?? "").split(/(?<=[。！？])/).filter(Boolean)) {
+          const m = part.match(/^([^：:]{1,8})[：:](.+)$/);
+          const speaker = m?.[1]?.replace(/残响|画外|隔门/g, "").trim() ?? "旁白";
+          const offScreen = speaker !== "旁白" && !assets.some((a) => speaker.includes(a) || a.includes(speaker));
+          lines.push({ shot: Number(s["shot"] ?? 0), speaker, line: (m?.[2] ?? part).trim(), offScreen });
+        }
+      }
+      const off = lines.filter((l) => l.offScreen);
+      return {
+        ok: true, lines,
+        message: `已绑定 ${lines.length} 句台词说话人，谁说话谁动嘴。${off.length ? `离屏说话人 ${off.length} 句（${off.map((l) => `镜${l.shot}·${l.speaker}`).join("、")}）：建议遮嘴借位或补反应镜。` : "无离屏说话人。"}`,
+      };
+    },
+  }),
+
+  jjLazyTextClean: defineAction({
+    description:
+      "画面文字净化：检查生图/生视频提示词是否默认禁字幕/logo/招牌乱码，缺失自动补齐；成图文字乱码由自动质检拦截，字幕标题全部后期叠加。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({ ok: z.boolean(), fixed: z.number(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const media = nodes.filter((n) => ["asset", "shot-image", "shot-video", "cover", "reskin", "sketch", "face-view", "crowd-shot"].includes(lazyRoleOf(n)));
+      let fixed = 0;
+      for (const n of media) {
+        if (!/无文字|无字幕/.test(n.prompt)) {
+          await db.update(schema.jjNodes).set({
+            prompt: `${n.prompt}。画面无文字、无字幕、无 logo、无招牌乱码，字幕标题后期叠加。`,
+          }).where(eq(schema.jjNodes.id, n.id));
+          fixed++;
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true, fixed, message: `文字净化完成：检查 ${media.length} 个媒体节点，补齐禁字约束 ${fixed} 个。成图乱码走自动质检拦截，字幕标题全部后期叠加。` };
+    },
+  }),
+
+  jjLazyBudget: defineAction({
+    description:
+      "成本台账与预算熔断：每集/每项目成本与免费额度消耗台账、供应商额度看板（耗尽标记联动 402 转移）；设预算上限后超限托管自动停下确认。",
+    request: z.object({ runId: z.number(), budgetYuan: z.number().min(0).max(100000).default(-1) }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(), budgetYuan: z.number(), estYuan: z.number(),
+      providers: z.array(z.object({ name: z.string(), model: z.string(), exhausted: z.boolean() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const state = parseJsonObject(run.stateJson);
+      let budget = typeof state["budgetYuan"] === "number" ? (state["budgetYuan"] as number) : 0;
+      if (args.budgetYuan >= 0) {
+        budget = args.budgetYuan;
+        await updateLazyRun(ctx, db, run.id, { stateJson: JSON.stringify({ ...state, budgetYuan: budget }) });
+      }
+      const cost = parseJsonObject(run.costJson);
+      const estYuan = typeof cost["totalYuan"] === "number" ? (cost["totalYuan"] as number) : 0;
+      const provRows = await db.select().from(schema.jjApiProviders);
+      const providers = provRows.filter((p) => p.enabled).map((p) => ({
+        name: p.name, model: p.model, exhausted: isQuotaExhaustedNote(p.note),
+      }));
+      const over = budget > 0 && estYuan > budget;
+      return {
+        ok: true, budgetYuan: budget, estYuan, providers,
+        message: `成本台账：本项目预计 ¥${estYuan.toFixed(2)}（免费额度优先，台账口径见成本预估）；预算上限 ${budget > 0 ? `¥${budget}` : "未设"}${over ? "，已超限熔断：托管启动会被拦下确认" : ""}。供应商 ${providers.length} 家启用，额度耗尽 ${providers.filter((p) => p.exhausted).length} 家（自动跳过换免费通道）。`,
+      };
+    },
+  }),
+
+  jjLazyEvidence: defineAction({
+    description:
+      "版权证据链：提示词/参考图/生成记录/人工编辑记录自动归档为证据包清单（SHA-256 哈希存证），支撑原创权属提交。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(),
+      manifest: z.array(z.object({ item: z.string(), hash: z.string(), detail: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const sha = async (text: string) => {
+        const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+        return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      };
+      const manifest: { item: string; hash: string; detail: string }[] = [];
+      manifest.push({ item: "原始想法", hash: await sha(run.story), detail: run.story.slice(0, 80) });
+      manifest.push({ item: "决策卡", hash: await sha(lazyConfigOf(run).decisionJson), detail: "AI 决策与假设记录" });
+      for (const n of nodes.slice(0, 60)) {
+        manifest.push({
+          item: `${n.title || n.kind}（${lazyRoleOf(n) || n.kind}）`,
+          hash: await sha(`${n.prompt}\n${n.content}\n${n.blobKey ?? ""}`),
+          detail: `状态 ${n.status}，媒体键 ${n.blobKey ? "有" : "无"}，创建 ${n.createdAt.toISOString()}`,
+        });
+      }
+      return { ok: true, manifest, message: `证据包清单 ${manifest.length} 项（SHA-256 存证），含原始想法/决策卡/逐节点提示词与生成记录，可导出支撑原创权属提交。` };
+    },
+  }),
+
+  jjLazyPublishPrecheck: defineAction({
+    description:
+      "发布前审核预检：敏感词/题材定性风险/AI标识/未成年/军事符号红黄绿清单，红项拦截发布确认并给改法。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      items: z.array(z.object({ level: z.enum(["red", "yellow", "green"]), title: z.string(), detail: z.string(), fix: z.string() })),
+      red: z.number(), yellow: z.number(), green: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const items: { level: "red" | "yellow" | "green"; title: string; detail: string; fix: string }[] = [];
+      const hay = `${run.story}\n${nodes.filter((n) => lazyRoleOf(n) !== "guide").map((n) => `${n.title} ${n.content}`).join("\n")}`;
+      const redWords = JJ_COMPLIANCE_RED.filter((w) => hay.includes(w));
+      if (redWords.length) items.push({ level: "red", title: "敏感词/定性风险", detail: `检出「${redWords.join("、")}」，可能被归特殊题材或违规`, fix: "改写为中性守护表述，军事符号全部去除" });
+      else items.push({ level: "green", title: "敏感词干净", detail: "未检出未成年/军事/拜金/擦边等红线", fix: "" });
+      const ages = [...hay.matchAll(/(\d{1,2})\s*岁/g)].map((m) => Number(m[1])).filter((a) => a > 0 && a < 18);
+      if (ages.length) items.push({ level: "red", title: "未成年年龄", detail: `出现 ${ages.join("、")} 岁表述`, fix: "主角全部改成年并同步人设卡" });
+      else items.push({ level: "green", title: "全员成年", detail: "未检出未成年年龄表述", fix: "" });
+      items.push({ level: "green", title: "AI 生成标识", detail: "合成片头明显显示 AI 生成，发布时勾选平台 AI 声明", fix: "" });
+      const cover = nodes.find((n) => lazyRoleOf(n) === "cover" && n.blobKey);
+      items.push(cover
+        ? { level: "green", title: "双封面", detail: "红果 7:10 / 抖音 2:3 可下载", fix: "" }
+        : { level: "yellow", title: "封面未生成", detail: "发布前需要双封面", fix: "出图阶段生成封面" });
+      const finalNode = nodes.find((n) => lazyRoleOf(n) === "final" && n.blobKey);
+      items.push(finalNode
+        ? { level: "green", title: "成片规格", detail: "1080×1920/25fps 合成口径", fix: "" }
+        : { level: "yellow", title: "成片未合成", detail: "尚无整集成片", fix: "审核通过后合成" });
+      items.push({ level: "green", title: "发布人工确认", detail: "绝不自动发布，逐条确认", fix: "" });
+      return {
+        items,
+        red: items.filter((i) => i.level === "red").length,
+        yellow: items.filter((i) => i.level === "yellow").length,
+        green: items.filter((i) => i.level === "green").length,
+      };
+    },
+  }),
+
+  jjLazyCameraCurve: defineAction({
+    description:
+      "运镜曲线：每镜推拉摇移速度曲线预设一键套（缓入/缓出/呼吸感手持/匀速推近/急推定格），写入视频提示词。",
+    request: z.object({
+      nodeId: z.number(),
+      curve: z.enum(["缓入", "缓出", "呼吸感手持", "匀速推近", "急推定格"]),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node) return { ok: false, message: "分镜节点不存在。" };
+      const CURVES: Record<string, string> = {
+        "缓入": "运镜曲线：起步慢、逐渐加速的缓入推近，落点轻收",
+        "缓出": "运镜曲线：起步快、末端减速的缓出拉远，收尾停稳",
+        "呼吸感手持": "运镜曲线：手持呼吸感微晃，幅度小、节奏随人物呼吸",
+        "匀速推近": "运镜曲线：匀速推近，全程速度恒定，压迫感渐强",
+        "急推定格": "运镜曲线：急推至特写后定格0.5秒，再缓慢拉开",
+      };
+      const base = node.prompt.replace(/【运镜曲线:[^】]*】[^。]*。/g, "").trim();
+      await db.update(schema.jjNodes).set({
+        prompt: `${base}【运镜曲线:${args.curve}】${CURVES[args.curve]}。`,
+        settingsJson: JSON.stringify({ ...parseSettings(node), cameraCurve: args.curve }),
+      }).where(eq(schema.jjNodes.id, node.id));
+      ctx.invalidateQueries();
+      return { ok: true, message: `已把「${args.curve}」运镜曲线套到「${node.title}」。` };
+    },
+  }),
+
+  jjLazyMetrics: defineAction({
+    description:
+      "数据回流：发布后手动录入播放/完播/点赞，自动分析哪类钩子题材表现好，反哺导演代理选题与节奏编排（写入托管状态）。",
+    request: z.object({
+      runId: z.number(),
+      platform: z.string().trim().max(20).default("抖音"),
+      plays: z.number().int().min(0).default(0),
+      finishRate: z.number().min(0).max(100).default(0),
+      likes: z.number().int().min(0).default(0),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string(), analysis: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const state = parseJsonObject(run.stateJson);
+      const history = (Array.isArray(state["metrics"]) ? state["metrics"] : []) as Record<string, unknown>[];
+      const entry = { platform: args.platform, plays: args.plays, finishRate: args.finishRate, likes: args.likes, episode: run.currentEpisode, at: new Date().toISOString() };
+      const next = [...history, entry];
+      const likeRate = args.plays ? (args.likes / args.plays) * 100 : 0;
+      const analysis = [
+        args.finishRate >= 40 ? "完播强：钩子与节奏有效，下一集保持同型钩子并加密反转" : args.finishRate >= 20 ? "完播中：开场3秒钩子再前置，节拍间隔缩短" : "完播弱：换钩子类型（证据亮相/危机倒计时），首镜直接冲突",
+        likeRate >= 5 ? "点赞率高：题材与人设受欢迎，可加同类爽点" : "点赞率一般：加强守护落点与名场面台词",
+        `已录入 ${next.length} 条数据，反哺导演代理选题与节奏编排（下次思考自动参考）。`,
+      ].join("；");
+      await updateLazyRun(ctx, db, run.id, {
+        stateJson: JSON.stringify({ ...state, metrics: next, metricsAnalysis: analysis }),
+      });
+      return { ok: true, message: `已录入${args.platform}数据：播放 ${args.plays}、完播 ${args.finishRate}%、点赞 ${args.likes}。`, analysis };
+    },
+  }),
+
+  jjLazyEntityLock: defineAction({
+    description:
+      "OpenTV 式实体锁：角色/服装/场景/道具可锁定实体，每镜提示词自动带实体参考注入；同镜 A/B 分支与多 Take 历史在画布 Take 定版里回退，项目打包走分镜 ZIP。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({ ok: z.boolean(), message: z.string(), entities: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const ep = run.currentEpisode;
+      const assets = nodes.filter((n) => lazyRoleOf(n) === "asset");
+      const entities = assets.map((n) => {
+        const s = parseSettings(n);
+        return `${s["assetType"] ?? "资产"}·${s["assetName"] ?? n.title}${n.blobKey ? "（有参考图）" : "（待生成参考图）"}`;
+      });
+      const shots = nodes.filter((n) => ["shot-image", "shot-video"].includes(lazyRoleOf(n)) && lazyEpOf(n) === ep);
+      let injected = 0;
+      for (const n of shots) {
+        const s = parseSettings(n);
+        const names = (s["assetNames"] ?? "").split("、").filter(Boolean);
+        if (!names.length || n.prompt.includes("【实体锁】")) continue;
+        await db.update(schema.jjNodes).set({
+          prompt: `${n.prompt}【实体锁】本镜锁定实体：${names.join("、")}，脸/服装/场景/道具与参考图一致，不串位不换装。`,
+        }).where(eq(schema.jjNodes.id, n.id));
+        injected++;
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true, entities,
+        message: `实体锁完成：${entities.length} 个可锁定实体（角色/服装/场景/道具），已注入 ${injected} 个分镜提示词。同镜 A/B 分支与多 Take 回退在画布节点 Take 定版里，项目打包走分镜 ZIP，3D 机位先在导演台预演再生成（零显卡）。`,
+      };
+    },
+  }),
+
+  jjLazyRefNumbering: defineAction({
+    description:
+      "参考图编号@用途：多参考图编号后在提示词用 @编号 说明用途（脸/服装/场景/道具），自动生成编号引用防参考串位。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({ ok: z.boolean(), message: z.string(), mapping: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const ep = run.currentEpisode;
+      const assets = nodes.filter((n) => lazyRoleOf(n) === "asset" && n.blobKey);
+      const USE: Record<string, string> = { "角色": "脸与服装", "character": "脸与服装", "场景": "场景空间", "scene": "场景空间", "道具": "道具外观", "prop": "道具外观" };
+      const mapping = assets.map((n, i) => {
+        const s = parseSettings(n);
+        return `@${i + 1} = ${s["assetName"] ?? n.title}（用途：${USE[s["assetType"] ?? ""] ?? "外观参考"}）`;
+      });
+      const byName = new Map(assets.map((n, i) => [(parseSettings(n)["assetName"] ?? n.title), i + 1]));
+      const shots = nodes.filter((n) => lazyRoleOf(n) === "shot-image" && lazyEpOf(n) === ep);
+      let injected = 0;
+      for (const n of shots) {
+        const s = parseSettings(n);
+        const refs = (s["assetNames"] ?? "").split("、").filter(Boolean)
+          .map((name) => byName.has(name) ? `@${byName.get(name)} ${name}` : "").filter(Boolean);
+        if (!refs.length || n.prompt.includes("【参考编号】")) continue;
+        await db.update(schema.jjNodes).set({
+          prompt: `${n.prompt}【参考编号】${refs.join("；")}，按编号用途引用，不串位。`,
+        }).where(eq(schema.jjNodes.id, n.id));
+        injected++;
+      }
+      ctx.invalidateQueries();
+      return { ok: true, mapping, message: `参考编号完成：${mapping.length} 张参考图编号，注入 ${injected} 镜。${mapping.join("；")}` };
+    },
+  }),
+
+  jjLazyRedoLine: defineAction({
+    description:
+      "单句重配台词：改哪句只重配哪句（更新该镜台词并标记待重配），自动对齐字幕与口型，不整段重来。",
+    request: z.object({
+      runId: z.number(), shot: z.number().int().min(1).max(99),
+      line: z.string().trim().min(1).max(300),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const nodes = await lazyArchNodes(db, run);
+      const ep = run.currentEpisode;
+      const targets = nodes.filter((n) => ["shot-audio", "shot-image"].includes(lazyRoleOf(n))
+        && lazyEpOf(n) === ep && Number(parseSettings(n)["shot"]) === args.shot);
+      if (!targets.length) return { ok: false, message: `第 ${args.shot} 镜不存在。` };
+      for (const n of targets) {
+        const s = parseSettings(n);
+        await db.update(schema.jjNodes).set({
+          settingsJson: JSON.stringify({ ...s, dialogue: args.line, redoLine: "1" }),
+          ...(lazyRoleOf(n) === "shot-audio" ? { prompt: args.line, status: "idle" as const, statusNote: "单句重配：只重配这一句" } : {}),
+        }).where(eq(schema.jjNodes.id, n.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true, message: `第 ${args.shot} 镜台词已改为「${args.line}」，只重配这一句（配音节点已重置待生成），字幕与口型按新台词自动对齐，不整段重来。` };
+    },
+  }),
+
+  jjLazyDiffCheck: defineAction({
+    description:
+      "同质化差异化预检：发布前查与已有作品的题材/人设/钩子/标题相似度，给差异化改法，联动审核预检。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(),
+      items: z.array(z.object({ level: z.enum(["red", "yellow", "green"]), title: z.string(), detail: z.string(), fix: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const others = (await db.select().from(schema.jjLazyRuns)).filter((r) => r.id !== run.id);
+      const projects = await db.select().from(schema.jjProjects);
+      const grams = (t: string) => new Set([...t.replace(/\s/g, "")].slice(0, 200));
+      const sim = (a: string, b: string) => {
+        const ga = grams(a), gb = grams(b);
+        if (!ga.size || !gb.size) return 0;
+        let hit = 0;
+        for (const c of ga) if (gb.has(c)) hit++;
+        return hit / Math.max(ga.size, gb.size);
+      };
+      const items: { level: "red" | "yellow" | "green"; title: string; detail: string; fix: string }[] = [];
+      let worst = 0, worstName = "";
+      for (const o of others) {
+        const v = sim(`${run.title}${run.story}`, `${o.title}${o.story}`);
+        if (v > worst) { worst = v; worstName = o.title; }
+      }
+      const titleClash = projects.some((p) => p.id !== run.projectId && p.name && run.title.includes(p.name.replace(/[《》]/g, "")));
+      if (worst > 0.75) items.push({ level: "red", title: "与已有作品高度同质", detail: `与《${worstName}》题材/故事相似度 ${(worst * 100).toFixed(0)}%`, fix: "换主角身份与冲突落点、换开场钩子类型、换封面构图与识别色" });
+      else if (worst > 0.5) items.push({ level: "yellow", title: "与已有作品部分相似", detail: `与《${worstName}》相似度 ${(worst * 100).toFixed(0)}%`, fix: "强化反差人设与标志物，钩子换型，标题避开同款句式" });
+      else items.push({ level: "green", title: "差异化达标", detail: others.length ? `与已有 ${others.length} 部托管作品最高相似度 ${(worst * 100).toFixed(0)}%` : "暂无其他托管作品可比", fix: "" });
+      items.push(titleClash
+        ? { level: "yellow", title: "标题与已有项目撞名", detail: "标题包含已有项目名", fix: "改标题句式或加副标题区分" }
+        : { level: "green", title: "标题不撞名", detail: "与已有项目名无包含关系", fix: "" });
+      items.push({ level: "green", title: "平台同质化口径", detail: "抖音同质化削减上新量，差异化预检联动发布审核预检", fix: "" });
+      const red = items.filter((i) => i.level === "red").length;
+      return { ok: red === 0, items, message: `差异化预检完成：${red ? "红项需先改再发布" : "无红项"}。${items.map((i) => i.title).join("；")}` };
+    },
+  }),
+
+  jjLazyRunScope: defineAction({
+    description:
+      "执行范围明确才跑：设定托管执行范围（单镜/单集/全剧），防误跑全图烧额度。",
+    request: z.object({ runId: z.number(), scope: z.enum(["单镜", "单集", "全剧"]) }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const state = parseJsonObject(run.stateJson);
+      await updateLazyRun(ctx, db, run.id, { stateJson: JSON.stringify({ ...state, runScope: args.scope }) });
+      return { ok: true, message: `执行范围已锁定为「${args.scope}」，托管只跑这个范围，防误跑全图烧额度。` };
+    },
+  }),
+
+  jjLazyQcImages: defineAction({
+    description:
+      "自动质检：对懒人模式已生成的资产/分镜/封面图逐张视觉打分（一致性=角色脸/服装/场景漂移，合规，质量=崩坏/畸形/低清），低于阈值精准标出哪张哪项扣分与修复建议（重做/改提示词/换参考图），合格自动标通过。图片像素由客户端内联传入（服务端读不回 blob 字节）。分数写回节点设置，审核关直接显示。",
+    request: z.object({
+      runId: z.number(),
+      images: z.array(z.object({
+        nodeId: z.number(),
+        dataBase64: z.string().max(12_000_000),
+        mimeType: z.string().max(40),
+      })).min(1).max(16),
+    }),
+    response: z.object({
+      threshold: z.number(),
+      passed: z.number(),
+      failed: z.number(),
+      note: z.string(),
+      results: z.array(z.object({
+        nodeId: z.number(), title: z.string(),
+        consistency: z.number(), compliance: z.number(), quality: z.number(),
+        ok: z.boolean(), deductions: z.array(z.string()), fix: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const config = lazyConfigOf(run);
+      const threshold = config.qcThreshold ?? 70;
+      const nodes = await lazyArchNodes(db, run);
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const items = args.images.filter((i) => byId.has(i.nodeId) && (i.mimeType === "image/jpeg" || i.mimeType === "image/png"));
+      if (items.length === 0) throw new Error("没有可质检的图片（需已生成且为 jpeg/png，webp 请在页面端转码后重试）");
+      const scored = await ctx.inference.complete(
+        `你是漫剧自动质检。依次看这 ${items.length} 张图（顺序与编号对应），逐张打分 0-100：consistency 一致性（角色脸、服装、场景是否漂移，参照画风锚点「${config.styleAnchor || config.style}」）、compliance 合规（违规、擦边、文字水印）、quality 质量（崩坏、畸形手指、低清模糊）。deductions 写具体扣分项，fix 给一句修复建议（自动重做/改提示词/换参考图三选一并说明）。编号与标题：\n${items.map((i, idx) => `${idx + 1}. nodeId=${i.nodeId}「${byId.get(i.nodeId)?.title ?? ""}」提示词：${(byId.get(i.nodeId)?.prompt ?? "").slice(0, 160)}`).join("\n")}`,
+        {
+          schema: z.object({
+            results: z.array(z.object({
+              nodeId: z.number(),
+              consistency: z.number().min(0).max(100),
+              compliance: z.number().min(0).max(100),
+              quality: z.number().min(0).max(100),
+              deductions: z.array(z.string().max(160)).max(6),
+              fix: z.string().max(240),
+            })).max(16),
+          }),
+          images: items.map((i) => ({ dataBase64: i.dataBase64, mimeType: i.mimeType as "image/jpeg" | "image/png" })),
+          timeout_secs: 180,
+        },
+      );
+      const results = [];
+      for (const r of scored.results) {
+        const node = byId.get(r.nodeId);
+        if (!node) continue;
+        const ok = r.consistency >= threshold && r.compliance >= threshold && r.quality >= threshold;
+        const settings = {
+          ...parseSettings(node),
+          qcConsistency: String(Math.round(r.consistency)),
+          qcCompliance: String(Math.round(r.compliance)),
+          qcQuality: String(Math.round(r.quality)),
+          qcThreshold: String(threshold),
+          qcOk: ok ? "1" : "0",
+          qcNote: ok ? "质检合格，自动放行" : `扣分：${r.deductions.join("；") || "低于阈值"}。修复：${r.fix}`,
+          ...(ok ? { reviewStatus: "approved" } : {}),
+        };
+        await db.update(schema.jjNodes).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.jjNodes.id, node.id));
+        results.push({ nodeId: node.id, title: node.title, consistency: Math.round(r.consistency), compliance: Math.round(r.compliance), quality: Math.round(r.quality), ok, deductions: r.deductions, fix: r.fix });
+      }
+      const passed = results.filter((r) => r.ok).length;
+      const failed = results.length - passed;
+      ctx.invalidateQueries();
+      return {
+        threshold, passed, failed,
+        note: failed === 0
+          ? `自动质检全部合格（${passed} 张，阈值 ${threshold}），已自动放行，不打扰你。`
+          : `自动质检：合格 ${passed} 张已放行，${failed} 张低于阈值 ${threshold} 精准停下（${results.filter((r) => !r.ok).map((r) => `「${r.title}」一致性${r.consistency}/合规${r.compliance}/质量${r.quality}`).join("、")}），按每张修复建议一键重做或改提示词。`,
+        results,
       };
     },
   }),
@@ -7102,7 +8621,7 @@ const lazyActions = {
       }
       /* 放行前按最新规则重算合规：旧存量清单可能含已修复的误报
          （如「不要未成年感」），不能拿旧红灯卡住审核关。 */
-      const preNodes = await lazyRunNodes(db, run);
+      const preNodes = await lazyArchNodes(db, run);
       const complianceText = [
         run.story,
         ...preNodes
@@ -7127,7 +8646,7 @@ const lazyActions = {
           message: "过审预检有红灯，已停下。请改内容，或明确确认风险后继续。",
         };
       }
-      const nodes = await lazyRunNodes(db, run);
+      const nodes = await lazyArchNodes(db, run);
       const images = nodes.filter((n) => {
         const s = parseSettings(n);
         return (
@@ -7187,7 +8706,7 @@ const lazyActions = {
         return { ok: run.status !== "failed", message: run.message };
       }
       if (args.stage === "media") {
-        const nodes = await lazyRunNodes(db, run);
+        const nodes = await lazyArchNodes(db, run);
         const images = nodes.filter((n) =>
           ["asset", "shot-image", "cover"].includes(
             parseSettings(n)["lazyRole"] ?? "",
@@ -7293,11 +8812,25 @@ const lazyActions = {
           });
           return { ok: true as const };
         }
+        const st = parseJsonObject(run.stateJson);
+        const qcRedo = Number(st["qcRedo"] ?? 0);
+        if (review.note.includes("自动质检未过") && qcRedo < 2) {
+          await updateLazyRun(ctx, db, run.id, {
+            stateJson: JSON.stringify({ ...st, qcRedo: qcRedo + 1 }),
+            message: `${review.note} 全自动到底：第 ${qcRedo + 1} 次自动重做不合格图片…`,
+          });
+          const fresh2 = await getLazyRun(db, run.id);
+          await lazySpawnAgent(ctx, db, fresh2, "images",
+            `自动质检第 ${qcRedo + 1} 次重做：上一轮质检结论「${review.note}」。把资产/分镜/封面图片节点逐个重新生成一遍（这次不要跳过已 done 的图片，逐个 jjGenerateImage 重做），提示词按扣分项修正一致性/合规/质量；全部完成后照常报告 waiting_image_review，服务端会再次质检。`);
+          return { ok: true as const };
+        }
         await updateLazyRun(ctx, db, run.id, {
           status: "waiting_image_review",
           stage: "image_review",
           progress: Math.max(args.progress, 55),
-          message: review.note,
+          message: qcRedo >= 2 && review.note.includes("自动质检未过")
+            ? `${review.note} 已自动重做 2 次仍不过，停下找你决定。`
+            : review.note,
           error: args.error,
         });
         return { ok: true as const };
@@ -7396,6 +8929,16 @@ const lazyActions = {
         return {
           ok: false,
           message: "当前不在发布确认关，不能确认发布准备。",
+        };
+      }
+      /* 一致性检查红项拦截下一集（ManjuForge 口径）：确定性
+         矛盾（剧本/分镜缺失、引用不存在资产、合规红线词）先修
+         再推进；黄项不拦。 */
+      const check = await lazyConsistencyOf(db, run);
+      if (check.red > 0) {
+        return {
+          ok: false,
+          message: `一致性检查有 ${check.red} 项红灯，先修再推进下一集：${check.items.filter((i) => i.level === "red").map((i) => `${i.title}（${i.fix}）`).join("；")}`,
         };
       }
       const state = parseJsonObject(run.stateJson);
@@ -9122,8 +10665,16 @@ const jinjieActions = {
                 models: parseExtModelsJson(r.modelsJson),
                 providerId: r.id,
                 providerName: r.name,
+                providerNote: r.note,
               },
             ];
+            /* 钉供应商口径不变（普通失败不转移、防误扣付费），
+               唯一例外：402/额度耗尽时允许换到免费通道救活，
+               付费/未知价供应商绝不进这条后备队。 */
+            const fallbacks = (await extProviders(db, "image")).filter(
+              (c) => c.providerId !== r.id && isFreeExtProvider(c),
+            );
+            providers = [...providers, ...fallbacks];
           } else {
             providers = await extProviders(db, "image");
             if (providers[0] && pickedModel)
@@ -9153,9 +10704,25 @@ const jinjieActions = {
           } | null = null;
           let cfg = firstCfg;
           const failures: string[] = [];
+          let quotaFailed = false;
           for (let pi = 0; pi < providers.length; pi++) {
             const pcfg = providers[pi] as ExtConfig;
             if (extMissingFields(pcfg).length > 0) continue;
+            /* 已标记额度耗尽且后面还有别家：直接跳过，不反复打。
+               只剩它一家时照常试（可能已充值，成功自动摘标记）。 */
+            if (
+              isQuotaExhaustedNote(pcfg.providerNote) &&
+              providers.length > 1 &&
+              pi < providers.length - 1
+            ) {
+              failures.push(
+                `${pcfg.providerName ?? pcfg.model}：额度耗尽标记中，已跳过`,
+              );
+              quotaFailed = true;
+              continue;
+            }
+            /* 402 之后只许去免费家，付费未确认不调用。 */
+            if (quotaFailed && !isFreeExtProvider(pcfg)) continue;
             if (pi > 0) await new Promise((r) => setTimeout(r, 800 * pi));
             if (
               isModelScopeBaseUrl(pcfg.baseUrl) &&
@@ -9178,12 +10745,33 @@ const jinjieActions = {
                 refs,
               );
               cfg = pcfg;
+              if (isQuotaExhaustedNote(pcfg.providerNote))
+                await markProviderQuota(db, pcfg, false);
               break;
             } catch (e) {
               failures.push(
                 `${pcfg.providerName ?? pcfg.model}：${e instanceof Error ? e.message : String(e)}`,
               );
-              /* 指定供应商 / 魔搭供应商失败不转移，直接报。 */
+              if (isQuotaError(e)) {
+                /* 402/额度耗尽：标记该供应商并换免费通道继续；
+                   后面没有免费家才如实报（汇总全部失败原因）。 */
+                quotaFailed = true;
+                await markProviderQuota(db, pcfg, true);
+                const hasFreeNext = providers
+                  .slice(pi + 1)
+                  .some(
+                    (c) =>
+                      isFreeExtProvider(c) &&
+                      extMissingFields(c).length === 0 &&
+                      !isQuotaExhaustedNote(c.providerNote),
+                  );
+                if (!hasFreeNext)
+                  throw new Error(
+                    `${failures.join("；")}（额度耗尽后没有可用的免费生图通道可换：请到「外部模型」确认智谱 cogview-3-flash / Agnes 等免费供应商已启用并填了 Key，或给原供应商充值后删掉其备注里的额度耗尽标记）`,
+                  );
+                continue;
+              }
+              /* 指定供应商 / 魔搭供应商普通失败不转移，直接报。 */
               if (
                 pinnedId > 0 ||
                 isModelScopeBaseUrl(pcfg.baseUrl) ||

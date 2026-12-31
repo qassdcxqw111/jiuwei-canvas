@@ -515,3 +515,16 @@ export const jjStyleLabRecords = sqliteTable("jj_style_lab_records", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
 });
+
+/* 提示词库/花园（2027-01-01，学习 prompt-optimizer 功能逻辑）：
+   优化结果收藏、搜索、复用、导入导出。 */
+export const jjPromptLibrary = sqliteTable("jj_prompt_library", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull().default(""),
+  category: text("category").notNull().default("通用写作"),
+  original: text("original").notNull().default(""),
+  optimized: text("optimized").notNull().default(""),
+  favorite: integer("favorite").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+});

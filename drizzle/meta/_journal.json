@@ -253,6 +253,13 @@
       "when": 1798739454444,
       "tag": "0036_style_lab_records",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1798743453046,
+      "tag": "0037_prompt_library",
+      "breakpoints": true
     }
   ]
 }

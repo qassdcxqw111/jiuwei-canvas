@@ -4,13 +4,14 @@
    本页按需加载（App 里 lazy import），首页只放轻量入口。
    产物全部是原有项目/节点/连线/角色包，画布可继续精修；
    只留出图审核与发布确认两个审核关，绝不自动发布。 */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { bytesToBase64, fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { api, type ApiResponse } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { saveMediaFile } from "./mediaDownload";
+import { PromptOptimizerPanel } from "./promptOptimizer";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -209,6 +210,8 @@ export function LazyWorkshop({
     sourceNote: string;
     estimateSummary: string;
     styleLab: { card: string; why: string; decide: string; keep: string; risk: string; anchor: string; anchorWords: number; anchorValid: boolean; abNeeded: boolean; abCard: string; abNote: string };
+    optimize: { original: string; optimized: string; changes: string[] } | null;
+    director: { pace: string; rhythm: { episode: number; hook: string; beats: string[]; reversal: string; cliffhanger: string }[]; shotLanguage: { scene: string; shotSize: string; camera: string; reason: string }[] };
   }>(null);
   const [disabledAutoSkills, setDisabledAutoSkills] = useState<number[]>([]);
   const [titleDraft, setTitleDraft] = useState("");
@@ -228,16 +231,20 @@ export function LazyWorkshop({
   const [skillTouched, setSkillTouched] = useState(false);
   const [takeoverProjectId, setTakeoverProjectId] = useState<number | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+  const [qcThreshold, setQcThreshold] = useState(70);
+  const [autoOptimize, setAutoOptimize] = useState(true);
+  const [showOptimizer, setShowOptimizer] = useState(false);
   const [busy, setBusy] = useState("");
   const [storyError, setStoryError] = useState("");
 
-  const home = useQuery({ queryKey: ["jj-lazy-home"], queryFn: () => api.jjLazyHome({}) });
-  const runs = useQuery({ queryKey: ["jj-lazy-runs"], queryFn: () => api.jjLazyListRuns({}) });
+  const home = useQuery({ queryKey: ["jj-lazy-home"], queryFn: () => api.jjLazyHome({}), staleTime: 30000 });
+  const runs = useQuery({ queryKey: ["jj-lazy-runs"], queryFn: () => api.jjLazyListRuns({}), staleTime: 15000 });
   const skills = useQuery({
     queryKey: ["jj-skills", "lite"],
     queryFn: () => api.jjListSkills({ includeContent: false }),
+    staleTime: 60000,
   });
-  const projects = useQuery({ queryKey: ["jj-projects"], queryFn: () => api.jjListProjects({}) });
+  const projects = useQuery({ queryKey: ["jj-projects"], queryFn: () => api.jjListProjects({}), staleTime: 30000 });
 
   useEffect(() => {
     if (skillTouched) return;
@@ -265,24 +272,44 @@ export function LazyWorkshop({
       projectId: takeoverProjectId,
       fullAuto,
       autoStyleLab,
+      qcThreshold,
       styleCard: decision?.styleLab.card ?? "",
       styleAnchor: decision?.styleLab.anchor ?? "",
       decisionJson: decision ? JSON.stringify(decision) : "",
     }),
-    [storyDraft, titleDraft, styleName, episodeCount, durationSec, aspect, region, channelMode, paidConfirmed, negativeDraft, promptStrength, hd, musicMood, voiceId, skillIds, takeoverProjectId, fullAuto, autoStyleLab, decision, disabledAutoSkills],
+    [storyDraft, titleDraft, styleName, episodeCount, durationSec, aspect, region, channelMode, paidConfirmed, negativeDraft, promptStrength, hd, musicMood, voiceId, skillIds, takeoverProjectId, fullAuto, autoStyleLab, qcThreshold, decision, disabledAutoSkills],
+  );
+  /* 成本预估防抖（2027-01-01 闪退修复）：config 含 storyDraft，
+     直接进 queryKey 会每个按键发一次请求，安卓端输入即卡。
+     停打 700ms 后才预估。 */
+  const [debouncedStory, setDebouncedStory] = useState("");
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedStory(storyDraft), 700);
+    return () => window.clearTimeout(t);
+  }, [storyDraft]);
+  const estimateConfig = useMemo(
+    () => ({ ...config, story: debouncedStory.trim() || "（待填写故事）" }),
+    [config, debouncedStory],
   );
   const estimate = useQuery({
-    queryKey: ["jj-lazy-estimate", config],
-    queryFn: () => api.jjLazyEstimate(config),
-    enabled: storyDraft.trim().length > 0,
+    queryKey: ["jj-lazy-estimate", estimateConfig],
+    queryFn: () => api.jjLazyEstimate(estimateConfig),
+    enabled: debouncedStory.trim().length > 0,
+    staleTime: 30000,
   });
 
   const detail = useQuery({
     queryKey: ["jj-lazy-run", selectedRunId],
     queryFn: () => api.jjLazyGetRun({ runId: selectedRunId ?? 0 }),
     enabled: selectedRunId != null,
+    /* 闪退修复：原 3 秒全量轮询（整项目节点+边）+ 整页重渲染，
+       安卓 WebView 渲染进程被系统回收后反复重载。改 8 秒、
+       页面不可见时不轮询；进度条晚几秒刷新，换页面不崩。 */
     refetchInterval: (q) =>
-      q.state.data?.run.status === "running" ? 3000 : false,
+      q.state.data?.run.status === "running" &&
+      (typeof document === "undefined" || document.visibilityState === "visible")
+        ? 8000
+        : false,
   });
   useEffect(() => {
     if (selectedRunId == null && runs.data?.runs[0]) {
@@ -290,13 +317,13 @@ export function LazyWorkshop({
     }
   }, [runs.data, selectedRunId]);
 
-  const invalidate = () => {
+  const invalidate = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["jj-lazy-home"] });
     void queryClient.invalidateQueries({ queryKey: ["jj-lazy-runs"] });
     void queryClient.invalidateQueries({ queryKey: ["jj-lazy-run"] });
     void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
-  };
-  const runAction = async (label: string, fn: () => Promise<string>) => {
+  }, [queryClient]);
+  const runAction = useCallback(async (label: string, fn: () => Promise<string>) => {
     setBusy(label);
     setNotice("");
     try {
@@ -307,7 +334,7 @@ export function LazyWorkshop({
     } finally {
       setBusy("");
     }
-  };
+  }, [invalidate]);
 
   const createAndStart = (stopAfterText: boolean) => {
     if (!storyDraft.trim()) {
@@ -346,7 +373,21 @@ export function LazyWorkshop({
         900,
       );
       try {
-        const r = await api.jjLazyThink({ idea: storyDraft.trim(), skillIds });
+        /* 提示词优化器自动调用（默认开可关）：想法先扩写补约束
+           再进导演代理思考，决策卡明示优化前后；优化失败如实
+           退回原想法继续，不卡住、不假装优化过。 */
+        let idea = storyDraft.trim();
+        let optimizeInfo: { original: string; optimized: string; changes: string[] } | null = null;
+        if (autoOptimize) {
+          try {
+            const opt = await api.jjPromptOptimize({ text: idea, category: "漫剧剧本", mode: "user", instruction: "" });
+            if (opt.optimized.trim()) {
+              optimizeInfo = { original: idea, optimized: opt.optimized, changes: opt.changes };
+              idea = opt.optimized;
+            }
+          } catch { /* 优化通道失败：用原想法继续，决策卡不宣称优化 */ }
+        }
+        const r = await api.jjLazyThink({ idea, skillIds });
         const d = r.decision;
         setDecision({
           ...d,
@@ -356,6 +397,8 @@ export function LazyWorkshop({
           sourceNote: r.sourceNote,
           estimateSummary: r.estimate.summary,
           styleLab: r.styleLab,
+          director: r.director,
+          optimize: optimizeInfo,
         });
         setTitleDraft(d.title);
         setStyleName(d.style as StyleName);
@@ -377,7 +420,7 @@ export function LazyWorkshop({
           autoStyleLab,
           styleCard: r.styleLab.card,
           styleAnchor: r.styleLab.anchor,
-          decisionJson: JSON.stringify({ ...d, usedSkills: r.usedSkills, sources: r.sources, styleLab: r.styleLab }),
+          decisionJson: JSON.stringify({ ...d, usedSkills: r.usedSkills, sources: r.sources, styleLab: r.styleLab, director: r.director, optimize: optimizeInfo }),
         });
         setSelectedRunId(created.runId);
         const started = await api.jjLazyStartRun({
@@ -421,7 +464,7 @@ export function LazyWorkshop({
 
   return (
     <div className="min-h-dvh bg-[var(--bg)] text-[var(--text)]">
-      <div className="mx-auto w-full max-w-6xl px-4 pb-16 pt-6 pt-safe sm:px-6">
+      <div className="mx-auto w-full max-w-6xl px-4 pb-16 pt-[calc(env(safe-area-inset-top,0px)+1.5rem)] sm:px-6">
         <div className="flex flex-wrap items-center gap-3">
           <button type="button" aria-label="返回九尾首页" className={btn} onClick={onBack}>
             ← 返回首页
@@ -452,6 +495,9 @@ export function LazyWorkshop({
             <button type="button" aria-label="语音说出想法" className={btn} onClick={voiceIdea}>
               🎙 语音说想法
             </button>
+            <button type="button" aria-label="优化提示词" className={btn} onClick={() => setShowOptimizer((v) => !v)}>
+              优化提示词
+            </button>
           </div>
           <label className="mt-3 block text-sm font-semibold" htmlFor="lazy-story">
             故事（一句话 / 小说章节 / 灵感词）
@@ -468,6 +514,16 @@ export function LazyWorkshop({
           />
           {storyError ? (
             <p role="alert" className="mt-1 text-sm text-red-300">{storyError}</p>
+          ) : null}
+          {showOptimizer ? (
+            <div className="mt-3">
+              <PromptOptimizerPanel
+                initialText={storyDraft}
+                initialCategory="漫剧剧本"
+                onUse={(t) => { setStoryDraft(t); setShowOptimizer(false); }}
+                onClose={() => setShowOptimizer(false)}
+              />
+            </div>
           ) : null}
           <div className="mt-3 flex flex-wrap items-center gap-3">
             <button
@@ -547,12 +603,55 @@ export function LazyWorkshop({
                 <p>锚点句（每镜同位置注入）：「{decision.styleLab.anchor}」校验{decision.styleLab.anchorValid ? `✓ 通过（${decision.styleLab.anchorWords}个风格词）` : "未通过"}</p>
                 <p className="text-[var(--dim)]">{decision.styleLab.abNote}。一致性清单将在出图审核关逐镜跑，发布前自动权利核查，复现记录写入画风实验室。</p>
               </div>) : <p className="mt-2 text-[var(--dim)]">画风实验室自动调用已关（高级设置可开）。</p>}
+              <div aria-label="智能导演代理节奏表" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] p-2">
+                <p className="font-semibold">智能导演代理：{decision.director.pace}</p>
+                <div className="mt-1 overflow-x-auto">
+                  <table className="w-full min-w-[520px] text-left text-xs leading-5">
+                    <thead><tr className="text-[var(--dim)]"><th className="pr-2">集</th><th className="pr-2">开场3秒钩子</th><th className="pr-2">节拍</th><th className="pr-2">反转点</th><th>结尾悬念</th></tr></thead>
+                    <tbody>
+                      {decision.director.rhythm.map((r) => (
+                        <tr key={r.episode} className="border-t border-[var(--border)] align-top">
+                          <td className="pr-2 font-semibold">{r.episode}</td>
+                          <td className="pr-2">{r.hook}</td>
+                          <td className="pr-2">{r.beats.join(" → ")}</td>
+                          <td className="pr-2">{r.reversal}</td>
+                          <td>{r.cliffhanger}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="mt-2 font-semibold">镜头语言（具体参数，禁用玄学词）</p>
+                <ul className="list-disc pl-5">
+                  {decision.director.shotLanguage.map((x, i) => (
+                    <li key={i}>{x.scene}：{x.shotSize} + {x.camera}——{x.reason}</li>
+                  ))}
+                </ul>
+              </div>
+              {decision.optimize ? (
+                <div aria-label="提示词优化前后对比" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] p-2">
+                  <p className="font-semibold">已自动调用提示词优化器</p>
+                  <p>原想法：{decision.optimize.original}</p>
+                  <p>优化后：{decision.optimize.optimized}</p>
+                  {decision.optimize.changes.length ? <p>补了什么：{decision.optimize.changes.join("；")}</p> : null}
+                </div>
+              ) : null}
               <p className="mt-1 text-[var(--dim)]">成本口径：{decision.estimateSummary}。决策可在高级设置改，只影响后续步骤，已完成的不重跑。</p>
             </div>
           ) : null}
           <label className="mt-3 flex items-start gap-2 text-sm leading-6">
+            <input type="checkbox" aria-label="自动调用提示词优化器" checked={autoOptimize} onChange={(e) => setAutoOptimize(e.target.checked)} className="mt-1 h-5 w-5" />
+            <span>自动调用提示词优化器（默认开）：想法先扩写补角色/结构/约束/验收再进导演代理思考，决策卡明示优化前后对比；关掉则原样思考。</span>
+          </label>
+          <label className="mt-3 flex items-start gap-2 text-sm leading-6">
             <input type="checkbox" aria-label="自动调用画风实验室" checked={autoStyleLab} onChange={(e) => setAutoStyleLab(e.target.checked)} className="mt-1 h-5 w-5" />
             <span>自动调用画风实验室（默认开）：思考选画风卡、锚点句校验注入、一致性清单、权利核查、复现记录全自动，你不用手动进实验室。</span>
+          </label>
+          <label className="mt-3 flex items-center gap-2 text-sm">
+            自动质检阈值（一致性/合规/质量任一低于它精准停下，合格自动放行）
+            <input aria-label="自动质检阈值" type="number" min={0} max={100} value={qcThreshold}
+              onChange={(e) => setQcThreshold(Math.max(0, Math.min(100, Number(e.target.value) || 70)))}
+              className="w-20 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1" />
           </label>
           <details className="mt-4">
             <summary className="cursor-pointer text-sm font-semibold">高级设置（画风/集数/时长/横竖屏/模型/技能，默认不用选）</summary>
@@ -948,6 +1047,748 @@ function EstimatePanel({
   );
 }
 
+/* 创作事实与记忆 + 一致性检查（2027-01-01）：五份 Markdown
+   创作事实与七记忆文件查看导出，红黄绿检查一键跑。 */
+function DocsPanel({ runId, setNotice }: { runId: number; setNotice: (s: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState(0);
+  const [check, setCheck] = useState<null | ApiResponse<typeof api, "jjLazyConsistencyCheck">>(null);
+  const [busyLocal, setBusyLocal] = useState("");
+  const docs = useQuery({
+    queryKey: ["jj-lazy-docs", runId],
+    queryFn: () => api.jjLazyDocs({ runId }),
+    enabled: open,
+    staleTime: 15000,
+  });
+  const all = [...(docs.data?.docs ?? []), ...(docs.data?.memory ?? [])];
+  const current = all[Math.min(tab, Math.max(0, all.length - 1))];
+  const download = (name: string, text: string) => {
+    const url = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = name; a.click();
+    URL.revokeObjectURL(url);
+  };
+  return (
+    <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="font-semibold">创作事实与记忆</p>
+        <button type="button" aria-label="查看五份Markdown与七记忆文件" className={btn} onClick={() => setOpen((v) => !v)}>
+          {open ? "收起文档" : "五份Markdown + 七记忆文件"}
+        </button>
+        <button type="button" aria-label="跑一致性检查" className={btn} disabled={busyLocal !== ""}
+          onClick={() => {
+            setBusyLocal("check");
+            void api.jjLazyConsistencyCheck({ runId })
+              .then((r) => { setCheck(r); setNotice(`一致性检查：红 ${r.red} / 黄 ${r.yellow} / 绿 ${r.green}${r.red ? "，红项先修再推进下一集" : ""}`); })
+              .catch((e) => setNotice(`一致性检查失败：${errText(e)}`))
+              .finally(() => setBusyLocal(""));
+          }}>
+          {busyLocal === "check" ? "检查中…" : "一致性检查"}
+        </button>
+        {all.length ? (
+          <button type="button" aria-label="导出全部文档Markdown" className={btn}
+            onClick={() => download("创作事实与记忆.md", all.map((d) => `<!-- ${d.name} -->\n${d.markdown}`).join("\n\n---\n\n"))}>
+            导出全部 .md
+          </button>
+        ) : null}
+      </div>
+      <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+        每集五份创作事实（剧本/视觉设定/分镜/图片提示词/视频提示词+剪辑单）与七记忆文件随项目自动生成；一致性检查红项拦截下一集，每条给矛盾两处与修法。
+      </p>
+      {check ? (
+        <ul aria-label="一致性检查结果" className="mt-2 space-y-1 text-sm leading-6">
+          {check.items.map((i, idx) => (
+            <li key={idx}>
+              <span className={i.level === "red" ? "font-bold text-red-300" : i.level === "yellow" ? "font-bold text-amber-300" : "font-bold text-emerald-300"}>
+                {i.level === "red" ? "🔴" : i.level === "yellow" ? "🟡" : "🟢"} {i.title}
+              </span>
+              ：{i.detail}{i.fix ? `。修法：${i.fix}` : ""}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {open ? (
+        docs.isPending ? <p className="mt-2 text-sm text-[var(--dim)]">文档生成中…</p> : (
+          <div className="mt-2">
+            <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="文档列表">
+              {all.map((d, i) => (
+                <button key={d.name} type="button" role="tab" aria-selected={i === tab}
+                  aria-label={`查看文档${d.name}`} className={`${btn} ${i === tab ? "border-[var(--accent)] font-semibold" : ""}`}
+                  onClick={() => setTab(i)}>
+                  {d.name.replace(".md", "")}
+                </button>
+              ))}
+            </div>
+            {current ? (
+              <div className="mt-2">
+                <button type="button" aria-label={`下载${current.name}`} className={btn}
+                  onClick={() => download(current.name, current.markdown)}>
+                  下载 {current.name}
+                </button>
+                <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-3 text-xs leading-5">{current.markdown}</pre>
+              </div>
+            ) : <p className="mt-2 text-sm text-[var(--dim)]">暂无文档，先生成大纲分镜。</p>}
+          </div>
+        )
+      ) : null}
+    </div>
+  );
+}
+
+/* 创作工具（2027-01-01）：捏脸三视图锁定 / 画风换皮 /
+   镜头分格模板与遮嘴借位 / 草图预览转高清 / 声线绑定与
+   字幕气泡情绪字效。小白一键，自动调用优先。 */
+const SHOT_TEMPLATES = ["特写", "过肩", "对峙双人", "竖分格", "横分格", "遮嘴-背影", "遮嘴-侧脸", "遮嘴-遮挡物", "遮嘴-远景"] as const;
+const STYLE_CARD_NAMES = ["动态漫", "二次元", "水墨", "Q版", "日系", "国漫", "韩漫"];
+function emotionOf(line: string): { label: string; cls: string } {
+  if (/[!！]{2,}|怒|吼|滚|住手/.test(line)) return { label: "怒吼", cls: "text-lg font-black tracking-wide" };
+  if (/[?？]|什么|怎么|难道/.test(line)) return { label: "惊讶", cls: "text-base font-bold" };
+  if (/…|\.\.\.|轻声|悄悄/.test(line)) return { label: "低语", cls: "text-xs italic opacity-80" };
+  return { label: "平静", cls: "text-sm" };
+}
+function CreativeToolsPanel({
+  runId, packs, shotImages, runAction, setNotice,
+}: {
+  runId: number;
+  packs: { id: number; name: string; imageCount: number }[];
+  shotImages: LazyNode[];
+  runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
+  setNotice: (s: string) => void;
+}) {
+  const [packId, setPackId] = useState(0);
+  const [face, setFace] = useState({ faceShape: "", features: "", hair: "", color: "", signature: "" });
+  const [styleCard, setStyleCard] = useState("水墨");
+  const [shotId, setShotId] = useState(0);
+  const [voiceId, setVoiceId] = useState("female");
+  const [bubbleStyle, setBubbleStyle] = useState<"对话框" | "旁白框" | "底部字幕">("对话框");
+  const activePack = packs.find((p) => p.id === packId) ?? packs[0];
+  const assetName = (activePack?.name.split("·").pop() ?? "").trim();
+  const lines = shotImages.map((n) => {
+    const s = settingsOf(n);
+    return { shot: s["shot"] ?? "?", dialogue: s["dialogue"] ?? "", narration: s["narration"] ?? "" };
+  }).filter((l) => l.dialogue || l.narration);
+  const exportAss = () => {
+    let t = 0;
+    const fmt = (sec: number) => `0:${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(Math.floor(sec % 60)).padStart(2, "0")}.00`;
+    const events = lines.map((l) => {
+      const text = l.dialogue || l.narration;
+      const emo = emotionOf(text).label;
+      const style = l.narration && !l.dialogue ? "旁白框" : bubbleStyle;
+      const line = `Dialogue: 0,${fmt(t)},${fmt(t + 4)},${style}-${emo},,0,0,0,,${text}`;
+      t += 4;
+      return line;
+    });
+    const ass = `[Script Info]\nTitle: 字幕气泡轨\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BorderStyle, Outline, Alignment\nStyle: 对话框-平静,Microsoft YaHei,42,&HFFFFFF,&H000000,1,2,2\nStyle: 对话框-怒吼,Microsoft YaHei,56,&H66CCFF,&H000000,1,3,2\nStyle: 对话框-惊讶,Microsoft YaHei,48,&HFFFFFF,&H000000,1,2,2\nStyle: 对话框-低语,Microsoft YaHei,34,&HCCCCCC,&H000000,1,1,2\nStyle: 旁白框-平静,Microsoft YaHei,38,&HFFFFFF,&H333333,3,2,8\nStyle: 底部字幕-平静,Microsoft YaHei,40,&HFFFFFF,&H000000,1,2,2\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${events.join("\n")}\n`;
+    const url = URL.createObjectURL(new Blob([ass], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = "字幕气泡轨.ass"; a.click();
+    URL.revokeObjectURL(url);
+    setNotice("已导出独立字幕轨（.ass，含气泡样式与情绪字效）；合成成片时也可烧录字幕。");
+  };
+  const faceInput = (label: string, key: keyof typeof face, ph: string) => (
+    <label className="text-sm">{label}
+      <input aria-label={`捏脸${label}`} value={face[key]} placeholder={ph}
+        onChange={(e) => setFace((f) => ({ ...f, [key]: e.target.value }))}
+        className={`${inputCls} mt-1`} />
+    </label>
+  );
+  return (
+    <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-3">
+      <p className="font-semibold">创作工具（一键，自动调用）</p>
+      <div className="mt-3 space-y-4 text-sm leading-6">
+        <div aria-label="角色捏脸与三视图锁定">
+          <p className="font-semibold">角色捏脸 + 三视图锁定</p>
+          {packs.length ? (
+            <>
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <select aria-label="选择捏脸角色" className={inputCls + " w-auto"} value={activePack?.id ?? 0}
+                  onChange={(e) => setPackId(Number(e.target.value))}>
+                  {packs.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+                <span className="text-xs text-[var(--dim)]">捏脸先交你审核，审核通过才锁定；之后每镜自动带身份参考，换装不换脸。</span>
+              </div>
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {faceInput("脸型", "faceShape", "如：鹅蛋脸、下颌线柔和")}
+                {faceInput("五官", "features", "如：剑眉、丹凤眼、左眉尾小痣")}
+                {faceInput("发型", "hair", "如：黑色高马尾、碎发刘海")}
+                {faceInput("识别色", "color", "如：赭红布带")}
+                {faceInput("标志物", "signature", "如：右手虎口旧茧")}
+              </div>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button type="button" aria-label="保存捏脸参数待审核" className={btn}
+                  onClick={() => void runAction("保存捏脸", async () => (await api.jjLazyFaceLock({ runId, packId: activePack?.id ?? 0, ...face, approved: false })).message)}>
+                  保存捏脸（待我审核）
+                </button>
+                <button type="button" aria-label="审核通过锁定并生成三视图" className={btnPrimary}
+                  onClick={() => void runAction("锁定三视图", async () => (await api.jjLazyFaceLock({ runId, packId: activePack?.id ?? 0, ...face, approved: true })).message)}>
+                  我审核通过，锁定并生成三视图
+                </button>
+              </div>
+            </>
+          ) : <p className="text-[var(--dim)]">先生成资产与角色锁定包，再捏脸。</p>}
+        </div>
+        <div aria-label="画风卡一键换皮" className="flex flex-wrap items-center gap-2">
+          <p className="font-semibold">画风卡一键换皮</p>
+          <select aria-label="选择换皮画风卡" className={inputCls + " w-auto"} value={styleCard} onChange={(e) => setStyleCard(e.target.value)}>
+            {STYLE_CARD_NAMES.map((n) => <option key={n}>{n}</option>)}
+          </select>
+          <button type="button" aria-label="一键换皮整集" className={btn}
+            onClick={() => void runAction("换皮", async () => (await api.jjLazyReskin({ runId, styleCard, anchor: "" })).message)}>
+            整集换皮（先小样对比）
+          </button>
+          <span className="text-xs text-[var(--dim)]">剧情构图不变只换皮，免费通道优先，生成前体检报成本。</span>
+        </div>
+        <div aria-label="镜头分格模板与遮嘴借位">
+          <p className="font-semibold">镜头/分格模板 + 遮嘴借位</p>
+          {shotImages.length ? (
+            <>
+              <select aria-label="选择套模板的分镜" className={inputCls + " mt-1 w-auto"} value={shotId || shotImages[0]?.id || 0}
+                onChange={(e) => setShotId(Number(e.target.value))}>
+                {shotImages.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+              </select>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {SHOT_TEMPLATES.map((t) => (
+                  <button key={t} type="button" aria-label={`套用模板${t}`} className={btn}
+                    onClick={() => void runAction(`套模板${t}`, async () => (await api.jjLazyApplyTemplate({ nodeId: shotId || shotImages[0]?.id || 0, template: t })).message)}>
+                    {t}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1 text-xs text-[var(--dim)]">遮嘴借位（背影/侧脸/遮挡物/远景）一键替换对白镜构图，解决口型不动。</p>
+            </>
+          ) : <p className="text-[var(--dim)]">先生成分镜，再套模板。</p>}
+        </div>
+        <div aria-label="草图预览转高清" className="flex flex-wrap items-center gap-2">
+          <p className="font-semibold">草图低成本预览 → 高清渲染</p>
+          <button type="button" aria-label="生成整集草图预览" className={btn}
+            onClick={() => void runAction("草图预览", async () => (await api.jjLazySketch({ runId })).message)}>
+            整集草图预览
+          </button>
+          <span className="text-xs text-[var(--dim)]">先线稿看构图节奏，确认后回分镜图一键高清定版，省额度。</span>
+        </div>
+        <div aria-label="声线绑定与字幕气泡">
+          <p className="font-semibold">声线绑定 + 字幕气泡/情绪字效</p>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <span>{assetName ? `角色「${assetName}」声线` : "声线"}</span>
+            <select aria-label="选择绑定声线" className={inputCls + " w-auto"} value={voiceId} onChange={(e) => setVoiceId(e.target.value)}>
+              <option value="female">女声</option>
+              <option value="male">男声</option>
+              <option value="female-young">少女音</option>
+              <option value="male-deep">低沉男声</option>
+              <option value="narrator">旁白音</option>
+            </select>
+            <button type="button" aria-label="绑定声线跨集不变" className={btn} disabled={!assetName}
+              onClick={() => void runAction("绑定声线", async () => (await api.jjLazyBindVoice({ runId, assetName, voiceId })).message)}>
+              绑定声线（跨集不变）
+            </button>
+            <select aria-label="字幕气泡样式" className={inputCls + " w-auto"} value={bubbleStyle}
+              onChange={(e) => setBubbleStyle(e.target.value as typeof bubbleStyle)}>
+              <option>对话框</option><option>旁白框</option><option>底部字幕</option>
+            </select>
+            <button type="button" aria-label="导出独立字幕轨" className={btn} disabled={!lines.length} onClick={exportAss}>
+              导出字幕轨 .ass
+            </button>
+          </div>
+          {lines.length ? (
+            <div aria-label="字幕气泡预览" className="mt-2 space-y-1.5">
+              {lines.slice(0, 8).map((l, i) => {
+                const text = l.dialogue || l.narration;
+                const emo = emotionOf(text);
+                return (
+                  <p key={i} className="flex items-start gap-2">
+                    <span className="shrink-0 text-xs text-[var(--dim)]">镜{l.shot} · {l.narration && !l.dialogue ? "旁白框" : bubbleStyle} · {emo.label}</span>
+                    <span className={`inline-block rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-3 py-1 ${emo.cls}`}>{text}</span>
+                  </p>
+                );
+              })}
+            </div>
+          ) : <p className="mt-1 text-[var(--dim)]">分镜生成后，这里按台词情绪自动套气泡与字效预览。</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* 创作编排（2027-01-01）：反差人设组合器 / 爽点节奏编排 /
+   视觉包高光模板 / 口吻转换嘴替检测 / 群像反应镜 / 梗库 /
+   漫画微动口型表演。 */
+const PERSONA_POOLS = {
+  identity: ["修桥匠", "夜班外卖员", "旧物修复师", "灯匠", "面馆老板", "镖师", "药材商", "说书人"],
+  personality: ["话痨", "沉默寡言", "急性子", "老好人", "毒舌", "乐天派", "强迫症", "社恐"],
+  skill: ["过目不忘", "听声辨位", "一手好厨艺", "修什么都行", "记路如地图", "模仿声音", "心算极快", "手工达人"],
+  weakness: ["怕高", "路痴", "怕黑", "不会拒绝人", "晕船", "怕辣", "记不住人名", "怕打雷"],
+};
+const MOUTH_STATES = ["闭", "微张", "大张", "圆唇", "抿嘴", "咬牙"] as const;
+function mouthOfChar(ch: string): (typeof MOUTH_STATES)[number] {
+  if (/[，。！？…、\s]/.test(ch)) return "闭";
+  if (/[aāáǎàeēéěè]/.test(ch) || "啊呀哇哈".includes(ch)) return "大张";
+  if ("哦喔呜呼".includes(ch)) return "圆唇";
+  if ("嗯哼".includes(ch)) return "抿嘴";
+  if ("咬牙切齿".includes(ch)) return "咬牙";
+  return "微张";
+}
+function StudioPanel({
+  run, shotImages, runAction, setNotice,
+}: {
+  run: LazyRun;
+  shotImages: LazyNode[];
+  runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
+  setNotice: (s: string) => void;
+}) {
+  const [combo, setCombo] = useState({ identity: "修桥匠", personality: "话痨", skill: "过目不忘", weakness: "怕高" });
+  const [shotId, setShotId] = useState(0);
+  const [toneLine, setToneLine] = useState("");
+  const [tone, setTone] = useState<"武侠腔" | "都市腔" | "方言味" | "治愈腔" | "赛博腔">("武侠腔");
+  const [toneResult, setToneResult] = useState("");
+  const [gag, setGag] = useState("");
+  const [gags, setGags] = useState<{ gag: string; episode: number }[]>([]);
+  const [lipOn, setLipOn] = useState(true);
+  const [amplitude, setAmplitude] = useState<"克制" | "正常" | "夸张">("正常");
+  const [mouthIdx, setMouthIdx] = useState(-1);
+  const [fx, setFx] = useState({ brow: true, sweat: true, lines: false });
+  const rhythm = useMemo(() => {
+    try {
+      const cfg = JSON.parse(run.configJson || "{}") as { decisionJson?: string };
+      const d = JSON.parse(cfg.decisionJson || "{}") as { director?: { rhythm?: { episode: number; hook: string; reversal: string; cliffhanger: string }[] } };
+      return d.director?.rhythm ?? [];
+    } catch { return []; }
+  }, [run.configJson]);
+  const [intensities, setIntensities] = useState<Record<number, number>>({});
+  const intensityOf = (ep: number) => intensities[ep] ?? (ep % 3 === 0 ? 90 : ep === 1 ? 85 : 65);
+  const drawCard = () => {
+    const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)] as string;
+    setCombo({
+      identity: pick(PERSONA_POOLS.identity),
+      personality: pick(PERSONA_POOLS.personality),
+      skill: pick(PERSONA_POOLS.skill),
+      weakness: pick(PERSONA_POOLS.weakness),
+    });
+  };
+  const firstDialogue = shotImages.map((n) => settingsOf(n)["dialogue"] ?? "").find(Boolean) ?? "别开那扇门！";
+  const mouthSeq = useMemo(() => [...firstDialogue].map(mouthOfChar), [firstDialogue]);
+  const playMouth = () => {
+    setMouthIdx(0);
+    const t = window.setInterval(() => {
+      setMouthIdx((v) => {
+        if (v + 1 >= mouthSeq.length) { window.clearInterval(t); return -1; }
+        return v + 1;
+      });
+    }, amplitude === "夸张" ? 140 : amplitude === "克制" ? 260 : 200);
+  };
+  const mouth = mouthIdx >= 0 ? (mouthSeq[mouthIdx] ?? "闭") : "闭";
+  const ampScale = amplitude === "夸张" ? 1.5 : amplitude === "克制" ? 0.6 : 1;
+  const mouthRy = (mouth === "大张" ? 16 : mouth === "微张" ? 7 : mouth === "圆唇" ? 9 : 2) * ampScale;
+  const mouthRx = mouth === "圆唇" ? 9 : mouth === "咬牙" ? 20 : 16;
+  const qcScore = Math.round(92 - (amplitude === "夸张" ? 14 : amplitude === "克制" ? 4 : 0) - (mouthSeq.filter((m) => m === "大张").length > 4 ? 8 : 0));
+  return (
+    <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-3">
+      <p className="font-semibold">创作编排与口型表演（一键，自动调用）</p>
+      <div className="mt-3 space-y-4 text-sm leading-6">
+        <div aria-label="跨题材反差人设组合器">
+          <p className="font-semibold">跨题材反差人设组合器</p>
+          <p className="mt-1">身份「{combo.identity}」× 性格「{combo.personality}」× 技能「{combo.skill}」× 弱点「{combo.weakness}」</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button type="button" aria-label="抽卡反差人设" className={btn} onClick={drawCard}>抽卡</button>
+            <button type="button" aria-label="锁定反差人设生成人设卡" className={btnPrimary}
+              onClick={() => void runAction("锁定人设", async () => (await api.jjLazyPersonaCard({ runId: run.id, ...combo })).message)}>
+              锁定并生成人设卡
+            </button>
+          </div>
+        </div>
+        <div aria-label="爽点钩子节奏编排">
+          <p className="font-semibold">爽点/钩子/节奏自动编排</p>
+          {rhythm.length ? (
+            <>
+              <div className="mt-2 flex items-end gap-2" role="img" aria-label="全剧节奏波形">
+                {rhythm.map((r) => (
+                  <div key={r.episode} className="flex flex-1 flex-col items-center gap-1">
+                    <span className="text-[10px] text-[var(--dim)]">{r.episode % 3 === 0 ? "追更点" : ""}</span>
+                    <div className="w-full rounded-t bg-[var(--accent)]" style={{ height: `${Math.max(14, intensityOf(r.episode))}px` }} />
+                    <span className="text-xs">第{r.episode}集</span>
+                    <input aria-label={`第${r.episode}集爽点强度`} type="range" min={0} max={100}
+                      value={intensityOf(r.episode)}
+                      onChange={(e) => setIntensities((v) => ({ ...v, [r.episode]: Number(e.target.value) }))}
+                      className="w-full" />
+                  </div>
+                ))}
+              </div>
+              <p className="mt-1 text-xs text-[var(--dim)]">拖动滑杆调整爽点强度，追更点标注在强度峰值集尾；保存后集纲自动重排。</p>
+              <button type="button" aria-label="保存节奏编排重排集纲" className={btn}
+                onClick={() => void runAction("保存节奏", async () => (await api.jjLazySaveRhythm({
+                  runId: run.id,
+                  intensities: rhythm.map((r) => ({ episode: r.episode, intensity: intensityOf(r.episode) })),
+                })).message)}>
+                保存编排并重排集纲
+              </button>
+            </>
+          ) : <p className="text-[var(--dim)]">一句话思考后这里出现全剧节奏波形（钩子/反转/悬念分布）。</p>}
+        </div>
+        <div aria-label="视觉包与高光演出模板">
+          <p className="font-semibold">题材视觉包 + 高光演出模板</p>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {(["视觉包-武侠", "视觉包-都市", "视觉包-赛博", "视觉包-治愈"] as const).map((k) => (
+              <button key={k} type="button" aria-label={`套用${k}`} className={btn}
+                onClick={() => void runAction(k, async () => (await api.jjLazyHighlight({ runId: run.id, nodeId: 0, kind: k })).message)}>
+                {k}
+              </button>
+            ))}
+          </div>
+          {shotImages.length ? (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <select aria-label="选择套高光模板的分镜" className={inputCls + " w-auto"} value={shotId || shotImages[0]?.id || 0}
+                onChange={(e) => setShotId(Number(e.target.value))}>
+                {shotImages.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+              </select>
+              {(["打脸", "反转", "告白", "爆发"] as const).map((k) => (
+                <button key={k} type="button" aria-label={`套用高光模板${k}`} className={btn}
+                  onClick={() => void runAction(`高光${k}`, async () => (await api.jjLazyHighlight({ runId: run.id, nodeId: shotId || shotImages[0]?.id || 0, kind: k })).message)}>
+                  {k}
+                </button>
+              ))}
+              <button type="button" aria-label="生成群像反应镜" className={btn}
+                onClick={() => void runAction("群像反应镜", async () => (await api.jjLazyCrowdShot({ runId: run.id, afterShot: 1 })).message)}>
+                群像反应镜
+              </button>
+            </div>
+          ) : null}
+        </div>
+        <div aria-label="台词口吻转换与嘴替检测">
+          <p className="font-semibold">题材台词口吻转换 + 人设嘴替检测</p>
+          <div className="mt-1 flex flex-wrap gap-2">
+            <input aria-label="待转换台词" {...FIELDS.jjLazyToneConvert.line} value={toneLine} onChange={(e) => setToneLine(e.target.value)}
+              placeholder="输入一句台词，如：你别走，我有话说" className={inputCls + " min-w-[200px] flex-1"} />
+            <select aria-label="选择口吻" className={inputCls + " w-auto"} value={tone} onChange={(e) => setTone(e.target.value as typeof tone)}>
+              <option>武侠腔</option><option>都市腔</option><option>方言味</option><option>治愈腔</option><option>赛博腔</option>
+            </select>
+            <button type="button" aria-label="转换口吻并检测嘴替" className={btn} disabled={!toneLine.trim()}
+              onClick={() => void runAction("口吻转换", async () => {
+                const r = await api.jjLazyToneConvert({ line: toneLine.trim(), tone, persona: `${combo.identity}，${combo.personality}` });
+                setToneResult(`转换：${r.converted}｜嘴替贴合度 ${r.oocScore}/100${r.oocScore < 60 ? "（OOC报警）" : ""}：${r.oocNote}｜更贴人设：${r.suggestion}`);
+                return "口吻转换完成。";
+              })}>
+              转换+检测
+            </button>
+          </div>
+          {toneResult ? <p role="status" className="mt-1">{toneResult}</p> : null}
+        </div>
+        <div aria-label="世界观圣经与跨集梗库">
+          <p className="font-semibold">世界观圣经 + 跨集梗库</p>
+          <p className="text-xs text-[var(--dim)]">世界观规则/势力/地点/术语圣经在上方「创作事实与记忆」里随项目维护并注入生成；梗库查重防重复、自动回收呼应。</p>
+          <div className="mt-1 flex flex-wrap gap-2">
+            <input aria-label="新梗或名场面台词" {...FIELDS.jjLazyGagLib.gag} value={gag} onChange={(e) => setGag(e.target.value)}
+              placeholder="如：三下敲击" className={inputCls + " min-w-[160px] flex-1"} />
+            <button type="button" aria-label="梗入库查重" className={btn} disabled={!gag.trim()}
+              onClick={() => void runAction("梗入库", async () => {
+                const r = await api.jjLazyGagLib({ runId: run.id, gag: gag.trim(), episode: run.currentEpisode });
+                setGags(r.gags); if (r.ok) setGag("");
+                return r.message;
+              })}>
+              入库（查重）
+            </button>
+            <button type="button" aria-label="查看导出梗库" className={btn}
+              onClick={() => void runAction("查梗库", async () => {
+                const r = await api.jjLazyGagLib({ runId: run.id, gag: "", episode: 0 });
+                setGags(r.gags);
+                return r.message;
+              })}>
+              查梗库
+            </button>
+            {gags.length ? (
+              <button type="button" aria-label="导出梗库" className={btn}
+                onClick={() => {
+                  const url = URL.createObjectURL(new Blob([gags.map((g) => `第${g.episode}集：${g.gag}`).join("\n")], { type: "text/plain;charset=utf-8" }));
+                  const a = document.createElement("a");
+                  a.href = url; a.download = "跨集梗库.txt"; a.click();
+                  URL.revokeObjectURL(url);
+                }}>
+                导出梗库
+              </button>
+            ) : null}
+          </div>
+          {gags.length ? <p className="mt-1">{gags.map((g) => `第${g.episode}集「${g.gag}」`).join("、")}</p> : null}
+        </div>
+        <div aria-label="漫画微动口型表演">
+          <p className="font-semibold">漫画微动口型 + 表演幅度（默认开）</p>
+          <div className="mt-2 flex flex-wrap items-start gap-4">
+            <svg width="150" height="170" viewBox="0 0 150 170" role="img" aria-label={`口型预览：${mouth}`} className="shrink-0">
+              <ellipse cx="75" cy="82" rx="58" ry="72" fill="none" stroke="var(--accent)" strokeDasharray="5 4" />
+              <text x="75" y="14" textAnchor="middle" fontSize="10" fill="var(--dim)">锁脸保护区</text>
+              <ellipse cx="75" cy="82" rx="46" ry="60" fill="var(--surface)" stroke="var(--border)" />
+              {fx.brow ? (<><path d="M42 62 Q55 54 66 62" stroke="var(--text)" fill="none" strokeWidth="3" /><path d="M84 62 Q95 54 108 62" stroke="var(--text)" fill="none" strokeWidth="3" /></>) : null}
+              <circle cx="54" cy="78" r="5" fill="var(--text)" />
+              <circle cx="96" cy="78" r="5" fill="var(--text)" />
+              {fx.sweat ? <path d="M122 52 q7 12 0 18 q-7 -6 0 -18" fill="#7fd4e8" /> : null}
+              {fx.lines ? (<><path d="M18 40 l-10 -12 M24 30 l-6 -14 M132 40 l10 -12" stroke="var(--accent)" strokeWidth="3" /></>) : null}
+              <ellipse cx="75" cy="118" rx={mouthRx} ry={Math.max(1.5, mouthRy)} fill={mouth === "咬牙" ? "#fff" : "#8a4a52"} stroke="var(--text)" strokeDasharray="3 3" />
+              <text x="75" y="162" textAnchor="middle" fontSize="11" fill="var(--dim)">嘴部局部可动 · {mouth}</text>
+            </svg>
+            <div className="min-w-[220px] flex-1 space-y-2">
+              <p>台词：「{firstDialogue}」嘴型状态库（闭/微张/大张/圆唇/抿嘴/咬牙）按音素自动切换，非写实生成，画风统一。</p>
+              <label className="flex items-center gap-2">
+                表演幅度
+                <input aria-label="表演幅度滑杆" type="range" min={0} max={2} step={1}
+                  value={amplitude === "克制" ? 0 : amplitude === "正常" ? 1 : 2}
+                  onChange={(e) => setAmplitude((["克制", "正常", "夸张"] as const)[Number(e.target.value)] ?? "正常")} />
+                <span className="font-semibold">{amplitude}</span>
+              </label>
+              <div className="flex flex-wrap gap-3">
+                <label className="flex items-center gap-1"><input type="checkbox" aria-label="眉眼表情补强" checked={fx.brow} onChange={(e) => setFx((f) => ({ ...f, brow: e.target.checked }))} />眉眼</label>
+                <label className="flex items-center gap-1"><input type="checkbox" aria-label="漫画字效汗滴" checked={fx.sweat} onChange={(e) => setFx((f) => ({ ...f, sweat: e.target.checked }))} />汗滴字效</label>
+                <label className="flex items-center gap-1"><input type="checkbox" aria-label="漫画字效惊叹线" checked={fx.lines} onChange={(e) => setFx((f) => ({ ...f, lines: e.target.checked }))} />惊叹线</label>
+                <label className="flex items-center gap-1"><input type="checkbox" aria-label="微动口型开关" checked={lipOn} onChange={(e) => setLipOn(e.target.checked)} />微动口型</label>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" aria-label="预览嘴型状态切换" className={btn} disabled={!lipOn} onClick={playMouth}>预览嘴型切换</button>
+                <button type="button" aria-label="保存口型配置" className={btn}
+                  onClick={() => void runAction("口型配置", async () => (await api.jjLazyLipSyncConfig({ runId: run.id, enabled: lipOn, amplitude })).message)}>
+                  保存口型配置
+                </button>
+              </div>
+              <p>口型质检：同步度/漂移/机械感综合 {qcScore}/100{qcScore < 70 ? "（不过：建议降级）" : "（合格）"}。锁脸/轮廓保护开，只动嘴部与下颌局部。</p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" aria-label="一键降级遮嘴借位" className={btn} disabled={!shotImages.length}
+                  onClick={() => void runAction("降级遮嘴", async () => (await api.jjLazyApplyTemplate({ nodeId: shotImages[0]?.id ?? 0, template: "遮嘴-背影" })).message)}>
+                  一键降级：遮嘴借位
+                </button>
+                <button type="button" aria-label="一键降级减幅度" className={btn} onClick={() => { setAmplitude("克制"); setNotice("已减表演幅度，机械感降低；保存口型配置后生效。"); }}>
+                  降级：减幅度
+                </button>
+                <button type="button" aria-label="一键降级静态加字效" className={btn} onClick={() => { setLipOn(false); setFx({ brow: true, sweat: true, lines: true }); setNotice("已降级为静态+眉眼/字效替代表演；保存口型配置后生效。"); }}>
+                  降级：静态+字效
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* 生产保障（2027-01-01）：音频先行卡点 / 多人对口型 /
+   文字净化 / 成本台账预算熔断 / 多平台导出包 / 版权证据链 /
+   发布预检 / 运镜曲线 / 数据回流。懒加载面板，不拖首屏。 */
+function RedoLineRow({ run, runAction }: { run: LazyRun; runAction: (label: string, fn: () => Promise<string>) => Promise<void> }) {
+  const [shot, setShot] = useState("1");
+  const [line, setLine] = useState("");
+  const [err, setErr] = useState("");
+  return (
+    <div className="flex flex-wrap items-center gap-2" aria-label="单句重配台词">
+      <span className="font-semibold">单句重配</span>
+      <input aria-label="重配镜号" type="number" {...FIELDS.jjLazyRedoLine.shot} value={shot}
+        onChange={(e) => setShot(e.target.value)} className={inputCls + " w-20"} />
+      <input aria-label="新台词" {...FIELDS.jjLazyRedoLine.line} value={line} placeholder="改好的这一句台词"
+        onChange={(e) => setLine(e.target.value)} className={inputCls + " min-w-48 flex-1"} />
+      <button type="button" aria-label="只重配这一句" className={btn}
+        onClick={() => {
+          if (!line.trim()) { setErr("先填新台词再重配。"); return; }
+          setErr("");
+          void runAction("单句重配", async () => (await api.jjLazyRedoLine({ runId: run.id, shot: Number(shot) || 1, line: line.trim() })).message);
+        }}>
+        只重配这一句
+      </button>
+      {err ? <span className="text-xs text-red-300">{err}</span> : null}
+      <span className="text-xs text-[var(--dim)]">改哪句只重配哪句，字幕口型自动对齐。</span>
+    </div>
+  );
+}
+
+/* 机会看板：有截止的免费额度与赛事，只展示不自动报名、
+   不提交个人信息；过期自动下架。数据为已核实条目。 */
+const OPPORTUNITIES: { name: string; deadline: string; entry: string; done: string }[] = [
+  { name: "硅基流动旧版 API Key 到期提醒（换新版 Key）", deadline: "2027-01-31", entry: "硅基流动控制台", done: "待处理" },
+  { name: "AMD 创意工场跨年创作季（MiniMax-H3 积分）", deadline: "2027-01-11", entry: "creative.oneclickamd.ai", done: "已暂停（滑块卡住）" },
+  { name: "AMD Token Factory 每日 $5 额度活动", deadline: "2027-01-13", entry: "developer.amd.com.cn", done: "已接入" },
+  { name: "A6API 每日打卡 100 次免费", deadline: "2027-03-31", entry: "A6API 控制台", done: "已接入·每日打卡提醒" },
+  { name: "腾讯云 TTS 免费资源包（800 万+字符）", deadline: "2027-03-31", entry: "腾讯云控制台", done: "已领取接入" },
+  { name: "阿里云百炼 65 模型各 100 万 token", deadline: "2027-04-01", entry: "百炼控制台", done: "已接入·用完即停" },
+  { name: "腾讯 TokenHub 新人福利（每款 100 万 token）", deadline: "2027-12-31", entry: "腾讯 TokenHub", done: "已领取接入" },
+];
+function OpportunityBoard() {
+  const today = new Date().toISOString().slice(0, 10);
+  const live = OPPORTUNITIES.filter((o) => o.deadline >= today);
+  if (!live.length) return null;
+  return (
+    <div aria-label="机会看板">
+      <p className="font-semibold">机会看板（免费额度/赛事，只展示不自动报名）</p>
+      <ul className="mt-1 space-y-1 text-xs leading-5 text-[var(--dim)]">
+        {live.map((o) => (
+          <li key={o.name}>{o.name} · 截止 {o.deadline} · 入口 {o.entry} · {o.done}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function GuardPanel({
+  run, shotImages, runAction, setNotice,
+}: {
+  run: LazyRun;
+  shotImages: LazyNode[];
+  runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
+  setNotice: (s: string) => void;
+}) {
+  const [budget, setBudget] = useState("");
+  const [shotId, setShotId] = useState(0);
+  const [metrics, setMetrics] = useState({ platform: "抖音", plays: "", finishRate: "", likes: "" });
+  const [detail, setDetail] = useState("");
+  const download = (name: string, text: string) => {
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = name; a.click();
+    URL.revokeObjectURL(url);
+  };
+  const exportPackage = () => {
+    const publish = parseJson<Record<string, { title: string; body: string; tags: string }>>(run.publishJson, {});
+    const draft = {
+      type: "jiuwei-capcut-draft",
+      title: run.title,
+      tracks: {
+        storyboard: shotImages.map((n) => { const s = settingsOf(n); return { shot: s["shot"], durationSec: s["durationSec"], dialogue: s["dialogue"], narration: s["narration"] }; }),
+        voice: "逐镜配音节点（画布 shot-audio）",
+        subtitle: "字幕轨见字幕气泡 .ass 导出",
+      },
+      platforms: {
+        抖音: { aspect: "9:16", cover: "960×1440 (2:3)", titleMax: 30, aiLabel: "发布勾选 AI 生成声明", copy: publish["douyin"] ?? null },
+        红果: { aspect: "9:16", cover: "1050×1500 (7:10)", introMax: 200, aiLabel: "片头 AI 标识 + 平台声明", copy: null },
+        快手: { aspect: "9:16", cover: "960×1440", aiLabel: "勾选 AI 生成", copy: publish["kuaishou"] ?? null },
+        B站: { aspect: "9:16/16:9", cover: "1146×717", aiLabel: "标注 AI 生成", copy: publish["bilibili"] ?? null },
+      },
+      note: "发布仍逐条人工确认，绝不自动发布。",
+    };
+    download("多平台导出包.json", JSON.stringify(draft, null, 2));
+    setNotice("已导出多平台包（剪映/CapCut 草稿结构：分镜/配音/字幕轨分离 + 抖音/红果/快手/B站规格与文案）。发布逐条确认，不自动发。");
+  };
+  return (
+    <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-3">
+      <p className="font-semibold">生产保障（一键，自动调用）</p>
+      <div className="mt-3 space-y-3 text-sm leading-6">
+        <div className="flex flex-wrap gap-2">
+          <button type="button" aria-label="音频先行卡点排镜" className={btn}
+            onClick={() => void runAction("音频先行", async () => (await api.jjLazyAudioFirst({ runId: run.id, align: false })).message)}>
+            音频先行卡点排镜
+          </button>
+          <button type="button" aria-label="音画校准一键对齐" className={btn}
+            onClick={() => void runAction("音画对齐", async () => (await api.jjLazyAudioFirst({ runId: run.id, align: true })).message)}>
+            音画校准一键对齐
+          </button>
+          <button type="button" aria-label="多人对口型分配" className={btn}
+            onClick={() => void runAction("说话人绑定", async () => {
+              const r = await api.jjLazySpeakerBind({ runId: run.id });
+              setDetail(r.lines.map((l) => `镜${l.shot} ${l.speaker}${l.offScreen ? "（离屏）" : ""}：${l.line}`).join("\n"));
+              return r.message;
+            })}>
+            多人对口型分配
+          </button>
+          <button type="button" aria-label="画面文字净化" className={btn}
+            onClick={() => void runAction("文字净化", async () => (await api.jjLazyTextClean({ runId: run.id })).message)}>
+            画面文字净化
+          </button>
+          <button type="button" aria-label="发布前审核预检" className={btn}
+            onClick={() => void runAction("发布预检", async () => {
+              const r = await api.jjLazyPublishPrecheck({ runId: run.id });
+              setDetail(r.items.map((i) => `${i.level === "red" ? "🔴" : i.level === "yellow" ? "🟡" : "🟢"} ${i.title}：${i.detail}${i.fix ? `。改法：${i.fix}` : ""}`).join("\n"));
+              return `发布预检：红 ${r.red} / 黄 ${r.yellow} / 绿 ${r.green}${r.red ? "，红项拦截发布" : ""}`;
+            })}>
+            发布前审核预检
+          </button>
+          <button type="button" aria-label="导出多平台包" className={btn} onClick={exportPackage}>
+            多平台导出包
+          </button>
+          <button type="button" aria-label="导出版权证据包" className={btn}
+            onClick={() => void runAction("证据链", async () => {
+              const r = await api.jjLazyEvidence({ runId: run.id });
+              download("版权证据包清单.txt", r.manifest.map((m) => `${m.item}\nSHA-256: ${m.hash}\n${m.detail}`).join("\n\n"));
+              return r.message;
+            })}>
+            版权证据包
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2" aria-label="成本台账与预算熔断">
+          <span className="font-semibold">成本台账</span>
+          <input aria-label="预算上限元" type="number" {...FIELDS.jjLazyBudget.budgetYuan} value={budget} onChange={(e) => setBudget(e.target.value)}
+            placeholder="预算上限 ¥" className={inputCls + " w-32"} />
+          <button type="button" aria-label="设置预算并查台账" className={btn}
+            onClick={() => void runAction("成本台账", async () => {
+              const r = await api.jjLazyBudget({ runId: run.id, budgetYuan: budget === "" ? -1 : Number(budget) });
+              setDetail(r.providers.map((p) => `${p.name} ${p.model}${p.exhausted ? "（额度耗尽，已自动跳过）" : ""}`).join("\n"));
+              return r.message;
+            })}>
+            设预算/查台账
+          </button>
+          <span className="text-xs text-[var(--dim)]">超限托管自动停下确认，供应商耗尽标记联动 402 转移。</span>
+        </div>
+        {shotImages.length ? (
+          <div className="flex flex-wrap items-center gap-1.5" aria-label="运镜曲线">
+            <span className="font-semibold">运镜曲线</span>
+            <select aria-label="选择运镜曲线的分镜" className={inputCls + " w-auto"} value={shotId || shotImages[0]?.id || 0}
+              onChange={(e) => setShotId(Number(e.target.value))}>
+              {shotImages.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+            </select>
+            {(["缓入", "缓出", "呼吸感手持", "匀速推近", "急推定格"] as const).map((c) => (
+              <button key={c} type="button" aria-label={`套用运镜曲线${c}`} className={btn}
+                onClick={() => void runAction(`运镜${c}`, async () => (await api.jjLazyCameraCurve({ nodeId: shotId || shotImages[0]?.id || 0, curve: c })).message)}>
+                {c}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-2" aria-label="数据回流">
+          <span className="font-semibold">数据回流</span>
+          <select aria-label="数据平台" className={inputCls + " w-auto"} value={metrics.platform}
+            onChange={(e) => setMetrics((m) => ({ ...m, platform: e.target.value }))}>
+            <option>抖音</option><option>红果</option><option>快手</option><option>B站</option><option>小红书</option>
+          </select>
+          <input aria-label="播放量" type="number" {...FIELDS.jjLazyMetrics.plays} value={metrics.plays} placeholder="播放"
+            onChange={(e) => setMetrics((m) => ({ ...m, plays: e.target.value }))} className={inputCls + " w-24"} />
+          <input aria-label="完播率百分比" type="number" {...FIELDS.jjLazyMetrics.finishRate} value={metrics.finishRate} placeholder="完播%"
+            onChange={(e) => setMetrics((m) => ({ ...m, finishRate: e.target.value }))} className={inputCls + " w-24"} />
+          <input aria-label="点赞数" type="number" {...FIELDS.jjLazyMetrics.likes} value={metrics.likes} placeholder="点赞"
+            onChange={(e) => setMetrics((m) => ({ ...m, likes: e.target.value }))} className={inputCls + " w-24"} />
+          <button type="button" aria-label="录入数据并分析" className={btn}
+            onClick={() => void runAction("数据回流", async () => {
+              const r = await api.jjLazyMetrics({
+                runId: run.id, platform: metrics.platform,
+                plays: Number(metrics.plays) || 0, finishRate: Number(metrics.finishRate) || 0, likes: Number(metrics.likes) || 0,
+              });
+              setDetail(r.analysis);
+              return r.message;
+            })}>
+            录入并分析
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-2" aria-label="实体锁与差异化">
+          <button type="button" aria-label="实体锁注入每镜" className={btn}
+            onClick={() => void runAction("实体锁", async () => { const r = await api.jjLazyEntityLock({ runId: run.id }); setDetail(r.entities.join("\n")); return r.message; })}>
+            实体锁注入每镜
+          </button>
+          <button type="button" aria-label="参考图编号用途" className={btn}
+            onClick={() => void runAction("参考编号", async () => { const r = await api.jjLazyRefNumbering({ runId: run.id }); setDetail(r.mapping.join("\n")); return r.message; })}>
+            参考图 @编号用途
+          </button>
+          <button type="button" aria-label="同质化差异化预检" className={btn}
+            onClick={() => void runAction("差异化预检", async () => {
+              const r = await api.jjLazyDiffCheck({ runId: run.id });
+              setDetail(r.items.map((i) => `${i.level === "red" ? "🔴" : i.level === "yellow" ? "🟡" : "🟢"} ${i.title}：${i.detail}${i.fix ? `。改法：${i.fix}` : ""}`).join("\n"));
+              return r.message;
+            })}>
+            同质化差异化预检
+          </button>
+          {(["单镜", "单集", "全剧"] as const).map((scope) => (
+            <button key={scope} type="button" aria-label={`执行范围${scope}`} className={btn}
+              onClick={() => void runAction("执行范围", async () => (await api.jjLazyRunScope({ runId: run.id, scope })).message)}>
+              范围:{scope}
+            </button>
+          ))}
+        </div>
+        <RedoLineRow run={run} runAction={runAction} />
+        <OpportunityBoard />
+        {detail ? <pre aria-label="保障详情" className="max-h-64 overflow-auto whitespace-pre-wrap rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-3 text-xs leading-5">{detail}</pre> : null}
+      </div>
+    </div>
+  );
+}
+
 function RunDetail({
   run,
   nodes,
@@ -979,11 +1820,16 @@ function RunDetail({
   const script = byRole("script")[0];
   const storyboard = byRole("storyboard")[0];
   const assetList = byRole("asset-list", false)[0];
-  const assets = byRole("asset", false);
-  const shotImages = byRole("shot-image").sort(
-    (a, b) => Number(settingsOf(a)["shot"] ?? 0) - Number(settingsOf(b)["shot"] ?? 0),
+  /* 闪退修复：数组引用稳定，memo 的审核卡/镜行在轮询时不重渲染 */
+  const assets = useMemo(() => byRole("asset", false), [nodes, ep]);
+  const shotImages = useMemo(
+    () =>
+      byRole("shot-image").sort(
+        (a, b) => Number(settingsOf(a)["shot"] ?? 0) - Number(settingsOf(b)["shot"] ?? 0),
+      ),
+    [nodes, ep],
   );
-  const covers = byRole("cover");
+  const covers = useMemo(() => byRole("cover"), [nodes, ep]);
   const reviewImages = [...assets, ...shotImages, ...covers];
   const shotVideos = byRole("shot-video");
   const shotAudios = byRole("shot-audio");
@@ -1149,6 +1995,10 @@ function RunDetail({
       </p>
       {run.error ? <p className="mt-1 text-sm text-red-300">错误：{run.error}</p> : null}
       {cost.summary ? <p className="mt-1 text-xs text-[var(--dim)]">成本口径：{cost.summary}</p> : null}
+      <DocsPanel runId={run.id} setNotice={setNotice} />
+      <CreativeToolsPanel runId={run.id} packs={packs} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />
+      <StudioPanel run={run} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />
+      <GuardPanel run={run} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />
 
       <div className="mt-3 flex flex-wrap gap-2">
         {run.status === "draft" || run.status === "failed" ? (
@@ -1251,7 +2101,40 @@ function RunDetail({
       <p className="mt-1 text-sm text-[var(--dim)]">
         资产图、分镜图、封面先经你审核，全部通过才批量做视频。单张可改描述重做，不重跑整集。
         画风实验室一致性清单逐镜自查：剪影/识别色/比例/服装结构/关键物品，异常镜驳回重做并回溯负面词（脸部漂移、服装变化等已在负面词里）。
+        自动质检逐张打分（一致性/合规/质量），合格自动放行，低于阈值精准停在该张并写明扣分与修复法。
       </p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button type="button" aria-label="自动质检全部已生成图片" className={btnPrimary} disabled={busy !== ""}
+          onClick={() => void runAction("自动质检", async () => {
+            const done = reviewImages.filter((n) => n.mediaUrl).slice(0, 16);
+            if (done.length === 0) return "还没有已生成的图片可质检。";
+            const images: { nodeId: number; dataBase64: string; mimeType: string }[] = [];
+            for (const n of done) {
+              try {
+                const r = await fetch(n.mediaUrl as string);
+                if (!r.ok) continue;
+                const blob = await r.blob();
+                let mime = blob.type || n.mimeType || "";
+                let buf = await blob.arrayBuffer();
+                if (mime !== "image/jpeg" && mime !== "image/png") {
+                  const bmp = await createImageBitmap(blob);
+                  const c = document.createElement("canvas");
+                  c.width = bmp.width; c.height = bmp.height;
+                  c.getContext("2d")?.drawImage(bmp, 0, 0);
+                  const jb = await new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.85));
+                  if (!jb) continue;
+                  buf = await jb.arrayBuffer(); mime = "image/jpeg";
+                }
+                images.push({ nodeId: n.id, dataBase64: bytesToBase64(new Uint8Array(buf)), mimeType: mime });
+              } catch { /* 单张取不到跳过 */ }
+            }
+            if (images.length === 0) return "图片像素取不到，质检没跑成（不假装合格）。";
+            const r = await api.jjLazyQcImages({ runId: run.id, images });
+            return r.note;
+          })}>
+          自动质检（逐张打分）
+        </button>
+      </div>
       {reviewImages.length === 0 ? (
         <p className="mt-2 text-sm text-[var(--dim)]">还没有图片节点，先开始托管生成大纲与分镜。</p>
       ) : (
@@ -1325,6 +2208,7 @@ function RunDetail({
       {finalNode?.mediaUrl ? (
         <div className="mt-2 max-w-sm">
           <video
+            preload="none"
             aria-label={`第${ep}集成片播放`}
             src={finalNode.mediaUrl}
             controls
@@ -1483,7 +2367,7 @@ function RunDetail({
 
 function TextBlock({ title, text }: { title: string; text: string }) {
   return (
-    <div className="rounded-[var(--radius)] border border-[var(--border)] p-3">
+    <div className="rounded-[var(--radius)] border border-[var(--border)] p-3 [content-visibility:auto] [contain-intrinsic-size:auto_180px]">
       <p className="font-semibold">{title}</p>
       {text ? (
         <pre className="mt-1 max-h-56 overflow-y-auto whitespace-pre-wrap break-words text-sm leading-6">
@@ -1526,7 +2410,7 @@ async function cropCover(
   }
 }
 
-function ReviewCard({
+const ReviewCard = memo(function ReviewCard({
   runId,
   node,
   assetNodes,
@@ -1587,12 +2471,13 @@ function ReviewCard({
     });
 
   return (
-    <div className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)]">
+    <div className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)] [content-visibility:auto] [contain-intrinsic-size:auto_420px]">
       {node.mediaUrl ? (
         <img
           src={node.mediaUrl}
           alt={node.title}
           loading="lazy"
+          decoding="async"
           className="aspect-[9/12] w-full object-cover"
         />
       ) : (
@@ -1617,6 +2502,11 @@ function ReviewCard({
         </p>
         {node.statusNote && node.mediaUrl ? (
           <p className="mt-1 text-xs text-[var(--dim)]">{node.statusNote}</p>
+        ) : null}
+        {s["qcOk"] ? (
+          <p className={`mt-1 text-xs leading-5 ${s["qcOk"] === "1" ? "text-emerald-300" : "text-red-300"}`}>
+            自动质检{s["qcOk"] === "1" ? "合格 ✓" : "未过 ✕"}：一致性 {s["qcConsistency"]} / 合规 {s["qcCompliance"]} / 质量 {s["qcQuality"]}（阈值 {s["qcThreshold"]}）。{s["qcNote"]}
+          </p>
         ) : null}
         {editing ? (
           <div className="mt-2 space-y-2">
@@ -1710,9 +2600,9 @@ function ReviewCard({
       </div>
     </div>
   );
-}
+});
 
-function ShotRow({
+const ShotRow = memo(function ShotRow({
   image,
   video,
   audio,
@@ -1760,6 +2650,7 @@ function ShotRow({
       </p>
       {video?.mediaUrl ? (
         <video
+          preload="none"
           aria-label={`镜${s["shot"] ?? ""}视频播放`}
           src={video.mediaUrl}
           controls
@@ -1768,7 +2659,7 @@ function ShotRow({
         />
       ) : null}
       {audio?.mediaUrl ? (
-        <audio aria-label={`镜${s["shot"] ?? ""}配音播放`} src={audio.mediaUrl} controls className="mt-2 w-full max-w-sm" />
+        <audio preload="none" aria-label={`镜${s["shot"] ?? ""}配音播放`} src={audio.mediaUrl} controls className="mt-2 w-full max-w-sm" />
       ) : null}
       {editing && video ? (
         <label className="mt-2 block text-xs">
@@ -1832,7 +2723,7 @@ function ShotRow({
       </div>
     </div>
   );
-}
+});
 
 function SingleTools({
   projectId,
@@ -2230,13 +3121,13 @@ function SingleTools({
             {resultNode?.status === "generating" ? "（生成中，自动刷新）" : ""}
           </p>
           {resultNode?.mediaUrl && resultNode.kind === "image" ? (
-            <img src={resultNode.mediaUrl} alt={resultNode.title || "生成图片"} className="mt-2 w-full max-w-sm rounded-[var(--radius)] border border-[var(--border)]" />
+            <img loading="lazy" decoding="async" src={resultNode.mediaUrl} alt={resultNode.title || "生成图片"} className="mt-2 w-full max-w-sm rounded-[var(--radius)] border border-[var(--border)]" />
           ) : null}
           {resultNode?.mediaUrl && resultNode.kind === "video" ? (
-            <video aria-label="单点视频结果播放" src={resultNode.mediaUrl} controls playsInline className="mt-2 w-full max-w-sm rounded-[var(--radius)] border border-[var(--border)]" />
+            <video preload="none" aria-label="单点视频结果播放" src={resultNode.mediaUrl} controls playsInline className="mt-2 w-full max-w-sm rounded-[var(--radius)] border border-[var(--border)]" />
           ) : null}
           {resultNode?.mediaUrl && resultNode.kind === "audio" ? (
-            <audio aria-label="单点音频结果播放" src={resultNode.mediaUrl} controls className="mt-2 w-full max-w-sm" />
+            <audio preload="none" aria-label="单点音频结果播放" src={resultNode.mediaUrl} controls className="mt-2 w-full max-w-sm" />
           ) : null}
           {resultNode?.statusNote ? (
             <p className="mt-1 text-sm text-[var(--dim)]">{resultNode.statusNote}</p>

@@ -19,6 +19,7 @@ type CSSProperties,
 type ImgHTMLAttributes,
 type ReactNode,
 type VideoHTMLAttributes,
+  useMemo,
 } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -59,6 +60,9 @@ const StyleLab = lazy(async () => ({
 }));
 const LearnCenter = lazy(async () => ({
   default: (await import("./learnCenter")).LearnCenter,
+}));
+const PromptOptimizerPanel = lazy(async () => ({
+  default: (await import("./promptOptimizer")).PromptOptimizerPanel,
 }));
 import { ZoomableImage } from "./ZoomableImage";
 import { saveMediaFile } from "./mediaDownload";
@@ -1807,6 +1811,7 @@ function PromptBox({
   large?: boolean;
 }) {
   const [value, setValue] = useState(node.prompt);
+  const [showOptimizer, setShowOptimizer] = useState(false);
   const [mention, setMention] = useState<{ start: number; query: string } | null>(
     null,
   );
@@ -2566,6 +2571,27 @@ function PromptBox({
         </div>
       ) : null}
       </div>
+      <div className="mt-1.5 flex justify-end">
+        <button type="button" aria-label="优化提示词" className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-xs text-[var(--text)]"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setShowOptimizer(true)}>
+          优化提示词
+        </button>
+      </div>
+      {showOptimizer ? (
+        <div className="fixed inset-0 z-[90] overflow-y-auto bg-black/60 p-3" role="dialog" aria-label="提示词优化器">
+          <div className="mx-auto max-w-2xl">
+            <Suspense fallback={<p className="text-sm text-[var(--dim)]">优化器加载中…</p>}>
+              <PromptOptimizerPanel
+                initialText={value}
+                initialCategory={node.kind === "image" ? "分镜生图" : node.kind === "video" ? "图生视频" : node.kind === "audio" ? "配音台词" : "通用写作"}
+                onUse={(t) => { setValue(t); onSave(t); setShowOptimizer(false); }}
+                onClose={() => setShowOptimizer(false)}
+              />
+            </Suspense>
+          </div>
+        </div>
+      ) : null}
       {/* No chips row under the box (owner 2026-11-16 correction):
           the @ tags live IN the prompt text itself as blue-backed
           labels painted by the mirror layer above. */}
@@ -2751,6 +2777,8 @@ type ImageToolRequest =
   | { type: "expand" }
   | { type: "cutout" }
   | { type: "redraw" }
+  | { type: "inpaint" }
+  | { type: "fixhands" }
   | { type: "reverse" }
   | { type: "grid"; rows: number; cols: number };
 
@@ -3427,6 +3455,24 @@ function NodeCard({
                     className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
                   >
                     重绘
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="局部涂抹重绘：涂抹选区后描述要改成什么，生成到右侧新节点"
+                    onClick={() => runImageTool("inpaint", { type: "inpaint" })}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    局部涂抹重绘
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="坏手坏脸一键修复：修复畸形手指与崩坏面部，生成到右侧新节点与原图对比"
+                    onClick={() => runImageTool("fixhands", { type: "fixhands" })}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    坏手坏脸修复
                   </button>
                   <div className="mx-1 my-1.5 h-px bg-[var(--border)]" />
                   <button
@@ -4850,6 +4896,11 @@ interface PreflightIssue {
   nodeId: number;
   level: "error" | "warn";
   text: string;
+  /* 分组与一键处理用：kind=failed-image 表示失败图片节点，
+     cause 是去掉节点名后的同因文本（同因合并成一组）。 */
+  kind?: string;
+  label?: string;
+  cause?: string;
 }
 
 type ExtChannelState = {
@@ -4982,6 +5033,9 @@ function preflightIssues(
       issues.push({
         nodeId: n.id,
         level: "error",
+        kind: n.kind === "image" ? "failed-image" : "failed",
+        label,
+        cause: `失败状态未处理${n.statusNote ? `：${collapseSummary(n.statusNote, 80)}` : ""}`,
         text: `「${label}」是失败状态未处理${n.statusNote ? `：${collapseSummary(n.statusNote, 80)}` : ""}`,
       });
     }
@@ -5656,7 +5710,10 @@ function BatchQueuePanel({
   const tasks = useQuery({
     queryKey: ["jj-batch", projectId],
     queryFn: () => api.jjListBatchTasks({ projectId }),
-    refetchInterval: 2000,
+    refetchInterval: (q) =>
+      q.state.data?.tasks.some((t) => t.status === "queued" || t.status === "running")
+        ? 4000
+        : false,
   });
   const rules = useQuery({
     queryKey: ["jj-price-rules"],
@@ -6550,14 +6607,74 @@ function PreflightPanel({
   nodeCount,
   onPick,
   onClose,
+  onRetryFailedImages,
 }: {
   issues: PreflightIssue[];
   nodeCount: number;
   onPick: (nodeId: number) => void;
   onClose: () => void;
+  /* 失败图片一键重试：逐个生成、逐个成功逐个清失败状态，
+     体检计数随节点状态实时减少。返回成功/失败数。 */
+  onRetryFailedImages?: (
+    nodeIds: number[],
+    onProgress: (done: number, total: number) => void,
+  ) => Promise<{ ok: number; fail: number }>;
 }) {
-  const errors = issues.filter((i) => i.level === "error").length;
-  const warns = issues.length - errors;
+  /* 重试前报具体通道：拉生图供应商清单，按与服务端相同的免费
+     判定列出候选顺序，额度耗尽标记的明示跳过。 */
+  const providersQ = useQuery({
+    queryKey: ["jj-providers"],
+    queryFn: () => api.jjListProviders({}),
+    staleTime: 30000,
+  });
+  const freePlan = useMemo(() => {
+    const imgs = (providersQ.data?.providers ?? []).filter(
+      (p) => p.channel === "image" && p.enabled && p.hasKey,
+    );
+    const isFree = (p: (typeof imgs)[number]) =>
+      /免费|free/i.test(`${p.name} ${p.note.replace(/【额度耗尽[^】]*】/g, "")}`) ||
+      /:free$/i.test(p.model.trim()) ||
+      /cogview-3-flash|kwai-kolors\/kolors|agnes-image/i.test(p.model) ||
+      p.baseUrl.includes("api-inference.modelscope.cn");
+    const exhausted = imgs.filter((p) => p.note.includes("【额度耗尽"));
+    const candidates = imgs.filter(
+      (p) => isFree(p) && !p.note.includes("【额度耗尽"),
+    );
+    return { candidates, exhausted };
+  }, [providersQ.data]);
+  const [ignored, setIgnored] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [retrying, setRetrying] = useState("");
+  const [retryNote, setRetryNote] = useState("");
+  /* 同因合并：去掉「节点名」后的文本相同即一组，26 条同因
+     402 只显示一组+计数，不再刷屏。 */
+  const groups = useMemo(() => {
+    const map = new Map<string, PreflightIssue[]>();
+    for (const issue of issues) {
+      const cause =
+        issue.cause ?? issue.text.replace(/^「[^」]*」/, "").trim();
+      const key = `${issue.level}|${issue.kind ?? ""}|${cause}`;
+      map.set(key, [...(map.get(key) ?? []), issue]);
+    }
+    return [...map.entries()].map(([key, items]) => ({ key, items }));
+  }, [issues]);
+  const visible = groups.filter((g) => !ignored.has(g.key));
+  const visibleCount = visible.reduce((n, g) => n + g.items.length, 0);
+  const errors = visible.reduce(
+    (n, g) => n + g.items.filter((i) => i.level === "error").length,
+    0,
+  );
+  const warns = visibleCount - errors;
+  const toggle = (
+    set: Set<string>,
+    apply: (s: Set<string>) => void,
+    key: string,
+  ) => {
+    const next = new Set(set);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    apply(next);
+  };
   return (
     <div
       className="fixed inset-0 z-[70] grid place-items-center bg-black/50 px-3 py-4"
@@ -6573,8 +6690,8 @@ function PreflightPanel({
         <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
           <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text)]">
             生成前体检
-            {issues.length > 0
-              ? ` · ${errors} 个问题${warns > 0 ? `、${warns} 个提醒` : ""}`
+            {visibleCount > 0
+              ? ` · ${errors} 个问题${warns > 0 ? `、${warns} 个提醒` : ""}${groups.length > 1 ? `（合并为 ${visible.length} 组）` : ""}`
               : ""}
           </h2>
           <button
@@ -6587,45 +6704,233 @@ function PreflightPanel({
           </button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-          {issues.length === 0 ? (
+          {visibleCount === 0 ? (
             <p className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-5 text-sm leading-6 text-[var(--text)]">
-              体检通过：检查了 {nodeCount}{" "}
-              个节点，提示词、@ 引用、参考图数量、台词长度、失败状态和外部通道配置都没发现问题，可以放心生成。
+              {retryNote ||
+                `体检通过：检查了 ${nodeCount} 个节点，提示词、@ 引用、参考图数量、台词长度、失败状态和外部通道配置都没发现问题，可以放心生成。`}
             </p>
           ) : (
             <>
               <p className="px-1 pb-2 text-[11px] text-[var(--dim)]">
-                点任意一条定位到对应节点。检查项：缺提示词、@ 引用断裂、参考图超过
-                5 张、台词按约 4 字/秒超过 15 秒、失败状态未处理、外部通道未配置。
+                同类问题已合并成组。点节点名定位；失败图片可一键换免费通道批量重试，成功一个清一个，计数实时减少。
               </p>
+              {retryNote ? (
+                <p role="status" className="px-1 pb-2 text-sm text-[var(--text)]">
+                  {retryNote}
+                </p>
+              ) : null}
               <ul className="space-y-1.5">
-                {issues.map((issue, i) => (
-                  <li key={`${issue.nodeId}-${i}`}>
-                    <button
-                      type="button"
-                      aria-label={`定位到问题节点：${issue.text}`}
-                      onClick={() => onPick(issue.nodeId)}
-                      className="flex w-full items-start gap-2 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2.5 text-left hover:bg-[var(--surface-alt)]"
+                {visible.map(({ key, items }) => {
+                  const first = items[0] as PreflightIssue;
+                  const cause =
+                    first.cause ??
+                    first.text.replace(/^「[^」]*」/, "").trim();
+                  const isFailedImages = first.kind === "failed-image";
+                  const open = expanded.has(key) || items.length === 1;
+                  return (
+                    <li
+                      key={key}
+                      className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-2.5"
                     >
-                      <span
-                        className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                          issue.level === "error"
-                            ? "bg-red-500/20 text-red-300"
-                            : "bg-amber-500/20 text-amber-300"
-                        }`}
-                      >
-                        {issue.level === "error" ? "问题" : "提醒"}
-                      </span>
-                      <span className="min-w-0 text-sm leading-6 text-[var(--text)]">
-                        {issue.text}
-                      </span>
-                    </button>
-                  </li>
-                ))}
+                      <div className="flex items-start gap-2">
+                        <span
+                          className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                            first.level === "error"
+                              ? "bg-red-500/20 text-red-300"
+                              : "bg-amber-500/20 text-amber-300"
+                          }`}
+                        >
+                          {first.level === "error" ? "问题" : "提醒"}
+                          {items.length > 1 ? ` ×${items.length}` : ""}
+                        </span>
+                        <span className="min-w-0 flex-1 text-sm leading-6 text-[var(--text)]">
+                          {items.length > 1
+                            ? `${items.length} 个节点同因：${cause}`
+                            : first.text}
+                        </span>
+                      </div>
+                      {isFailedImages ? (
+                        <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+                          {freePlan.candidates.length > 0
+                            ? `重试将依次用免费通道：${freePlan.candidates.map((p) => `${p.name}（${p.model}，免费）`).join(" → ")}。${freePlan.exhausted.length > 0 ? `已跳过额度耗尽：${freePlan.exhausted.map((p) => p.name).join("、")}。` : ""}付费/未知价通道不调用。`
+                            : "当前没有可用的免费生图通道（免费供应商未启用或没填 Key），重试会如实报错；先到「外部模型」确认智谱 cogview-3-flash / Agnes 等免费供应商。"}
+                        </p>
+                      ) : null}
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {isFailedImages && onRetryFailedImages ? (
+                          <button
+                            type="button"
+                            aria-label={`换免费通道重试全部 ${items.length} 个失败图片节点`}
+                            disabled={retrying !== ""}
+                            onClick={() => {
+                              const ids = items.map((i) => i.nodeId);
+                              setRetryNote(
+                                `将用免费生图通道重试 ${ids.length} 个失败节点（额度耗尽的供应商自动跳过，付费通道不调用），逐个生成、成功即清失败状态…`,
+                              );
+                              setRetrying(key);
+                              void onRetryFailedImages(ids, (done, total) =>
+                                setRetryNote(
+                                  `免费通道重试中：已处理 ${done}/${total}，成功的已清除失败状态…`,
+                                ),
+                              )
+                                .then(({ ok, fail }) =>
+                                  setRetryNote(
+                                    fail === 0
+                                      ? `已清理 ${ok} 个失败节点，体检该组自动消失。`
+                                      : `重试完成：成功并清理 ${ok} 个，仍失败 ${fail} 个（看节点上的新错误说明）。`,
+                                  ),
+                                )
+                                .catch((e: unknown) =>
+                                  setRetryNote(
+                                    `批量重试中断：${e instanceof Error ? e.message : String(e)}`,
+                                  ),
+                                )
+                                .finally(() => setRetrying(""));
+                            }}
+                            className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                          >
+                            {retrying === key
+                              ? "重试中…"
+                              : `换免费通道重试全部（${items.length}）`}
+                          </button>
+                        ) : null}
+                        {items.length > 1 ? (
+                          <button
+                            type="button"
+                            aria-label={`${open ? "收起" : "展开"}本组 ${items.length} 个节点`}
+                            onClick={() => toggle(expanded, setExpanded, key)}
+                            className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                          >
+                            {open ? "收起节点" : `展开 ${items.length} 个节点`}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          aria-label="忽略本组问题"
+                          onClick={() => toggle(ignored, setIgnored, key)}
+                          className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--dim)]"
+                        >
+                          忽略本组
+                        </button>
+                      </div>
+                      {open ? (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {items.map((issue) => (
+                            <button
+                              key={issue.nodeId}
+                              type="button"
+                              aria-label={`定位到问题节点：${issue.text}`}
+                              onClick={() => onPick(issue.nodeId)}
+                              className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                            >
+                              {issue.label ?? issue.text.slice(0, 24)}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             </>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+/* 局部涂抹重绘（2027-01-01）：在图上涂抹选区 + 描述要改成
+   什么。现有编辑通道没有像素级 mask 接口，选区以位置范围
+   描述喂给编辑通道（界面如实明示），原图不动、新节点承接。 */
+function MaskPainter({
+  node,
+  onClose,
+  onSubmit,
+}: {
+  node: NodeT;
+  onClose: () => void;
+  onSubmit: (regionDesc: string, change: string) => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const painting = useRef(false);
+  const bounds = useRef<{ minX: number; minY: number; maxX: number; maxY: number } | null>(null);
+  const [change, setChange] = useState("");
+  const [painted, setPainted] = useState(false);
+  const paint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
+    const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
+    const g = canvas.getContext("2d");
+    if (!g) return;
+    g.fillStyle = "rgba(94,169,184,0.55)";
+    g.beginPath();
+    g.arc(x, y, 26, 0, Math.PI * 2);
+    g.fill();
+    const b = bounds.current ?? { minX: x, minY: y, maxX: x, maxY: y };
+    b.minX = Math.min(b.minX, x); b.minY = Math.min(b.minY, y);
+    b.maxX = Math.max(b.maxX, x); b.maxY = Math.max(b.maxY, y);
+    bounds.current = b;
+    setPainted(true);
+  };
+  const regionDesc = () => {
+    const canvas = canvasRef.current;
+    const b = bounds.current;
+    if (!canvas || !b) return "画面中央区域";
+    const px = (v: number, total: number) => Math.round((v / total) * 100);
+    const cx = px((b.minX + b.maxX) / 2, canvas.width);
+    const cy = px((b.minY + b.maxY) / 2, canvas.height);
+    const horiz = cx < 36 ? "左侧" : cx > 64 ? "右侧" : "中央";
+    const vert = cy < 36 ? "上方" : cy > 64 ? "下方" : "中部";
+    return `画面${vert}${horiz}区域（横向约 ${px(b.minX, canvas.width)}%–${px(b.maxX, canvas.width)}%，纵向约 ${px(b.minY, canvas.height)}%–${px(b.maxY, canvas.height)}%）`;
+  };
+  return (
+    <div className="fixed inset-0 z-[95] overflow-y-auto bg-black/70 p-3" role="dialog" aria-label="局部涂抹重绘">
+      <div className="mx-auto max-w-xl rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-[var(--text)]">
+        <p className="font-bold">局部涂抹重绘：{node.title || "图片"}</p>
+        <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+          在图上涂抹要改的区域，再写要改成什么。现有编辑通道没有像素级 mask，选区会以位置范围描述喂给通道；原图不动，结果落右侧新节点对比。免费编辑通道优先，付费先在体检报价确认。
+        </p>
+        <div className="relative mt-3 overflow-hidden rounded-[var(--radius)] border border-[var(--border)]">
+          {node.mediaUrl ? <img src={node.mediaUrl} alt={node.title || "待涂抹图片"} className="block w-full" /> : null}
+          <canvas
+            ref={canvasRef}
+            width={640}
+            height={800}
+            aria-label="涂抹选区画布"
+            className="absolute inset-0 h-full w-full touch-none"
+            onPointerDown={(e) => { painting.current = true; paint(e); }}
+            onPointerMove={(e) => { if (painting.current) paint(e); }}
+            onPointerUp={() => { painting.current = false; }}
+            onPointerLeave={() => { painting.current = false; }}
+          />
+        </div>
+        <label className="mt-3 block text-sm font-semibold" htmlFor="mask-change">涂抹区域要改成什么</label>
+        <input id="mask-change" aria-label="涂抹区域要改成什么" value={change}
+          onChange={(e) => setChange(e.target.value)}
+          placeholder="如：把这块改成一盏亮着的纸灯笼"
+          className="mt-1 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" aria-label="开始局部重绘" disabled={!painted || !change.trim()}
+            className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold disabled:opacity-50"
+            onClick={() => onSubmit(regionDesc(), change.trim())}>
+            开始局部重绘
+          </button>
+          <button type="button" aria-label="清除涂抹" className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+            onClick={() => {
+              const c = canvasRef.current;
+              c?.getContext("2d")?.clearRect(0, 0, c.width, c.height);
+              bounds.current = null; setPainted(false);
+            }}>
+            清除涂抹
+          </button>
+          <button type="button" aria-label="取消涂抹重绘" className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm" onClick={onClose}>
+            取消
+          </button>
+        </div>
+        {!painted ? <p className="mt-2 text-xs text-[var(--dim)]">先在图上涂抹一块区域。</p> : null}
       </div>
     </div>
   );
@@ -6652,9 +6957,12 @@ function Canvas({
     /* SPEED (owner 2026-11-19, both canvases alike): 1s while a
      * node is generating, down from 3s — a landed product lights
      * its node within about a second. */
+    /* 闪退修复（2027-01-01）：整项目全量轮询 1 秒一发，节点多时
+       安卓 WebView 渲染进程吃不消。2.5 秒仍能及时亮节点。 */
     refetchInterval: (query) =>
-      query.state.data?.nodes.some((n) => n.status === "generating")
-        ? 1000
+      query.state.data?.nodes.some((n) => n.status === "generating") &&
+      (typeof document === "undefined" || document.visibilityState === "visible")
+        ? 2500
         : false,
   });
 
@@ -6713,6 +7021,7 @@ function Canvas({
   const [uploadingId, setUploadingId] = useState<number | null>(null);
   const [boardUploading, setBoardUploading] = useState(false);
   const [notice, setNotice] = useState("");
+  const [maskNode, setMaskNode] = useState<NodeT | null>(null);
   // The "视频生成中…" banner is not a free-floating message: it belongs to
   // one video node and must disappear the moment that node leaves the
   // generating state (done or error), otherwise it contradicts the node's
@@ -6785,7 +7094,10 @@ function Canvas({
   const batchTasksQuery = useQuery({
     queryKey: ["jj-batch", projectId],
     queryFn: () => api.jjListBatchTasks({ projectId }),
-    refetchInterval: 2000,
+    refetchInterval: (q) =>
+      q.state.data?.tasks.some((t) => t.status === "queued" || t.status === "running")
+        ? 4000
+        : false,
   });
   /* 资产库的项目筛选清单：只在打开资产库时才拉，首屏不预拉。 */
   const assetProjectsQuery = useQuery({
@@ -7668,6 +7980,16 @@ function Canvas({
         setNotice(
           "已在右侧新建「重绘」节点并连好原图：在新节点的提示词里写清要怎么重绘，再点生成",
         );
+      } else if (tool.type === "inpaint") {
+        setMaskNode(source);
+      } else if (tool.type === "fixhands") {
+        await deriveImageNode(source, {
+          suffix: "坏手坏脸修复",
+          prompt:
+            "修复这张参考图的手部与面部：手指数量与关节结构正确自然，面部五官完整对称、无崩坏无畸形；其余构图、主体、服装、背景、光影与原图完全一致，只修坏手坏脸。修复前后并排对比以原图节点为准。",
+          generate: true,
+        });
+        setNotice("已在右侧新建「坏手坏脸修复」节点并开始生成，原图不动，修好后左右对比");
       } else if (tool.type === "reverse") {
         if (!source.mediaUrl) throw new Error("这张图读不到，没法反推");
         const res = await fetch(source.mediaUrl);
@@ -9855,6 +10177,35 @@ function Canvas({
             if (n) jumpToNode(n);
           }}
           onClose={() => setToolPanel(null)}
+          onRetryFailedImages={async (ids, onProgress) => {
+            /* 逐个重试、逐个刷新：服务端成功即 status=done 且
+               错误备注被成功备注覆盖，体检计数/角标实时减少，
+               不留残影。402 转移在服务端，只去免费通道。 */
+            let ok = 0;
+            let fail = 0;
+            for (let i = 0; i < ids.length; i++) {
+              const node = nodeById.get(ids[i] as number);
+              if (!node) {
+                fail++;
+              } else {
+                try {
+                  await generate.mutateAsync(node);
+                  const fresh = await project.refetch();
+                  const after = fresh.data?.nodes.find(
+                    (n) => n.id === node.id,
+                  );
+                  if (after && after.status !== "error") ok++;
+                  else fail++;
+                } catch {
+                  fail++;
+                }
+              }
+              invalidate();
+              onProgress(i + 1, ids.length);
+            }
+            invalidate();
+            return { ok, fail };
+          }}
         />
       ) : null}
       {toolPanel === "packs" ? (
@@ -9959,6 +10310,22 @@ function Canvas({
         <Suspense fallback={null}>
           <HelpPanel onClose={() => setHelpOpen(false)} />
         </Suspense>
+      ) : null}
+      {maskNode ? (
+        <MaskPainter
+          node={maskNode}
+          onClose={() => setMaskNode(null)}
+          onSubmit={(regionDesc, change) => {
+            const source = maskNode;
+            setMaskNode(null);
+            void deriveImageNode(source, {
+              suffix: "局部重绘",
+              prompt: `局部重绘：只修改参考图的${regionDesc}，把该区域改成：${change}。区域之外的人物、构图、背景、光影与原图完全一致，衔接自然。`,
+              generate: true,
+            }).then(() => setNotice("已在右侧新建「局部重绘」节点并开始生成，原图不动"))
+              .catch((e) => setNotice(`局部重绘失败：${e instanceof Error ? e.message : String(e)}`));
+          }}
+        />
       ) : null}
 
       {/* board */}
@@ -11440,6 +11807,7 @@ function ChatPanel({
     readChatPref("jiuwei.quickAction.canvas", ""),
   );
   const [draft, setDraft] = useState("");
+  const [showOptimizer, setShowOptimizer] = useState(false);
   /* 对话模型：画布 Muse = 空间内置的对话回复，直接在调用里回答；
    * 自己的 Muse = 由部署方的助手异步回填；外部模型 = 使用者自己
    * 填的 OpenAI 兼容接口（在首页「外部模型」里设置）。外部选项按
@@ -12215,6 +12583,10 @@ function ChatPanel({
             >
               📞 电话
             </button>
+            <button type="button" aria-label="优化提示词" onClick={() => setShowOptimizer(true)}
+              className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]">
+              优化提示词
+            </button>
           </div>
           {/* 快捷功能芯片（2026-12-31，与首页同一套）：点选填
               指令，不自动发送。 */}
@@ -12227,6 +12599,17 @@ function ChatPanel({
             onStretch={stretchInput}
             onReset={() => applyInputH(null)}
           />
+          {showOptimizer ? (
+            <div className="fixed inset-0 z-[90] overflow-y-auto bg-black/60 p-3" role="dialog" aria-label="提示词优化器">
+              <div className="mx-auto max-w-2xl">
+                <Suspense fallback={<p className="text-sm text-[var(--dim)]">优化器加载中…</p>}>
+                  <PromptOptimizerPanel initialText={draft} initialCategory="通用写作"
+                    onUse={(t) => { setDraft(t); setShowOptimizer(false); }}
+                    onClose={() => setShowOptimizer(false)} />
+                </Suspense>
+              </div>
+            </div>
+          ) : null}
           <form
             className="flex items-end gap-2 border-t border-[var(--border)] p-3"
             onSubmit={(e) => {
@@ -12676,6 +13059,7 @@ function SkillPicker({
 function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) => void; onOpenLearn?: () => void }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState("");
+  const [showOptimizer, setShowOptimizer] = useState(false);
   /* 对话面板开关（2026-12-31 使用者反馈「不想每次进来就看见
      这个」）：首次进来默认收起成一行入口，不再整段展开历史
      （技能菜单长文就是历史消息、不是每次新生成的）；开关记
@@ -13073,6 +13457,17 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
           compact
         />
       </div>
+      {showOptimizer ? (
+        <div className="fixed inset-0 z-[90] overflow-y-auto bg-black/60 p-3" role="dialog" aria-label="提示词优化器">
+          <div className="mx-auto max-w-2xl">
+            <Suspense fallback={<p className="text-sm text-[var(--dim)]">优化器加载中…</p>}>
+              <PromptOptimizerPanel initialText={draft} initialCategory="通用写作"
+                onUse={(t) => { setDraft(t); setShowOptimizer(false); }}
+                onClose={() => setShowOptimizer(false)} />
+            </Suspense>
+          </div>
+        </div>
+      ) : null}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -13134,14 +13529,20 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
               <option value="external">{extOptionLabel("")}</option>
             )}
           </select>
-          <button
-            type="submit"
-            aria-label="发送消息"
-            disabled={send.isPending || draft.trim() === ""}
-            className="rounded-[var(--radius)] bg-[var(--accent)] px-5 py-2 text-sm font-semibold disabled:opacity-40"
-          >
-            发送
-          </button>
+          <span className="flex items-center gap-2">
+            <button type="button" aria-label="优化提示词" onClick={() => setShowOptimizer(true)}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]">
+              优化提示词
+            </button>
+            <button
+              type="submit"
+              aria-label="发送消息"
+              disabled={send.isPending || draft.trim() === ""}
+              className="rounded-[var(--radius)] bg-[var(--accent)] px-5 py-2 text-sm font-semibold disabled:opacity-40"
+            >
+              发送
+            </button>
+          </span>
         </div>
       </form>
     </section>
@@ -13151,7 +13552,7 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
 function PortalHome({
   onEnter,
 }: {
-  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style") => void;
+  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt") => void;
 }) {
   /* 懒人入口轻量汇总：只发一次 jjLazyHome（计数+最近项目名），
      不拉技能正文、不初始化 3D、不轮询。 */
@@ -13191,6 +13592,12 @@ function PortalHome({
       title: "画风实验室",
       sub: "画风卡库、A/B对比、锚点校验、一致性定版",
       label: "进入画风实验室：画风选型与一致性定版",
+    },
+    {
+      view: "prompt" as const,
+      title: "提示词优化器 · 提示词库",
+      sub: "一句话扩写成专业提示词，分类预设、A/B对比、收藏复用",
+      label: "进入提示词优化器：扩写提示词与提示词库",
     },
     {
       view: "api" as const,
@@ -15369,7 +15776,7 @@ export function JinjieApp({
 /* 空间入口：先到门户首页（九尾），点「九尾画布」才进九尾。 */
 export function App() {
   const [view, setView] = useState<
-    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "style"
+    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt"
   >("home");
   const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
   if (view === "lazy") {
@@ -15426,6 +15833,26 @@ export function App() {
       <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">画风实验室加载中…</div>}>
         <StyleLab onBack={() => setView("home")} />
       </Suspense>
+    );
+  }
+  if (view === "prompt") {
+    return (
+      <div className="min-h-dvh bg-[var(--bg)] text-[var(--text)]">
+        <div className="mx-auto w-full max-w-3xl px-4 pb-16 pt-[calc(env(safe-area-inset-top,0px)+1.5rem)] sm:px-6">
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" aria-label="返回九尾首页" className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm" onClick={() => setView("home")}>
+              ← 返回首页
+            </button>
+            <h1 className="text-2xl font-black">提示词优化器</h1>
+            <span className="text-sm text-[var(--dim)]">原始想法→结构化专业提示词，懒人/画布/对话里也能一键调用</span>
+          </div>
+          <div className="mt-5">
+            <Suspense fallback={<p className="text-sm text-[var(--dim)]">优化器加载中…</p>}>
+              <PromptOptimizerPanel initialCategory="通用写作" />
+            </Suspense>
+          </div>
+        </div>
+      </div>
     );
   }
   if (view === "skills") {
