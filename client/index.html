@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
+         lives outside the space's routes and fails auth. -->
+    <link rel="icon" href="data:," />
+    <title>九尾画布进阶版</title>
+    <!-- Inline ground color so the very first paint (before the CSS
+         bundle arrives) is already the app's dark slate, never a
+         mismatched flash. -->
+    <style>
+      html {
+        background: #171d28;
+      }
+    </style>
+    <script src="./src/main.tsx" type="module"></script>
+  </head>
+  <body>
+    <div
+      data-generated-space-root=""
+      data-generated-space-slug="jing-jie-hua-bu-jin-jie-ban"
+    ></div>
+    <!-- Boot overlay + watchdog (2026-11-24, second pass): the first
+         version only ever SHOWED its help panel at 12s and nothing ever
+         hid it again — on a slow phone network the ~2MB bundle simply
+         needs longer than 12s, so the panel popped up mid-download and
+         then stayed on top forever even after the app mounted behind
+         it (user: 「停在提示面板，应用本体始终没有加载出来」).
+         This version: (1) a loading indicator is visible from the very
+         first paint, so a slow load never looks like a dead screen;
+         (2) a MutationObserver removes the overlay the moment the app
+         mounts anything into the root, however long that took;
+         (3) the "stuck" wording + reload button only appear after
+         25s, and even then the observer still removes the overlay if
+         the app arrives later. main.tsx also removes the overlay on
+         boot as a belt-and-braces path. Inline styles only — it must
+         work even when the CSS bundle never arrived. -->
+    <style>
+      @keyframes jj-boot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      #jj-boot-spinner {
+        animation: jj-boot-spin 0.9s linear infinite;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #jj-boot-spinner {
+          animation: none;
+        }
+      }
+    </style>
+    <div
+      id="jj-boot-loading"
+      style="position: fixed; inset: 0; z-index: 9999; background: #171d28; color: #eae7da; font-family: system-ui, sans-serif; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 16px; padding: 24px; text-align: center;"
+    >
+      <div
+        id="jj-boot-spinner"
+        style="width: 34px; height: 34px; border-radius: 50%; border: 3px solid #46536a; border-top-color: #5ea9b8;"
+      ></div>
+      <p id="jj-boot-msg" style="font-size: 16px; line-height: 1.6; margin: 0;">
+        正在加载…
+      </p>
+      <button
+        id="jj-boot-reload"
+        type="button"
+        onclick="window.location.reload()"
+        style="display: none; min-height: 44px; padding: 0 24px; border-radius: 8px; border: 1px solid #46536a; background: #5ea9b8; color: #10222a; font-size: 16px; font-weight: 600;"
+      >
+        重新加载
+      </button>
+    </div>
+    <script>
+      (function () {
+        var root = document.querySelector("[data-generated-space-root]");
+        var overlay = document.getElementById("jj-boot-loading");
+        function booted() {
+          return !!(root && root.childElementCount > 0);
+        }
+        function clearOverlay() {
+          if (overlay && overlay.parentNode) {
+            overlay.parentNode.removeChild(overlay);
+          }
+        }
+        if (booted()) {
+          clearOverlay();
+          return;
+        }
+        if (root && window.MutationObserver) {
+          var mo = new MutationObserver(function () {
+            if (booted()) {
+              mo.disconnect();
+              clearOverlay();
+            }
+          });
+          mo.observe(root, { childList: true });
+        }
+        window.setTimeout(function () {
+          if (booted()) {
+            clearOverlay();
+            return;
+          }
+          var msg = document.getElementById("jj-boot-msg");
+          if (msg) {
+            msg.textContent = "还在加载，网络有点慢，请稍候…";
+          }
+        }, 10000);
+        window.setTimeout(function () {
+          if (booted()) {
+            clearOverlay();
+            return;
+          }
+          var msg = document.getElementById("jj-boot-msg");
+          var btn = document.getElementById("jj-boot-reload");
+          var spinner = document.getElementById("jj-boot-spinner");
+          if (msg) {
+            msg.innerHTML =
+              "页面加载的时间比平时长，可能是网络卡住了。<br />点下面按钮重新加载一次。";
+          }
+          if (btn) {
+            btn.style.display = "block";
+          }
+          if (spinner) {
+            spinner.style.display = "none";
+          }
+        }, 25000);
+      })();
+    </script>
+  </body>
+</html>

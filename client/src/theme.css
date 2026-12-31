@@ -1,0 +1,329 @@
+/* 镜界画布进阶版 · 作者：九尾 · V1.1.0（2026-11-21）
+   黑白印刷风：纸白底、墨黑字、细灰线；深色模式自动反色。
+   镜界样式全部经 .jj-scope 作用域隔离。 */
+/* 2026-11-24 故障修复：原稿在这里用两条 @import 从 Google Fonts
+   (fonts.googleapis.com) 拉 Orbitron / Rajdhani / Ma Shan Zheng /
+   Noto Sans SC / Noto Serif SC。CSS 的 @import 是渲染阻塞的：这条
+   外网请求不返回，浏览器就不画首屏。使用者两次报「进不去、整屏
+   纯黑」都是它在手机网络上长时间挂起所致（沙箱审计里该请求立即
+   失败，所以审计照常出图、查不出问题）。现整段摘除，页面零外网
+   依赖：字体栈里的 Rajdhani / Noto Serif SC 在装有该字体的设备上
+   仍会被用，没装时回落 PingFang SC / Songti SC 等系统字体；
+   Orbitron 与 Ma Shan Zheng 本就只被导入、从未被任何样式引用。 */
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #171d28;
+  /* Canvas board ground: deliberately a clear step DARKER than both
+     --bg and the node card fill (--surface). The board used to be
+     painted with --bg itself, so nodes sat on a ground almost
+     identical to their own fill and melted into the background
+     (owner 2026-11-14: 「背景怎么和节点一个颜色」). Still a soft
+     slate, not pure black — eye comfort holds. */
+  --canvas-bg: #0a0d13;
+  --surface: #273244;
+  /* Node face: the fill for a canvas node's large areas — its title
+     strip and its empty media well. These used to be painted with
+     --bg (the page background), so an empty node's biggest surface
+     sat within a few RGB points of the board ground and the whole
+     card still read as "the same color as the background" even after
+     the board was darkened (owner 2026-11-14, with screenshot:
+     「这不是一个颜色吗」). --node-face is a clear, soft step above
+     --surface so a node reads as a solid object on the board. */
+  --node-face: #3d5473;
+  /* Node card identity (owner 2026-11-14, third pass on the same
+     complaint: 「节点颜色不要和整个界面一样的颜色」): the node CARD
+     BODIES were still painted with --surface — the exact fill of
+     every toolbar, panel and button in the interface — so a node
+     read as just another piece of chrome. Node cards now take
+     --node-face as their whole body fill (a distinctly lighter,
+     bluer steel than any panel), a dedicated --node-border that no
+     panel uses, and --node-strip: the slightly deeper inset tone
+     for title strips and empty media wells, so the card's own
+     structure still reads. The ladder is now: board #0a0d13 <
+     page #171d28 < panels #273244 < node strip #2f415a < node body
+     #3d5473 — every step visible at a glance, all still soft
+     desaturated slate (eye comfort holds). */
+  --node-border: #6d87a8;
+  --node-strip: #2f415a;
+  --text: #eae7da;
+  --dim: #a9b2ba;
+  --border: #46536a;
+  --accent: #5ea9b8;
+  --accent-2: #b06a86;
+  --radius: 6px;
+  --space-surface: var(--surface);
+  --space-surface-alt: #313e55;
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171d28;
+    --canvas-bg: #0a0d13;
+    --surface: #273244;
+    --node-face: #3d5473;
+    --node-border: #6d87a8;
+    --node-strip: #2f415a;
+    --text: #eae7da;
+    --dim: #a9b2ba;
+    --border: #46536a;
+    --accent: #5ea9b8;
+    --accent-2: #b06a86;
+  }
+}
+
+@layer base {
+  body {
+    font-family: "Rajdhani", "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+      "Microsoft YaHei", system-ui, sans-serif;
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(ellipse 60% 40% at 15% -5%, rgba(94, 169, 184, 0.06), transparent 70%),
+      radial-gradient(ellipse 50% 35% at 90% 0%, rgba(176, 106, 134, 0.045), transparent 70%),
+      linear-gradient(rgba(148, 178, 190, 0.05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 178, 190, 0.05) 1px, transparent 1px);
+    background-size: auto, auto, 34px 34px, 34px 34px;
+  }
+  ::selection {
+    background: rgba(94, 169, 184, 0.32);
+    color: #f4f2e9;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #47626e transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: #47626e;
+    border-radius: 4px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* A faint halo for primary (accent-filled) controls and a soft focus
+   ring — deliberately dim (eye comfort): presence, not glare. The
+   substring attribute match targets the Tailwind arbitrary-value
+   classes the app already uses, so no markup changes are needed. */
+@layer components {
+  [class*="bg-[var(--accent)]"] {
+    box-shadow: 0 0 7px rgba(94, 169, 184, 0.22);
+  }
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    box-shadow: 0 0 0 1px rgba(94, 169, 184, 0.4), 0 0 6px rgba(94, 169, 184, 0.14);
+  }
+}
+
+/* Muted steel-teal fills need dark text to stay readable (the app's
+   accent buttons were written for a dark red accent with white text).
+   Unlayered on purpose: it must win over the Tailwind text utilities
+   already on those buttons. Only the text color changes — layout,
+   sizing and behavior are untouched. */
+[class*="bg-[var(--accent)]"] {
+  color: #10222a;
+}
+
+/* Connection-line light effect (owner 2026-11-14, final word):
+   the lines themselves are always SOLID — 「动态线都要实线」 — and
+   the motion is a LIGHT PULSE travelling along the solid line
+   (「实线的基础上加动态光效」), never a marching dashed stroke.
+   Lines touching the open node run BLUE, a clicked line runs RED,
+   and the pulse streams toward the open node for incoming lines
+   (hence the reversed variant). The pulse is a separate overlay
+   path whose pathLength is normalised to 100, so its bright
+   segment is always the same fraction of the line and one cycle
+   is always 100 units, whatever the line's real length or the
+   zoom. Pure CSS, so it costs no React renders. */
+@keyframes edge-pulse {
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+.edge-pulse {
+  stroke-dasharray: 16 84;
+  animation: edge-pulse 1.4s linear infinite;
+  filter: drop-shadow(0 0 3px currentColor);
+}
+.edge-pulse-rev {
+  animation-direction: reverse;
+}
+
+/* Bottom tool sheet (owner 2026-11-14): the dock panels （安全与备份
+   and friends) rise out of the bottom-centre dock — a short slide-up
+   as the sheet pops from the buttons below it. Transform/opacity
+   only, and only on mount (the sheet unmounts on close, retracting
+   straight back into the dock). */
+@keyframes sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.sheet-up {
+  animation: sheet-up 0.18s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sheet-up {
+    animation: none;
+  }
+}
+
+/* Dimming fades smoothly instead of snapping: nodes dim for relation
+   tracking and while a connection line is being pulled (owner
+   2026-11-14), and unrelated lines recede under any focus. Opacity
+   only — node positions are written straight to transform during
+   drags and must never be transitioned. */
+[data-node-kind] {
+  transition: opacity 0.15s ease, filter 0.15s ease;
+}
+[data-edge-vis] {
+  transition: opacity 0.15s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .edge-pulse {
+    animation: none;
+  }
+}
+
+/* Icon-only chrome buttons (owner 2026-11-14): the button shows
+   just an icon; its name rides in data-tip. The tooltip bubble is
+   rendered by GlobalTip in App.tsx as a position:fixed portal
+   measured from the hovered button — it used to be a CSS ::after
+   here, but containers with overflow (the left rail scrolls with
+   overflow-y-auto) clipped the bubble where it stuck out of the
+   button, so names on the rail never appeared at all (owner
+   2026-11-14: 「拖到上面没显示名字，我都不知道是什么」). .tip
+   itself now only anchors the button for its count badge. */
+.tip {
+  position: relative;
+}
+
+/* Touch devices have no hover: controls that rest hidden until
+   hover on desktop (the node color tag, Jimeng-style) stay faintly
+   visible on touch screens so they remain tappable. Unlayered on
+   purpose — it must win over the Tailwind opacity utilities. */
+@media (hover: none) {
+  .node-tag-btn {
+    opacity: 0.8;
+  }
+  .node-port-btn {
+    opacity: 0.8;
+  }
+  /* Group frame resize handles rest at opacity 0 until hover on
+     desktop; touch has no hover, so they stay visible there —
+     otherwise a phone user could never resize a group frame. */
+  .group-resize-handle {
+    opacity: 0.85;
+  }
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+/* ------------------------------------------------------------------
+   镜界（共享画布） scoped theme: every token it uses is redefined
+   under .jj-scope (its root element), so neither canvas's colors,
+   radius or fonts leak into the other. It no longer follows the OS
+   light/dark setting: at the owner's request (2026-11-24, 「背景色和
+   首页同步」) the whole palette mirrors the portal homepage's root
+   theme above — same dark slate ground, surfaces, text and accent —
+   so the canvas space and the homepage read as one product. Its
+   release notes and usage guide live inside JinjieApp.tsx and are
+   its own — nothing here mixes the two canvases' update histories. */
+.jj-scope {
+  --bg: #171d28;
+  --surface: #273244;
+  --surface-alt: #313e55;
+  --text: #eae7da;
+  --dim: #a9b2ba;
+  --border: #46536a;
+  --accent: #5ea9b8;
+  --accent-text: #10222a;
+  --dot: #2b3a52;
+  /* In-text @ mention chip: solid blue ground + readable label,
+     painted inside the prompt text itself by the mirror layer. */
+  --mention-bg: #2b4f7e;
+  --mention-fg: #e8f1ff;
+  --radius: 10px;
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", sans-serif;
+}
+.jj-scope .font-brand {
+  font-family: "Noto Serif SC", "Songti SC", "STSong", serif;
+}
+.jj-scope .canvas-dots {
+  background-image: radial-gradient(var(--dot) 1.1px, transparent 1.1px);
+  background-size: 22px 22px;
+}
+/* The cyber theme above forces dark text (and a faint halo) onto every
+   accent-filled control in the document; inside the share edition an
+   accent fill is ink black (light mode) or paper white (dark mode) and
+   its label must take the edition's own --accent-text instead. */
+.jj-scope [class*="bg-[var(--accent)]"] {
+  color: var(--accent-text);
+  box-shadow: none;
+}
+
+/* The share edition's hover preview card is portaled to <body> (the
+   canvas world is transformed, so a fixed card inside it would be
+   scaled and offset), which takes it OUT of .jj-scope — it carries
+   its own copy of the edition's tokens, synced to the same homepage
+   palette as .jj-scope above. */
+.jj-preview-popup {
+  --surface: #273244;
+  --surface-alt: #313e55;
+  --text: #eae7da;
+  --dim: #a9b2ba;
+  --border: #46536a;
+  --radius: 10px;
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", sans-serif;
+}
+
+/* 漫游时光标隐藏：导演台漫游且未按 Alt 召唤光标时，台子里任何元素都不露出系统光标。 */
+.roam-cursor-hidden,
+.roam-cursor-hidden * {
+  cursor: none !important;
+}

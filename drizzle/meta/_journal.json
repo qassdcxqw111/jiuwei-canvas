@@ -1,0 +1,153 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1795235596096,
+      "tag": "0001_jinjie_canvas_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795235597096,
+      "tag": "0002_add_state_to_jj_chat_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795235598096,
+      "tag": "0003_add_attachments_to_jj_chat_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1795235599096,
+      "tag": "0004_director_desk_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795235600096,
+      "tag": "0005_scope_director_scenes_per_node",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1795235601096,
+      "tag": "0006_add_desk_exports_json_to_jj_nodes",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1795235602096,
+      "tag": "0007_dedupe_jj_edge_pairs",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1795491861128,
+      "tag": "0008_add_jj_skills_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1795496832797,
+      "tag": "0009_add_enabled_to_jj_skills",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1795512396799,
+      "tag": "0010_add_scope_to_jj_chat_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1795514477559,
+      "tag": "0011_add_jj_api_settings_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1795527080323,
+      "tag": "0012_add_ext_model_checklists",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1795535999437,
+      "tag": "0013_rename_jingjie_mentions_to_zaomeng_yingxiang",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1795536278734,
+      "tag": "0014_add_voice_channel_to_api_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798635053051,
+      "tag": "0015_import_manhua_ai_skills",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798635283613,
+      "tag": "0016_reimport_director_v81_skill",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1798635748814,
+      "tag": "0017_import_free_image_skills",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798636062894,
+      "tag": "0018_import_three_original_skills",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798691856040,
+      "tag": "0019_rename_author_to_jiuwei",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798693774901,
+      "tag": "0020_takes_character_packs_batch_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798694155771,
+      "tag": "0021_rename_brand_to_jiuwei_in_reports",
+      "breakpoints": true
+    }
+  ]
+}

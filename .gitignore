@@ -1,0 +1,13 @@
+node_modules/
+client/dist/
+server/dist/
+app.db
+app.db-wal
+app.db-shm
+blobs/
+audits/
+.harness/
+.space-build/
+*.log
+.env
+.env.*

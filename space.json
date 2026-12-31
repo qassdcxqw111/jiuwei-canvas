@@ -1,0 +1,8 @@
+{
+  "description": "九尾是一个 AI 影像创作空间，包含无限画布、3D 导演台、技能库、数据统计和外部模型设置。",
+  "entry": "client/dist/index.html",
+  "name": "九尾",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "zao-meng-ying-xiang-shi-yan-shi"
+}

@@ -1,0 +1,12782 @@
+/*
+ * 九尾画布进阶版 · 作者：九尾 · V1.1.0（2026-11-21）
+ * 黑白印刷风无限画布：文本 / 图片 / 视频三类生成节点、3D 导演台
+ * 节点、连线与对话。模型：文本 Muse Spark 1.3、图片 Muse 图片、
+ * 视频 Muse Video；对话、生图、生视频、配音另可走使用者自填的外部
+ * 接口（首页「外部模型」设置；生视频走网关的 /media/generate
+ * 异步媒体通道）。样式经
+ * .jj-scope 作用域隔离（见 theme.css）。
+ */
+import {
+lazy,
+Suspense,
+useEffect,
+useRef,
+useState,
+type AudioHTMLAttributes,
+type ComponentProps,
+type CSSProperties,
+type ImgHTMLAttributes,
+type ReactNode,
+type VideoHTMLAttributes,
+} from "react";
+import { createPortal } from "react-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { fileToBase64 } from "@hatch/space-sdk/client";
+import { api, type ApiResponse } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+/* 3D 导演台按需加载（2026-12-30 加载失败修复）：DeskApp 连同 three.js
+   占了首屏包的一大半（JS 共 1.53MB），而它只在点开导演台节点时才用。
+   静态导入会让每次打开空间都先下载+解析整套 3D 代码，慢网络上壳层
+   直接报「无法加载此空间」。改 lazy 后首页只加载门户本身，点开导演台
+   节点时才拉 3D 那一份（Suspense 兜底见使用处）。 */
+const DirectorDeskApp = lazy(async () => {
+  const m = await import("./director/DeskApp");
+  return { default: m.DirectorDeskApp };
+});
+import { ZoomableImage } from "./ZoomableImage";
+import { saveMediaFile } from "./mediaDownload";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type ProjectData = ApiResponse<typeof api, "jjGetProject">;
+type NodeT = ProjectData["nodes"][number];
+type EdgeT = ProjectData["edges"][number];
+type ProjectItem = ApiResponse<typeof api, "jjListProjects">["projects"][number];
+type DeletedProjectItem = ApiResponse<
+  typeof api,
+  "jjListDeletedProjects"
+>["projects"][number];
+type Kind = NodeT["kind"];
+
+/* 新建节点入口五种：文本、图片、视频、音频、导演台。音频节点
+   2026-11-24 起可单独新建：写下要念的文本（或连一个文本节点
+   进来）就能走外部「配音」通道生成真配音；上传的音频文件也存
+   成音频节点（可播放、可连线、可 @）。 */
+const CREATE_KINDS: readonly Kind[] = ["text", "image", "video", "audio", "stage3d"];
+
+const KIND_LABEL: Record<Kind, string> = {
+  text: "文本",
+  image: "图片",
+  video: "视频",
+  audio: "音频",
+  stage3d: "导演台",
+};
+const MODEL_LABEL: Record<Kind, string> = {
+  text: "Muse Spark 1.3",
+  image: "Muse 图片",
+  video: "Muse Video",
+  audio: "参考素材（不生成）",
+  stage3d: "导演台（不生成）",
+};
+
+/* 使用说明：「使用说明」按键（项目列表页与新建项目页在右上角按键组
+   里、画布内在右上角悬浮组里）点开看到的就是这份内容。用简单直白
+   的话写，一看就懂。2026-11-24 起新建项目页不再展示更新公告，公告
+   的版本历史数据已随之移除。 */
+const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
+  {
+    heading: "怎么新建项目",
+    body: "进入空间先看到的是你的项目列表，点右上角的「新建项目」就来到这一页：在「新建项目」框里给项目填个名字（不填也行），点「创建」，就进入这个项目的画布了。以前建过的项目，在项目列表里点项目名就能打开。",
+  },
+  {
+    heading: "怎么新建文本 / 图片 / 视频节点",
+    body: "进入画布后，点左上角的「+ 文本」「+ 图片」「+ 视频」按钮，或者双击画布空白处、在弹出的菜单里选类型（菜单里还有「导演台节点」，见下面「怎么用 3D 导演台」）。文本节点用来写字，图片节点用来出图，视频节点用来出视频。也可以点「⬆ 上传主体」，把你自己的图片、视频、音频、文本文件传进来当节点（音频只能当参考素材，能播放、能被引用，但不能生成）。",
+  },
+  {
+    heading: "怎么写提示词",
+    body: "点一下节点，节点下方会出现提示词框。把你想要的内容写清楚：谁、在什么地方、在做什么、想要什么风格，写得越具体，生成出来的越接近你想的。提示词太长写不下时，点提示词框旁边的放大按钮，打开大编辑器慢慢写。",
+  },
+  {
+    heading: "怎么用 @ 引用别的节点",
+    body: "在提示词里输入 @，会弹出一个节点列表，列表里只有已经和这个节点连过线的节点，没连过线的不会出现。点选一个节点，就会把它的名字插进提示词，意思是生成时参考这个节点。比如先做好一个人物图片节点，把它连线到视频节点，再在视频节点的提示词里 @ 它，视频就会参考这个人物来生成。提醒一句：参考是把文字说明传给生成，不是把图片的像素直接传过去，所以描述也要写清楚。",
+  },
+  {
+    heading: "怎么连线",
+    body: "每个节点左右两侧中间各有一个小圆点。按住圆点往外拉，拉到另一个节点上松手，就连上了，作用和 @ 一样：被连过来的节点是参考。把线拉到画布空白处松手，会弹出菜单，可以直接在那儿新建一个节点并自动连好。一对节点之间只留一根线，方向按先连的那根算：已经连过的两个节点再连（包括反着连）不会多出一根，也不会掉头。连线永远从节点的右侧圆点出、左侧圆点进，拖动节点也不会换边。想删连线：点一下那条线，它会变红、点击处出现白色圆圈剪刀，点剪刀就删；也可以直接双击那条线删除。新建节点的列表只在双击画布空白处时出现，双击连线不会弹。",
+  },
+  {
+    heading: "怎么点生成",
+    body: "提示词写好后，点节点下方的圆形生成按钮就开始生成。图片节点可以在编辑面板里选模型（Muse 图片 / Muse 图片 · 高清 / 你在外部通道里勾选的生图模型名，勾了几个就列几个），视频节点选 Muse Video / Muse Video · 高清 / 你勾选的视频模型名，文本节点固定是 Muse Spark 1.3，不用选。生成开始后按钮会变灰，不要重复点。",
+  },
+  {
+    heading: "上传的图片怎么加工（高清 / 宫格切图 / 扩图 / 抠图 / 重绘 / 反推提示词）",
+    body: "自己上传的图片节点只显示图片本身，不再展开下面的编辑面板：点一下选中它，图片上方会出现一条工具条。「高清」「扩图」「抠图」会在原图右侧新建一个节点、连好原图当参考并直接开始生成，原图不动；「宫格切图」选 2×2、3×3 或 4×4，把图切成小块、逐块建成节点排在右侧；「更多」里先选生成用的模型（Muse 图片 / Muse 图片 · 高清 / 你在外部通道里勾选的模型名），还有「提示词反推」（看图写出一段提示词，落成右侧的文本节点）、「重绘」（新建一个连好原图的节点，写清要怎么重绘再点生成）、「替换图片」和「删除节点」。生成出来的图片节点照旧有完整的编辑面板。",
+  },
+  {
+    heading: "上传的视频怎么加工（高清 / 去字幕 / 反推提示词 / 片段截取 / 画面裁剪）",
+    body: "自己上传的视频节点只显示视频本身，不再展开下面的编辑面板：点一下选中它，视频上方会出现一条工具条。「高清」「去字幕」会在原视频右侧新建一个视频节点、连好原视频当参考并直接开始生成（用工具条「更多」里选好的模型），原视频不动。「更多」里还有「提示词反推」（抽取视频的一帧画面写出一段提示词，落成右侧的文本节点）、「片段截取」（填起止秒数，截出的片段落成右侧新节点，是真裁切、时长会变短）、「画面裁剪」（选 16:9、9:16、1:1、4:3 或 3:4，取画面中央裁成那个画幅，落成右侧新节点）、「替换视频」和「删除节点」。截取和裁剪处理的是视频文件本身，单个视频不能超过 25MB；生成出来的视频节点照旧有完整的编辑面板。",
+  },
+  {
+    heading: "怎么接外部模型（OpenAI 兼容）",
+    body: "想用自己的接口（OpenAI 官方、lk888 这类中转都行）：回首页点「外部模型」卡片，对话、生图、生视频、配音四条通道各填各的接口地址、API Key 和模型名，保存后可以点「测试连接」验一下。地址和 Key 保存后点「加载模型」，能把接口的模型列表拉回来：在列表里勾选几个常用的（可多选）再保存，勾中的模型会逐个出现在各处模型下拉里，在外面点一下就能切换，不用回设置页；点列表里模型名那一行，是把那个名字填进输入框当单个默认模型。填好后，对话下拉里点某个模型名就用它聊，技能照常生效；生图在图片节点的模型里点它，连着的参考图会以像素传入（edits）；个别生图模型不收标准端点（如 lk888 的 tt-image 系列），生成时会自动改走它自家的 /media/generate 异步通道，不用你另行设置。生视频走同一家网关的 /media/generate 异步通道（lk888 这类）：视频节点里选好模型点生成，任务提交后成片好了自动落回节点，一般几分钟；连着的图片参考以像素传入，视频参考需要公网直链、只能以文字说明传入。生视频通道地址填硅基流动（https://api.siliconflow.cn/v1）时自动改走它官方的 /video/submit + /video/status 异步接口（768p、5–15 秒、参考图当首帧 / 尾帧）。一把 Key 接多条通道时，不用逐条粘贴：在已保存的那条通道下面勾选目标通道，点「复制地址和 Key 到所选通道」，服务端直接复制，Key 不经过页面显示，目标通道原有的模型名和勾选清单保留不动。配音也在音频节点里选模型点生成（见下一条）。别家网关的形状不同、不一定接得上，提交失败的原因会如实写在节点上。Key 只存在空间服务端，建议用一把额度受限的 Key，不要发在聊天里。",
+  },
+  {
+    heading: "怎么生成配音",
+    body: "先在首页「外部模型」里把配音通道填好（lk888 的话地址、Key 和生图那条填一样的就行，模型从加载出的列表里勾 doubao-tts-2.0 这类语音模型）。然后在画布里新建一个音频节点：把要念的文本写进它的提示词框，模型下拉里选好语音模型，点 ↑ 生成，念好的音频就落回这个节点，能直接播放、也能下载。提示词留空时，会念连进来的文本节点正文——把文本节点连到音频节点上，就是「给这段文字配音」。节点里可以填「音色」（模型的 voice_id）：不填时，可选音色的模型走它自己的默认音色，必须指定音色的模型（如 speech-2.8）会自动取接口音色列表里的第一个，实际用了哪个音色会写在节点说明里。单个节点一次最多念 10000 字，长文拆几个节点分段念。上传的音频仍可作参考素材连给其他节点，这条不变。",
+  },
+  {
+    heading: "生成要等多久",
+    body: "文本和图片一般几十秒就能好；视频慢一些，一般约 2 分钟。生成中的节点上会一直显示「已等待 X 秒」，那是正在生成的计时，不是卡住了，安心等它跳完就行。",
+  },
+  {
+    heading: "视频超时 5 分钟是什么意思",
+    body: "视频如果超过 5 分钟还没有生成出来，这次生成就会自动停掉，节点会变成失败状态并写明原因，你直接重新点生成就可以了。如果是内容被视频平台的过滤拒绝，真实原因也会直接写回节点上，你照着原因改一下提示词再重试。",
+  },
+  {
+    heading: "节点上的「本次生成用时」是什么意思",
+    body: "生成成功后，点开节点的编辑面板，里面会一直显示「生成用时 X 秒」，这就是本次生成实际花了多少秒，从点生成到结果回来一共用了多久。这个数字会一直留着，关掉面板、以后再打开也还在，方便你知道每次生成大概要等多久。",
+  },
+  {
+    heading: "搜索跳转、小地图、分镜表、体检与拆网格/截帧/尾帧续接",
+    body: "画布左下角有三个常驻按键：「搜索」打开命令面板（也可以按 Ctrl+K 或 Cmd+K），输入节点标题、文本或类型，回车或点一下就定位并选中那个节点，面板里也能直接新建节点、全图适配、打开分镜表和体检。右下角是小地图，显示全部节点分布和当前视口框，点或拖动小地图就能移动视口，旁边的「全图适配」把全部节点收进一屏，小地图可以收起。左下角「分镜表」按连线顺序把图片、视频、文本、音频节点列成表（序号、类型、标题、提示词摘要、状态、缩略图），点一行跳回画布节点，还能导出 CSV 和 Markdown 文件。「体检」在生成前帮你查一遍：缺提示词、@ 引用了已删除的节点、参考图超过 5 张、台词按约 4 字/秒超过 15 秒、失败状态未处理、外部通道没配好却有节点依赖它，每条问题点一下就定位到节点，没问题会显示体检通过。选中一张生成出来的图片，节点上方会出现「拆网格」，选 2×2 或 3×3 就把九宫格分镜拆成单镜图片节点排在右侧（上传图片的「宫格切图」照旧）。选中视频节点，上方有「截帧为图片节点」（取当前播放帧）和「尾帧续接」（取尾帧建图片节点，再自动建一个已连线、预填好续接提示词的图生视频节点，补清续接内容就能生成下一镜）。",
+  },
+  {
+    heading: "Take 定版、角色锁定包与批量队列",
+    body: "Take 定版：图片/视频/音频节点每次重新生成，旧结果自动存为一个 Take 不丢失。选中节点后下方出现 Take 条（缩略图+序号），点任意一版即设为定版并同步节点主显示，下游连线、分镜表（带「定版」标记）与导出用的都是定版；非当前版可单独删除。存量节点的现有结果就是 Take 1。角色锁定包：画布左下角「角色包」打开空间级角色库（跨项目复用），每个角色填名称、参考图组（上传或从图片节点选取）、6 层外观锁词（面部轮廓/发型发色/五官/体型/服装主色/标志物气质）、负面词、参考类型（人脸/主体/风格）与锁定强度（弱/中/强）。插入画布后连线到生成节点，或在提示词里 @角色名，生成时自动注入锁词与参考图（外部通道以像素带入、内置通道进参考清单），节点说明里会记录用了哪个角色包；删除角色包不影响已生成结果。批量队列：分镜表勾选、画布框选（左下角「框选」开关，或桌面按住 Shift 拖动）、队列面板勾选，三处都能把节点加入批量队列。入队前先按单价表预估任务数与预计总价（含付费任务必须弹窗确认总价才开跑，全免费直接跑）；队列面板可看每个任务的通道/模型/状态/错误、取消单个或全部排队、只重试失败、调并发上限（默认 2）；任务服务端持久化，刷新不丢。单价表在队列面板里可编辑，预置了硅基流动（Kolors 免费、Z-Image-Turbo ¥0.1/张、Qwen-Image ¥0.3/张、CosyVoice/MOSS ¥0.05/千字符、MiniMax-H3 ¥0.5/秒）、OpenRouter 免费模型与内置 Muse 额度口径；数据页能看批量历史与预计费用汇总。",
+  },
+  {
+    heading: "怎么导出备份",
+    body: "在项目列表页点「导出全部备份（含媒体）」，会下载一个备份文件，全部项目、节点、连线和图片、视频文件本体都在里面。只想备份一个项目，就在列表里点那个项目自己的「导出」。注意：备份一定要用页面上这个按钮下载的文件，这个才带媒体文件本体。",
+  },
+  {
+    heading: "怎么导入备份",
+    body: "在新建项目页点「导入备份（从旧空间迁移数据）」，或者在项目列表页点「导入备份」，选中之前导出的备份文件，项目、节点、连线和媒体就会恢复回来。同一份备份重复导入不会翻倍：内容完全一样的项目会自动跳过。",
+  },
+  {
+    heading: "怎么用 3D 导演台",
+    body: "点画布上方工具栏的「3D 导演台」，或双击画布空白处、在菜单里选「导演台节点」，画布上就会新建一个导演台节点（新建的导演台是全空白的，东西都自己加）。点节点上的「打开导演台」，进入完整 3D 导演台：能摆舞台、加人物和道具、设机位与运镜、调灯光和环境，还有时间轴和分镜编排，改动都会自动保存；每个导演台节点有自己独立的一套场景，互不影响。把导演台节点连线到图片或视频节点、或在提示词里 @ 它，生成时会把摆好的站位、机位和镜头写成文字说明一起参考。",
+  },
+];
+
+function UsageGuideBody() {
+  return (
+    <div className="space-y-4">
+      {USAGE_GUIDE.map((item) => (
+        <div key={item.heading}>
+          <h4 className="text-sm font-semibold text-[var(--text)]">
+            {item.heading}
+          </h4>
+          <p className="mt-1 text-sm leading-6 text-[var(--text)]">
+            {item.body}
+          </p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function UsageGuideDialog({ onClose }: { onClose: () => void }) {
+  return (
+    <div
+      className="fixed inset-0 z-50 grid place-items-center bg-black/50 px-3 py-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-label="使用说明"
+        className="flex max-h-[92dvh] w-full max-w-2xl flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <p className="font-brand text-base font-semibold text-[var(--text)]">
+            使用说明
+          </p>
+          <button
+            type="button"
+            aria-label="关闭使用说明"
+            onClick={onClose}
+            className="shrink-0 rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+          >
+            关闭
+          </button>
+        </div>
+        <div className="min-h-0 overflow-y-auto overscroll-contain pr-1">
+          <UsageGuideBody />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const IMAGE_MODEL_OPTIONS = ["Muse 图片", "Muse 图片 · 高清", "外部模型"] as const;
+const VIDEO_MODEL_OPTIONS = ["Muse Video", "Muse Video · 高清", "外部模型"] as const;
+
+function modelOptionsFor(kind: Kind): readonly string[] {
+  if (kind === "image") return IMAGE_MODEL_OPTIONS;
+  if (kind === "video") return VIDEO_MODEL_OPTIONS;
+  return [];
+}
+
+function defaultModelFor(kind: Kind): string {
+  if (kind === "image") return "Muse 图片";
+  if (kind === "video") return "Muse Video";
+  return MODEL_LABEL[kind];
+}
+
+/* 外部通道在各处选择器里的呈现（2026-11-24 使用者要求，两步）：
+ * ①不写笼统的「外部模型」，直接显示实际选定的模型名（例如
+ * gem-3.7-flash）——选的是什么模型，下拉里就是什么名字；
+ * ②设置页加载出的模型列表可以多选（勾选清单）：勾中的每个模型
+ * 都逐个成为对话 / 节点下拉里的一个选项，在外面点一下就切换，
+ * 具体选中哪个经 extModel 传给服务端（对话走 jjChatSend 的
+ * extModel、节点存进节点设置的 extModel）。清单为空时回落到
+ * 通道里单个存的模型名（原行为）；连单个都没填才显示「外部模型
+ * （未配置）」。与「外部模型」设置页共用同一个查询键，保存后
+ * 各处自动跟着变。 */
+type ExtChannelKey = "chat" | "image" | "video" | "voice";
+
+interface ExtChannelChoice {
+  /* 通道里单个存的模型名（清单为空时的回落项）。 */
+  primary: string;
+  /* 下拉里逐个列出的选项名：勾选清单优先，其次单个模型名。 */
+  options: string[];
+}
+
+function useExtModelChoices(): Record<ExtChannelKey, ExtChannelChoice> {
+  const q = useQuery({
+    queryKey: ["jj-api-settings"],
+    queryFn: () => api.jjGetApiSettings({}),
+  });
+  const pick = (ch: ExtChannelKey): ExtChannelChoice => {
+    const info = q.data?.channels.find((c) => c.channel === ch);
+    const primary = info?.model.trim() ?? "";
+    const checked = (info?.models ?? [])
+      .map((m) => m.trim())
+      .filter(Boolean);
+    return {
+      primary,
+      options: checked.length > 0 ? checked : primary ? [primary] : [],
+    };
+  };
+  return {
+    chat: pick("chat"),
+    image: pick("image"),
+    video: pick("video"),
+    voice: pick("voice"),
+  };
+}
+
+function extOptionLabel(modelName: string): string {
+  return modelName ? modelName : "外部模型（未配置）";
+}
+
+/* 对话下拉里外部选项的 value 编码：具体某个模型是
+ * "external:<模型名>"；一个都没配置时是裸 "external"（发送时不带
+ * extModel，服务端按未配置如实报错）。 */
+function extChatOptionValue(modelName: string): string {
+  return modelName ? `external:${modelName}` : "external";
+}
+
+function extChatPickedName(value: string): string {
+  return value.startsWith("external:")
+    ? value.slice("external:".length)
+    : "";
+}
+
+function nodeLabel(n: NodeT): string {
+  return n.title.trim() || `${KIND_LABEL[n.kind]}节点 ${n.id}`;
+}
+
+/** A node's FULL @ name (owner 2026-11-16: 类型＋节点＋序号＋改的名字，
+ * e.g. 「图片节点7·陈默」) — what an @ inserts and what the blue
+ * mention chip shows; the bare custom title alone is never the whole
+ * name. */
+function nodeMentionName(n: NodeT): string {
+  const base = `${KIND_LABEL[n.kind]}节点${n.id}`;
+  const custom = n.title.trim();
+  if (!custom) return base;
+  if (custom.startsWith(`${KIND_LABEL[n.kind]}节点`)) return custom;
+  return `${base}·${custom}`;
+}
+
+/** Every spelling that resolves to this node in prompt text: the full
+ * name first, then the older spellings (nodeLabel / the bare title)
+ * so prompts written before full names still match. */
+function mentionNamesOf(n: NodeT): string[] {
+  const out: string[] = [];
+  for (const s of [nodeMentionName(n), nodeLabel(n), n.title.trim()])
+    if (s && !out.includes(s)) out.push(s);
+  return out;
+}
+
+/* ------------------------------------------------------------------
+ * 媒体显示通道（2026-11-24 修复：画布里上传的图片/视频在手机 App 里
+ * 显示不出来——节点脸只剩破图图标、视频只剩不可播放图标，电脑上却
+ * 正常）。服务端给的 mediaUrl 是 ./blobs/<token> 相对地址：桌面与
+ * 审计环境里浏览器能按页面地址解析它，原生 <img>/<video> 加载没
+ * 问题；但 App 壳里页面跑在 blob: 文档下（不透明源），相对地址被
+ * 解析成一个不存在的 blob: 地址，媒体元素原生加载必然失败。而
+ * fetch() 走壳的隧道通道、能正常取到字节——下载与备份导出一直走
+ * fetch，所以一直是好的，坏的只有「把相对地址直接写进 src」这一
+ * 条路。所以凡是要「显示」的媒体（节点脸、放大看、悬停预览、导
+ * 演台导出、对话附件），一律先 fetch 成 Blob、再用 object URL
+ * 显示；fetch 失败时回落到原始地址，不比修复前差。同一地址整个
+ * 会话只取一次（模块级缓存），object URL 随会话存活、不提前回收，
+ * 免得还挂在某个节点上的地址被撤掉。
+ * ------------------------------------------------------------------ */
+const mediaObjectUrlCache = new Map<string, Promise<string>>();
+
+function mediaObjectUrl(rawUrl: string): Promise<string> {
+  const hit = mediaObjectUrlCache.get(rawUrl);
+  if (hit) return hit;
+  const p = (async () => {
+    const res = await fetch(rawUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  })().catch(() => {
+    /* 取不到字节：把缓存清掉（下次挂载可重试），并回落原始地址。 */
+    mediaObjectUrlCache.delete(rawUrl);
+    return rawUrl;
+  });
+  mediaObjectUrlCache.set(rawUrl, p);
+  return p;
+}
+
+/** 把服务端给的媒体地址解析成可显示的地址：解析完成前返回 null
+ * （调用方先不渲染媒体元素，容器底色顶着），完成后返回 object
+ * URL（或失败回落的原始地址）。 */
+function useMediaSrc(rawUrl: string | null | undefined): string | null {
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    if (!rawUrl) {
+      setSrc(null);
+      return;
+    }
+    let alive = true;
+    setSrc(null);
+    void mediaObjectUrl(rawUrl).then((u) => {
+      if (alive) setSrc(u);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [rawUrl]);
+  return rawUrl ? src : null;
+}
+
+type DataAttrs = {
+  [key: `data-${string}`]: string | boolean | undefined;
+};
+
+function MediaImg({
+  url,
+  ...props
+}: { url: string } & DataAttrs &
+  Omit<ImgHTMLAttributes<HTMLImageElement>, "src">) {
+  const src = useMediaSrc(url);
+  if (!src) return null;
+  return <img {...props} src={src} />;
+}
+
+function MediaVideo({
+  url,
+  ...props
+}: { url: string } & DataAttrs &
+  Omit<VideoHTMLAttributes<HTMLVideoElement>, "src">) {
+  const src = useMediaSrc(url);
+  if (!src) return null;
+  return <video {...props} src={src} />;
+}
+
+function MediaAudio({
+  url,
+  ...props
+}: { url: string } & DataAttrs &
+  Omit<AudioHTMLAttributes<HTMLAudioElement>, "src">) {
+  const src = useMediaSrc(url);
+  if (!src) return null;
+  return <audio {...props} src={src} />;
+}
+
+/** ZoomableImage 的媒体通道版：先把地址解析成 object URL 再交给它，
+ * 它内部仍按原始 src 语义做缩放/平移（src 变化时复位视角）。 */
+function ZoomableMediaImage({
+  url,
+  ...props
+}: { url: string } & Omit<ComponentProps<typeof ZoomableImage>, "src">) {
+  const src = useMediaSrc(url);
+  if (!src) return null;
+  return <ZoomableImage {...props} src={src} />;
+}
+
+/** Camera-move presets for the @ menu's 运镜 category (owner
+ *  2026-11-16, Jimeng-style; same phrases as the owner's own
+ *  canvas): picking one writes its phrase into the prompt at the
+ *  @ — plain prompt text, not a node reference. */
+const CAMERA_MOVE_PRESETS: { label: string; phrase: string }[] = [
+  { label: "正面跟拍", phrase: "正面跟拍：摄影机在主体正前方平稳倒退跟拍，主体始终居中" },
+  { label: "侧面跟拍", phrase: "侧面跟拍：摄影机在主体侧面平行跟随移动" },
+  { label: "镜头左移", phrase: "镜头左移：摄影机平稳向左横移" },
+  { label: "镜头右移", phrase: "镜头右移：摄影机平稳向右横移" },
+  { label: "镜头上移", phrase: "镜头上移：摄影机缓缓向上升起" },
+  { label: "镜头下移", phrase: "镜头下移：摄影机缓缓向下俯降" },
+  { label: "快速推进", phrase: "快速推进：镜头快速推近主体" },
+  { label: "快速后移", phrase: "快速后移：镜头快速拉远离开主体" },
+  { label: "FPV 穿越机", phrase: "FPV 穿越机：第一视角高速穿梭飞行，穿过空间与障碍" },
+];
+
+/** The hover preview card (owner 2026-11-16): hovering an @ tag in
+ *  a prompt, or a connected node's thumbnail above the box, pops
+ *  this card next to the hovered element with THAT node's content
+ *  — picture, (autoplaying, muted) video, audio player, or text.
+ *  Portaled to <body> (the canvas world is transformed); the
+ *  .jj-preview-popup class in theme.css carries the edition's own
+ *  tokens because the portal leaves .jj-scope. */
+function JjNodePreviewPopup({
+  rect,
+  n,
+  onEnter,
+  onLeave,
+}: {
+  rect: DOMRect;
+  n: NodeT;
+  onEnter: () => void;
+  onLeave: () => void;
+}) {
+  const W = 264;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const left = Math.min(Math.max(8, rect.left), Math.max(8, vw - W - 8));
+  const above = rect.top > 340;
+  const style: CSSProperties = above
+    ? { left, bottom: vh - rect.top + 8, width: W }
+    : { left, top: rect.bottom + 8, width: W };
+  const name = nodeMentionName(n);
+  const text = n.kind === "text" ? n.content || n.prompt || "" : "";
+  const deskSummary = useJjDeskSummary(n);
+  return createPortal(
+    <div
+      className="jj-preview-popup fixed z-[140] overflow-hidden border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+      style={{ ...style, borderRadius: 10 }}
+      role="dialog"
+      aria-label={`节点预览：${name}`}
+      onMouseEnter={onEnter}
+      onMouseLeave={onLeave}
+    >
+      {n.kind === "video" && n.mediaUrl ? (
+        <MediaVideo
+          url={n.mediaUrl}
+          autoPlay
+          muted
+          loop
+          playsInline
+          className="max-h-44 w-full bg-black object-cover"
+          aria-label={`${name}的视频预览`}
+        />
+      ) : n.kind === "image" && n.mediaUrl ? (
+        <MediaImg
+          url={n.mediaUrl}
+          alt={`${name}的图片预览`}
+          className="max-h-44 w-full bg-black object-cover"
+          draggable={false}
+        />
+      ) : null}
+      <div className="px-3 py-2">
+        <p className="truncate text-sm font-semibold text-[var(--text)]">
+          {name}
+        </p>
+        <p className="mt-0.5 truncate text-[11px] text-[var(--dim)]">
+          {KIND_LABEL[n.kind]}节点
+        </p>
+        {n.kind === "audio" && n.mediaUrl ? (
+          <MediaAudio
+            url={n.mediaUrl}
+            controls
+            className="mt-2 w-full"
+            aria-label={`${name}的音频预览`}
+          />
+        ) : null}
+        {n.kind === "stage3d" ? (
+          <p className="mt-1 text-xs text-[var(--dim)]">
+            {deskSummary}
+          </p>
+        ) : null}
+        {text ? (
+          <p className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap text-xs leading-5 text-[var(--text)]">
+            {text}
+          </p>
+        ) : null}
+        {!n.mediaUrl && !text && n.kind !== "stage3d" ? (
+          <p className="mt-1 text-xs text-[var(--dim)]">
+            这个节点还没有可预览的内容
+          </p>
+        ) : null}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+/* Video fullscreen (owner 2026-11-16, same rule as the owner's own
+ * canvas): the player's own control-bar fullscreen button is
+ * DISABLED inside the Muse app — the page runs in a frame that
+ * grants no fullscreen permission, so the browser greys it out and
+ * page code cannot unlock it. The owner ordered it GONE: every
+ * video that carries the canvas's own ⤢ button also carries
+ * controlsList="nofullscreen", which removes the native
+ * fullscreen button from the bar — so a player shows ONE
+ * fullscreen button, ours. The ⤢ sat in the freed control-bar
+ * slot for one round; the owner then ordered it back to the
+ * video's ORIGINAL top-right corner (right-2 top-2), where it
+ * sits now. It always opens:
+ * real fullscreen on the video element first (standard
+ * requestFullscreen, then iOS's webkitEnterFullscreen); where the
+ * frame forbids even that, a full-screen playback layer opens
+ * instead — a body-portaled black layer covering the whole
+ * viewport, playing the same video resumed from the inline
+ * player's position, with its own ✕ to leave and a ⬇ 下载
+ * button beside it. The layer uses only
+ * black/white styling so it needs no .jj-scope tokens outside the
+ * scope. This rule is for VIDEO players only. */
+async function jjTryNativeFullscreen(
+  v: HTMLVideoElement | null,
+): Promise<boolean> {
+  if (!v) return false;
+  try {
+    if (
+      document.fullscreenEnabled &&
+      typeof v.requestFullscreen === "function"
+    ) {
+      await v.requestFullscreen();
+      return true;
+    }
+  } catch {
+    /* The frame forbids fullscreen — the caller falls back. */
+  }
+  const wk = v as HTMLVideoElement & {
+    webkitEnterFullscreen?: () => void;
+  };
+  if (typeof wk.webkitEnterFullscreen === "function") {
+    try {
+      wk.webkitEnterFullscreen();
+      return true;
+    } catch {
+      /* Also forbidden — the caller falls back. */
+    }
+  }
+  return false;
+}
+
+/** The canvas's own fullscreen button for a video player: pinned
+ *  to the video's top-right corner (right-2 top-2 — owner
+ *  2026-11-16: back to the original corner, out of the control
+ *  bar; the paired <video> carries controlsList="nofullscreen",
+ *  so the bar's own locked button is gone). Render it as a
+ *  sibling of the <video> inside the same positioned container;
+ *  it finds that video in its parent scope. The fallback
+ *  full-screen layer it opens carries the enlarged view's
+ *  right-click download menu, same as the owner's own canvas
+ *  (owner 2026-11-16: 视频右键也要能下载）, AND a visible
+ *  ⬇ 下载 button at its top-right, next to the ✕ — the same
+ *  button the image enlarged view has (owner 2026-11-16:
+ *  视频放大也要有这个下载按键，两个画布都这样）. */
+function JjVideoFsButton({
+  src,
+  label,
+  className = "right-2 top-2",
+}: {
+  src: string;
+  label: string;
+  className?: string;
+}) {
+  const [layer, setLayer] = useState<{ at: number } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(
+    null,
+  );
+  /* Download feedback for this layer (owner 2026-11-19: a tap on
+   * 下载 must visibly do something and really save the file). */
+  const [dlNote, setDlNote] = useState("");
+  /* The full-screen layer's <video> plays the fetched object URL
+   * (see the media display channel note above useMediaSrc): the
+   * raw ./blobs address cannot load as a subresource inside the
+   * app shell. Downloads keep using the raw address — saveMediaFile
+   * fetches it, which works. */
+  const layerSrc = useMediaSrc(src);
+  /* One download path for this layer's video, shared by the
+   * top-right ⬇ 下载 button and the right-click menu entry. Goes
+   * through the shared saveMediaFile (owner 2026-11-19: the old
+   * fetch + <a download> + instant-revoke path was silently
+   * swallowed by the phone webview). */
+  const downloadThisVideo = () => {
+    const base = safeFileBase(label.replace(/：全屏播放$/, ""), "视频");
+    setDlNote("正在准备视频…");
+    void (async () => {
+      try {
+        const res = await saveMediaFile(src, base, "video");
+        setDlNote(res.note);
+      } catch {
+        setDlNote("下载失败，请再点一次。");
+      }
+    })();
+  };
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={label}
+        title="全屏播放"
+        className={`absolute ${className} z-20 flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-sm leading-none text-white shadow`}
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          const v =
+            e.currentTarget.parentElement?.querySelector("video") ?? null;
+          void jjTryNativeFullscreen(v).then((ok) => {
+            if (!ok) {
+              setCtxMenu(null);
+              setLayer({ at: v?.currentTime ?? 0 });
+            }
+          });
+        }}
+      >
+        ⤢
+      </button>
+      {layer
+        ? createPortal(
+            <div
+              className="fixed inset-0 z-[300] flex items-center justify-center bg-black"
+              role="dialog"
+              aria-modal="true"
+              aria-label="全屏播放"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setCtxMenu({ x: e.clientX, y: e.clientY });
+              }}
+            >
+              {layerSrc ? (
+                <video
+                  src={layerSrc}
+                  controls
+                  controlsList="nofullscreen"
+                  autoPlay
+                  playsInline
+                  className="max-h-full max-w-full"
+                  aria-label={label}
+                  ref={(el) => {
+                    if (el && layer.at > 0.05) {
+                      try {
+                        el.currentTime = layer.at;
+                      } catch {
+                        /* Metadata not ready yet — starts from 0. */
+                      }
+                    }
+                  }}
+                />
+              ) : null}
+              {/* Top-right cluster: a visible ⬇ 下载 button beside
+                  the ✕ (owner 2026-11-16: the enlarged video view
+                  gets the same download button the image enlarged
+                  view has — one tap downloads this video). */}
+              <div className="absolute right-3 top-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  aria-label="下载这个视频"
+                  title="下载到本地（也可以在内容上点右键下载）"
+                  className="flex h-10 items-center justify-center rounded-full bg-white/15 px-4 text-sm leading-none text-white"
+                  onClick={downloadThisVideo}
+                >
+                  ⬇ 下载
+                </button>
+                <button
+                  type="button"
+                  aria-label="退出全屏播放"
+                  title="退出全屏"
+                  className="flex h-10 w-10 items-center justify-center rounded-full bg-white/15 text-lg leading-none text-white"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    setLayer(null);
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+              {dlNote ? (
+                <p
+                  role="status"
+                  className="absolute left-3 top-3 max-w-[55%] rounded-full bg-white/15 px-3 py-1.5 text-xs leading-5 text-white"
+                >
+                  {dlNote}
+                </p>
+              ) : null}
+              {/* Right-click download in this enlarged view
+                  (owner 2026-11-16): one entry — download this
+                  video; the app webview's own context menu offers
+                  no save. Black/white styling only, like the rest
+                  of this layer (it renders outside .jj-scope). */}
+              {ctxMenu ? (
+                <div
+                  className="fixed inset-0 z-[310]"
+                  onClick={() => setCtxMenu(null)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setCtxMenu(null);
+                  }}
+                >
+                  <div
+                    className="absolute min-w-40 rounded-xl border border-white/20 bg-neutral-900 p-1 shadow-2xl"
+                    style={{
+                      left: Math.min(ctxMenu.x, window.innerWidth - 190),
+                      top: Math.min(ctxMenu.y, window.innerHeight - 70),
+                    }}
+                  >
+                    <button
+                      type="button"
+                      aria-label="下载这个视频"
+                      className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-white hover:bg-white/10"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        downloadThisVideo();
+                      }}
+                    >
+                      ⬇ 下载视频
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
+}
+
+/** A node's miniature for mention chips: its picture for image nodes,
+ * the video's first frame for video nodes, and a kind glyph tile for
+ * text / audio nodes (owner 2026-11-16: the @ symbol becomes the
+ * node's miniature; text nodes use a small icon + the name). */
+function MentionNodeThumb({
+  n,
+  size = 20,
+}: {
+  n: NodeT;
+  size?: number;
+}) {
+  const style = { width: size, height: size };
+  if (n.kind === "image" && n.mediaUrl)
+    return (
+      <MediaImg
+        url={n.mediaUrl}
+        alt=""
+        aria-hidden="true"
+        className="shrink-0 rounded-[3px] object-cover"
+        style={style}
+      />
+    );
+  if (n.kind === "video" && n.mediaUrl)
+    return (
+      <MediaVideo
+        url={n.mediaUrl}
+        muted
+        playsInline
+        preload="metadata"
+        aria-hidden="true"
+        className="shrink-0 rounded-[3px] object-cover"
+        style={style}
+      />
+    );
+  return (
+    <span
+      aria-hidden="true"
+      className="flex shrink-0 items-center justify-center rounded-[3px] bg-black/20 text-[11px] font-semibold"
+      style={style}
+    >
+      {KIND_LABEL[n.kind].slice(0, 1)}
+    </span>
+  );
+}
+
+/** One connected node in the strip above the prompt box: image /
+ * video thumbnail, or an icon tile for text / audio — with the × at
+ * its top-right corner that disconnects it (the node itself stays). */
+function ConnectedNodeThumb({
+  n,
+  onDisconnect,
+  onOpen,
+  onMention,
+}: {
+  n: NodeT;
+  onDisconnect?: (id: number) => void;
+  /** Clicking the thumbnail itself (not the ×) previews that
+   *  node's enlarged content in the centre of the screen.
+   *  Superseded by onMention above a prompt box. */
+  onOpen?: (id: number) => void;
+  /** Clicking the thumbnail @s this node into the prompt (owner
+   *  2026-11-16). Takes precedence over onOpen for the click;
+   *  hovering the thumbnail shows the preview card either way. */
+  onMention?: (id: number) => void;
+}) {
+  const name = nodeMentionName(n);
+  /* Hover preview (owner 2026-11-16), same rule as the main
+   * canvas: the card survives the pointer moving onto it and
+   * closes when the pointer leaves both. */
+  const [hovRect, setHovRect] = useState<DOMRect | null>(null);
+  const hovTimer = useRef<number | null>(null);
+  const cancelHovClose = () => {
+    if (hovTimer.current != null) {
+      window.clearTimeout(hovTimer.current);
+      hovTimer.current = null;
+    }
+  };
+  const scheduleHovClose = () => {
+    cancelHovClose();
+    hovTimer.current = window.setTimeout(() => setHovRect(null), 220);
+  };
+  const media =
+    n.kind === "image" && n.mediaUrl ? (
+      <MediaImg
+        url={n.mediaUrl}
+        alt={`已连接节点：${name}`}
+        className="h-10 w-14 rounded-[var(--radius)] border border-[var(--border)] object-cover"
+        draggable={false}
+      />
+    ) : n.kind === "video" && n.mediaUrl ? (
+      <MediaVideo
+        url={n.mediaUrl}
+        muted
+        playsInline
+        preload="metadata"
+        aria-label={`已连接节点：${name}`}
+        className="h-10 w-14 rounded-[var(--radius)] border border-[var(--border)] object-cover"
+      />
+    ) : (
+      <span className="flex h-10 w-14 items-center justify-center gap-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-1 text-[var(--dim)]">
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] bg-black/15 text-[11px] font-semibold text-[var(--text)]">
+          {KIND_LABEL[n.kind].slice(0, 1)}
+        </span>
+        <span className="min-w-0 truncate text-[10px]">{name}</span>
+      </span>
+    );
+  return (
+    <span
+      className="relative shrink-0"
+      title={name}
+      onMouseEnter={(e) => {
+        cancelHovClose();
+        setHovRect(e.currentTarget.getBoundingClientRect());
+      }}
+      onMouseLeave={scheduleHovClose}
+    >
+      {onMention || onOpen ? (
+        <button
+          type="button"
+          aria-label={
+            onMention
+              ? `把已连接节点「${name}」@ 进提示词（悬停看预览）`
+              : `放大查看已连接节点「${name}」的内容`
+          }
+          title={
+            onMention
+              ? `点一下把「${name}」@ 进提示词（悬停看预览）`
+              : `放大查看：${name}`
+          }
+          className="block"
+          onClick={() => (onMention ? onMention(n.id) : onOpen?.(n.id))}
+        >
+          {media}
+        </button>
+      ) : (
+        media
+      )}
+      {hovRect ? (
+        <JjNodePreviewPopup
+          rect={hovRect}
+          n={n}
+          onEnter={cancelHovClose}
+          onLeave={scheduleHovClose}
+        />
+      ) : null}
+      {onDisconnect ? (
+        <button
+          type="button"
+          aria-label={`断开与「${name}」的连接（只删这条连线，不删节点）`}
+          title={`断开连接：${name}（只删连线，不删节点）`}
+          className="absolute -right-1.5 -top-1.5 flex h-[18px] w-[18px] items-center justify-center rounded-full bg-[var(--text)] text-[10px] font-bold text-[var(--bg)] shadow"
+          onClick={() => onDisconnect(n.id)}
+        >
+          ×
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
+function parseSettings(node: NodeT): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(node.settingsJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string") out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    // ignore malformed settings
+  }
+  return {};
+}
+
+/* --------------------------- backup transfer --------------------------- */
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () =>
+      reject(reader.error ?? new Error("读取媒体文件失败"));
+    reader.readAsDataURL(blob);
+  });
+  const comma = dataUrl.indexOf(",");
+  return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+}
+
+/* 提示词反推要把图片像素送进视觉模型（jjDescribeImage）：只收
+ * PNG / JPEG 且有体积上限。其他格式（webp 等）或太大的图，先在
+ * 浏览器里转成 JPEG、长边压到 2048 以内再送。 */
+async function imageForInference(
+  blob: Blob,
+): Promise<{ dataBase64: string; mimeType: string }> {
+  if (
+    (blob.type === "image/png" || blob.type === "image/jpeg") &&
+    blob.size <= 5_500_000
+  ) {
+    return { dataBase64: await blobToBase64(blob), mimeType: blob.type };
+  }
+  const bmp = await createImageBitmap(blob);
+  const scale = Math.min(1, 2048 / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * scale));
+  const h = Math.max(1, Math.round(bmp.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const g = canvas.getContext("2d");
+  if (!g) {
+    bmp.close();
+    throw new Error("这张图在浏览器里转不了格式，没法反推");
+  }
+  g.drawImage(bmp, 0, 0, w, h);
+  bmp.close();
+  const out = await new Promise<Blob | null>((res) =>
+    canvas.toBlob(res, "image/jpeg", 0.9),
+  );
+  if (!out) throw new Error("这张图在浏览器里转不了格式，没法反推");
+  return { dataBase64: await blobToBase64(out), mimeType: "image/jpeg" };
+}
+
+/**
+ * Backup files must carry the media themselves, not just mediaUrl links:
+ * the update flow deletes the old space, and its blob links die with it.
+ * Before download, fetch every node's media file from this space and embed
+ * it as base64 in the node's `media` field so importProject can store it
+ * again in the new space. Returns how many files could not be fetched.
+ */
+async function embedMediaFiles(parsed: unknown): Promise<number> {
+  let failed = 0;
+  const embedList = async (list: unknown): Promise<void> => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const node = item as Record<string, unknown>;
+      const url = node["mediaUrl"];
+      if (typeof url !== "string" || url === "") continue;
+      if (node["media"] && typeof node["media"] === "object") continue;
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(String(res.status));
+        const blob = await res.blob();
+        node["media"] = {
+          dataBase64: await blobToBase64(blob),
+          mimeType:
+            blob.type ||
+            (typeof node["mimeType"] === "string" ? node["mimeType"] : ""),
+        };
+      } catch {
+        failed += 1;
+      }
+    }
+  };
+  if (parsed && typeof parsed === "object") {
+    const root = parsed as Record<string, unknown>;
+    await embedList(root["nodes"]);
+    if (Array.isArray(root["jj-projects"])) {
+      for (const p of root["jj-projects"]) {
+        if (p && typeof p === "object") {
+          await embedList((p as Record<string, unknown>)["nodes"]);
+        }
+      }
+    }
+  }
+  return failed;
+}
+
+/**
+ * Live "already waited N seconds" readout for a node that is generating.
+ * The start time comes from the node's settingsJson (genStartedAt, written
+ * by the server when generation starts); for a just-clicked synchronous
+ * generation the parent passes a locally remembered start instead. Ticks
+ * once a second on its own so the whole canvas does not re-render.
+ */
+function GenElapsed({
+  startedAt,
+  className,
+}: {
+  startedAt: number | null;
+  className?: string;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!startedAt) return;
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [startedAt]);
+  if (!startedAt) return null;
+  const secs = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const label =
+    secs >= 60 ? `${Math.floor(secs / 60)} 分 ${secs % 60} 秒` : `${secs} 秒`;
+  return <span className={className}>已等待 {label}</span>;
+}
+
+/**
+ * Image-generation progress pill (owner 2026-11-18: 九尾生图片也加个
+ * 百分比，和九尾的视频一样，只有图片节点): image generation reports
+ * no intermediate progress back to the canvas, so the percentage is
+ * the same elapsed-time estimate the main canvas uses for video —
+ * climbs from 1% toward 100% around the ~45s an image usually takes,
+ * smoothed to a few points per second, never a sudden jump, never
+ * going down. Ticks once a second on its own, like GenElapsed, so
+ * the whole canvas does not re-render.
+ */
+function GenImagePct({ startedAt }: { startedAt: number | null }) {
+  const [now, setNow] = useState(() => Date.now());
+  const shown = useRef<{ pct: number; tick: number } | null>(null);
+  useEffect(() => {
+    if (!startedAt) return;
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [startedAt]);
+  if (!startedAt) return null;
+  const elapsedSec = Math.max(0, (now - startedAt) / 1000);
+  const target = Math.min(
+    100,
+    Math.max(1, Math.round(1 + 99 * Math.min(1, elapsedSec / 45))),
+  );
+  let pct = target;
+  const prev = shown.current;
+  if (prev) {
+    const dt = Math.max(0, (now - prev.tick) / 1000);
+    pct =
+      target > prev.pct
+        ? Math.min(target, prev.pct + Math.round(3 * dt))
+        : prev.pct;
+    if (dt > 0) shown.current = { pct, tick: now };
+  } else {
+    shown.current = { pct: target, tick: now };
+  }
+  return (
+    <span
+      role="status"
+      aria-label={`图片生成进度 ${pct}%，生成中`}
+      className="pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1.5 whitespace-nowrap rounded-full bg-black/65 px-2.5 py-1 text-[11px] font-semibold text-white shadow-md backdrop-blur-sm"
+    >
+      <span
+        aria-hidden="true"
+        className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-300"
+      />
+      {pct}%生成中
+    </span>
+  );
+}
+
+function downloadJsonFile(filename: string, json: string) {
+  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function triggerDownload(url: string, filename: string) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function safeFileBase(name: string, fallback: string) {
+  const cleaned = name.replace(/[\\/:*?"<>|]/g, "").trim();
+  return cleaned || fallback;
+}
+
+function extFromMime(mimeType: string | null, kind: NodeT["kind"]) {
+  const mime = (mimeType ?? "").toLowerCase();
+  const known: Record<string, string> = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/quicktime": "mov",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/mp4": "m4a",
+    "audio/ogg": "ogg",
+    "audio/webm": "webm",
+  };
+  if (known[mime]) return known[mime];
+  const sub = mime.split("/")[1]?.replace(/[^a-z0-9]/g, "");
+  if (sub) return sub;
+  return kind === "image" ? "png" : kind === "video" ? "mp4" : "bin";
+}
+
+/* --------------------- 返回首页 / 使用说明 按键组 --------------------- */
+
+/* 原先挂在顶部品牌条（「九尾 · 作者：九尾」那一条）右侧。使用者
+   2026-11-24 要求把品牌条整条去掉，这组按键挪位共用：项目列表页摆在
+   标题行「← 新建项目」后面（使用者标注的绿色框位置），新建项目页摆在
+   表单上方，画布内摆在右上角悬浮组里。样式与原品牌条按键一致。 */
+function HomeGuideButtons({
+  onExitHome,
+  onOpenGuide,
+}: {
+  onExitHome?: () => void;
+  onOpenGuide?: () => void;
+}) {
+  return (
+    <>
+      {onExitHome ? (
+        <button
+          type="button"
+          aria-label="返回九尾首页"
+          onClick={onExitHome}
+          className="whitespace-nowrap rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)] shadow"
+        >
+          返回首页
+        </button>
+      ) : null}
+      {onOpenGuide ? (
+        <button
+          type="button"
+          aria-label="打开使用说明"
+          onClick={onOpenGuide}
+          className="whitespace-nowrap rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)] shadow"
+        >
+          使用说明
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+/* ----------------------------- project home ---------------------------- */
+
+function ProjectHome({
+  onOpen,
+  onExitHome,
+  onOpenGuide,
+}: {
+  onOpen: (id: number) => void;
+  onExitHome?: () => void;
+  onOpenGuide?: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const projects = useQuery({
+    queryKey: ["jj-projects"],
+    queryFn: () => api.jjListProjects({}),
+  });
+  const [name, setName] = useState("");
+  const [mode, setMode] = useState<"create" | "list">("list");
+  const [showTrash, setShowTrash] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [confirmPurgeId, setConfirmPurgeId] = useState<number | null>(null);
+  const trash = useQuery({
+    queryKey: ["jj-deletedProjects"],
+    queryFn: () => api.jjListDeletedProjects({}),
+    enabled: mode === "list" && showTrash,
+    // One retry only: with the default retry/backoff a stalled request
+    // keeps this section on「加载中…」for a long stretch with no way out.
+    // Failing fast surfaces the error state (with its own retry button).
+    retry: 1,
+  });
+  const [backupNotice, setBackupNotice] = useState("");
+  const create = useMutation({
+    mutationFn: (value: string) => api.jjCreateProject({ name: value }),
+    onSuccess: (res) => {
+      setName("");
+      void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
+      onOpen(res.id);
+    },
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.jjDeleteProject({ id }),
+    onSuccess: () => {
+      setConfirmDeleteId(null);
+      void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
+      void queryClient.invalidateQueries({ queryKey: ["jj-deletedProjects"] });
+    },
+    // Without this a failed delete looked exactly like a dead button:
+    // the tap registered, the request failed, and nothing on screen moved.
+    onError: (e) =>
+      setBackupNotice(
+        `移进回收站失败：${e instanceof Error ? e.message : String(e)}。项目没有被删，请再点一次试试。`,
+      ),
+  });
+  const restore = useMutation({
+    mutationFn: (id: number) => api.jjRestoreProject({ id }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
+      void queryClient.invalidateQueries({ queryKey: ["jj-deletedProjects"] });
+    },
+    onError: (e) =>
+      setBackupNotice(
+        `恢复失败：${e instanceof Error ? e.message : String(e)}。请再点一次试试。`,
+      ),
+  });
+  const purge = useMutation({
+    mutationFn: (id: number) => api.jjPermanentlyDeleteProject({ id }),
+    onSuccess: () => {
+      setConfirmPurgeId(null);
+      void queryClient.invalidateQueries({ queryKey: ["jj-deletedProjects"] });
+    },
+    onError: (e) =>
+      setBackupNotice(
+        `彻底删除失败：${e instanceof Error ? e.message : String(e)}。请再点一次试试。`,
+      ),
+  });
+  const exportProject = useMutation({
+    mutationFn: async (id: number) => {
+      const res = await api.jjExportProject({ id });
+      const parsed: unknown = JSON.parse(res.json);
+      const failed = await embedMediaFiles(parsed);
+      return {
+        filename: res.filename,
+        json: JSON.stringify(parsed, null, 2),
+        failed,
+      };
+    },
+    onSuccess: (res) => {
+      downloadJsonFile(res.filename, res.json);
+      setBackupNotice(
+        res.failed > 0
+          ? `备份已下载，但有 ${res.failed} 个媒体文件没能取到、未写入备份，导入后这些节点的媒体会缺失。`
+          : "备份已下载，媒体文件本体已写入备份文件，删除旧空间后也能导入恢复。",
+      );
+    },
+    onError: () => setBackupNotice("导出失败，请稍后再试。"),
+  });
+  const exportBackup = useMutation({
+    mutationFn: async () => {
+      const res = await api.jjExportBackup({});
+      const parsed: unknown = JSON.parse(res.json);
+      const failed = await embedMediaFiles(parsed);
+      return {
+        filename: res.filename,
+        json: JSON.stringify(parsed, null, 2),
+        failed,
+      };
+    },
+    onSuccess: (res) => {
+      downloadJsonFile(res.filename, res.json);
+      setBackupNotice(
+        res.failed > 0
+          ? `全量备份已下载，但有 ${res.failed} 个媒体文件没能取到、未写入备份，导入后这些节点的媒体会缺失。`
+          : "全量备份已下载（含全部项目与媒体文件本体）。更新时删掉旧空间、部署新空间后，用「导入备份」选这个文件即可恢复。",
+      );
+    },
+    onError: () => setBackupNotice("导出全量备份失败，请稍后再试。"),
+  });
+  const importBackup = useMutation({
+    mutationFn: async (file: File) => {
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error("这个文件不是有效的备份 JSON");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("这个文件不是有效的备份 JSON");
+      }
+      const root = parsed as Record<string, unknown>;
+      const format = typeof root["format"] === "string" ? root["format"] : "";
+      // Accept current and historical backup stamps by their kind
+      // words （全量备份 / 项目导出）, brand-agnostic across renames —
+      // older files must stay restorable.
+      if (
+        !format.includes("全量备份") &&
+        !format.includes("项目导出") &&
+        !format.startsWith("镜界")
+      ) {
+        throw new Error("这个文件不是九尾的备份文件");
+      }
+      // Import project by project instead of one giant request: a full
+      // backup with lots of embedded media can exceed the single-request
+      // size cap and fail as a whole, while per-project calls stay small.
+      // The server also dedupes by content, so re-running an interrupted
+      // import skips projects that already landed instead of doubling
+      // them.
+      const payloads: unknown[] = Array.isArray(root["jj-projects"])
+        ? root["jj-projects"]
+        : [root];
+      const totals = {
+        projectCount: 0,
+        nodeCount: 0,
+        edgeCount: 0,
+        mediaRestored: 0,
+        mediaMissing: 0,
+        skippedProjects: 0,
+      };
+      for (const payload of payloads) {
+        const res = await api.jjImportProject({
+          json: JSON.stringify(payload),
+        });
+        totals.projectCount += res.projectCount;
+        totals.nodeCount += res.nodeCount;
+        totals.edgeCount += res.edgeCount;
+        totals.mediaRestored += res.mediaRestored;
+        totals.mediaMissing += res.mediaMissing;
+        totals.skippedProjects += res.skippedProjects;
+      }
+      return totals;
+    },
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
+      void queryClient.invalidateQueries({ queryKey: ["jj-deletedProjects"] });
+      setMode("list");
+      setBackupNotice(
+        `导入完成：恢复 ${res.projectCount} 个项目、${res.nodeCount} 个节点、${res.edgeCount} 条连线，媒体文件恢复 ${res.mediaRestored} 个` +
+          (res.skippedProjects > 0
+            ? `；${res.skippedProjects} 个项目与现有内容完全相同，已跳过、没有重复导入`
+            : "") +
+          (res.mediaMissing > 0
+            ? `；另有 ${res.mediaMissing} 个节点的媒体没能恢复（备份里只有旧空间的链接、没有文件本体）。`
+            : "。"),
+      );
+    },
+    onError: (e) =>
+      setBackupNotice(
+        `导入失败：${e instanceof Error ? e.message : "请稍后再试"}`,
+      ),
+  });
+  const list: ProjectItem[] = projects.data?.projects ?? [];
+  const trashList: DeletedProjectItem[] = trash.data?.projects ?? [];
+  if (mode === "list") {
+    return (
+      <div className="flex-1 overflow-y-auto overscroll-none px-4 py-8">
+        <div className="mx-auto w-full max-w-md md:max-w-3xl lg:max-w-4xl">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-medium text-[var(--text)]">我的项目</h2>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                aria-label="返回新建项目"
+                onClick={() => setMode("create")}
+                className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+              >
+                ← 新建项目
+              </button>
+              {/* 返回首页 / 使用说明：品牌条去掉后按使用者标注挪到这里，
+                  紧跟在「← 新建项目」后面。 */}
+              <HomeGuideButtons
+                onExitHome={onExitHome}
+                onOpenGuide={onOpenGuide}
+              />
+            </div>
+          </div>
+          <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+            删除只是把项目移进回收站，随时可以恢复；「导出」把单个项目连同图片、视频等媒体文件本体存成备份
+            JSON；「导出全部备份」一次备份全部项目。「导入备份」可把备份文件恢复成新项目——更新换新版时先导出备份、删旧空间、部署新空间，再导入即可。
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="导出全部备份（含媒体）"
+              disabled={exportBackup.isPending}
+              onClick={() => exportBackup.mutate()}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+            >
+              {exportBackup.isPending ? "导出中…" : "导出全部备份（含媒体）"}
+            </button>
+            <label
+              className={`rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)] ${importBackup.isPending ? "opacity-40" : "cursor-pointer"}`}
+            >
+              {importBackup.isPending ? "导入中…" : "导入备份"}
+              <input
+                type="file"
+                accept=".json,application/json"
+                aria-label="选择备份文件导入"
+                className="hidden"
+                disabled={importBackup.isPending}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) importBackup.mutate(f);
+                }}
+              />
+            </label>
+          </div>
+          {backupNotice ? (
+            <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+              {backupNotice}
+            </p>
+          ) : null}
+          {list.length === 0 ? (
+            <p className="mt-6 text-center text-sm text-[var(--dim)]">
+              还没有项目
+            </p>
+          ) : (
+            <>
+              <div
+                aria-hidden="true"
+                className="mt-3 hidden px-4 pb-1.5 text-xs text-[var(--dim)] md:grid md:grid-cols-[minmax(0,1fr)_110px_130px_190px] md:gap-3"
+              >
+                <span>项目名称</span>
+                <span>节点数</span>
+                <span>创建日期</span>
+                <span className="text-right">操作</span>
+              </div>
+              <ul className="divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] md:mt-0">
+              {list.map((p) => (
+                <li key={p.id} className="flex items-center gap-2 px-4 py-3 md:grid md:grid-cols-[minmax(0,1fr)_110px_130px_190px] md:gap-3">
+                  <button
+                    type="button"
+                    aria-label={`打开项目 ${p.name}`}
+                    onClick={() => onOpen(p.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <span className="block truncate text-sm font-medium text-[var(--text)]">
+                      {p.name}
+                    </span>
+                    <span className="mt-0.5 block text-xs text-[var(--dim)] md:hidden">
+                      {p.nodeCount} 个节点 ·{" "}
+                      {new Date(p.createdAt).toLocaleDateString()}
+                    </span>
+                  </button>
+                  <span className="hidden text-sm text-[var(--dim)] md:block">
+                    {p.nodeCount} 个
+                  </span>
+                  <span className="hidden text-sm text-[var(--dim)] md:block">
+                    {new Date(p.createdAt).toLocaleDateString()}
+                  </span>
+                  <div className="flex items-center gap-2 md:justify-end">
+                  <button
+                    type="button"
+                    aria-label={`导出项目 ${p.name}`}
+                    disabled={exportProject.isPending}
+                    onClick={() => exportProject.mutate(p.id)}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+                  >
+                    导出
+                  </button>
+                  {confirmDeleteId === p.id ? (
+                    <>
+                      <button
+                        type="button"
+                        aria-label={`确认删除项目 ${p.name}`}
+                        disabled={remove.isPending}
+                        onClick={() => remove.mutate(p.id)}
+                        className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-text)] disabled:opacity-40"
+                      >
+                        {remove.isPending ? "移进中…" : "移进回收站"}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="取消删除"
+                        disabled={remove.isPending}
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`删除项目 ${p.name}`}
+                      onClick={() => setConfirmDeleteId(p.id)}
+                      className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--dim)]"
+                    >
+                      删除
+                    </button>
+                  )}
+                  </div>
+                </li>
+              ))}
+              </ul>
+            </>
+          )}
+          <button
+            type="button"
+            aria-label={showTrash ? "收起回收站" : "打开回收站"}
+            aria-expanded={showTrash}
+            onClick={() => setShowTrash((v) => !v)}
+            className="mt-6 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-center text-sm text-[var(--text)]"
+          >
+            {showTrash ? "收起回收站" : "回收站（已删除的项目）"}
+          </button>
+          {showTrash ? (
+            trash.isPending ? (
+              <p className="mt-4 text-center text-sm text-[var(--dim)]">
+                加载中…
+              </p>
+            ) : trash.isError ? (
+              <div className="mt-4 text-center">
+                <p className="text-sm text-[var(--dim)]">
+                  回收站没能打开，可能是网络卡了一下。
+                </p>
+                <button
+                  type="button"
+                  aria-label="重新加载回收站"
+                  onClick={() => void trash.refetch()}
+                  className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+                >
+                  重新加载
+                </button>
+              </div>
+            ) : trashList.length === 0 ? (
+              <p className="mt-4 text-center text-sm text-[var(--dim)]">
+                回收站是空的
+              </p>
+            ) : (
+              <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+                {trashList.map((p) => (
+                  <li key={p.id} className="flex items-center gap-2 px-4 py-3">
+                    <div className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium text-[var(--text)]">
+                        {p.name}
+                      </span>
+                      <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                        {p.nodeCount} 个节点 · 删除于{" "}
+                        {new Date(p.deletedAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`恢复项目 ${p.name}`}
+                      disabled={restore.isPending}
+                      onClick={() => restore.mutate(p.id)}
+                      className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+                    >
+                      恢复
+                    </button>
+                    {confirmPurgeId === p.id ? (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={`确认彻底删除项目 ${p.name}`}
+                          onClick={() => purge.mutate(p.id)}
+                          className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-text)]"
+                        >
+                          彻底删除
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="取消彻底删除"
+                          onClick={() => setConfirmPurgeId(null)}
+                          className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label={`彻底删除项目 ${p.name}`}
+                        onClick={() => setConfirmPurgeId(p.id)}
+                        className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--dim)]"
+                      >
+                        彻底删除
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : null}
+          {showTrash && trashList.length > 0 ? (
+            <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+              「彻底删除」会连节点与媒体一起删掉，删了不能恢复；拿不准就先导出一份
+              JSON 留底再删。
+            </p>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto overscroll-none px-4 py-8">
+      <div className="mx-auto w-full max-w-md md:max-w-3xl lg:max-w-4xl">
+        {onExitHome || onOpenGuide ? (
+          <div className="mb-4 flex flex-wrap items-center justify-end gap-2">
+            <HomeGuideButtons
+              onExitHome={onExitHome}
+              onOpenGuide={onOpenGuide}
+            />
+          </div>
+        ) : null}
+        <form
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6"
+          onSubmit={(e) => {
+            e.preventDefault();
+            create.mutate(name);
+          }}
+        >
+          <label
+            htmlFor="project-name"
+            className="text-sm font-medium text-[var(--text)]"
+          >
+            新建项目
+          </label>
+          <input
+            {...FIELDS.jjCreateProject.name}
+            id="project-name"
+            aria-label="项目名称"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="给你的项目命名（可不填）"
+            className="mt-3 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-base text-[var(--text)] outline-none focus:border-[var(--text)]"
+          />
+          <button
+            type="submit"
+            disabled={create.isPending}
+            className="mt-4 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent-text)] disabled:opacity-40"
+          >
+            {create.isPending ? "创建中…" : "创建"}
+          </button>
+        </form>
+        {projects.isPending ? (
+          <p className="mt-6 text-center text-sm text-[var(--dim)]">加载中…</p>
+        ) : list.length > 0 ? (
+          <button
+            type="button"
+            aria-label="查看我的项目"
+            onClick={() => setMode("list")}
+            className="mt-6 w-full text-center text-sm text-[var(--dim)] underline underline-offset-4"
+          >
+            查看我的项目（{list.length} 个）
+          </button>
+        ) : null}
+        <label
+          className={`mt-4 block w-full text-center text-sm text-[var(--dim)] underline underline-offset-4 ${importBackup.isPending ? "opacity-40" : "cursor-pointer"}`}
+        >
+          {importBackup.isPending ? "导入中…" : "导入备份（从旧空间迁移数据）"}
+          <input
+            type="file"
+            accept=".json,application/json"
+            aria-label="选择备份文件导入"
+            className="hidden"
+            disabled={importBackup.isPending}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) importBackup.mutate(f);
+            }}
+          />
+        </label>
+        {backupNotice ? (
+          <p className="mt-3 text-center text-xs leading-5 text-[var(--dim)]">
+            {backupNotice}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------- prompt box with @ --------------------------- */
+
+function PromptBox({
+  node,
+  others,
+  allOthers,
+  onSave,
+  onMention,
+  onDisconnect,
+  onOpenNode,
+  large = false,
+}: {
+  node: NodeT;
+  /** Nodes already connected to this one (the @ menu's list, and the
+   *  thumbnail strip above the box). */
+  others: NodeT[];
+  /** Every other node on the canvas — the name-suggestion pool:
+   *  confirming a suggestion for one of these connects it too. */
+  allOthers?: NodeT[];
+  onSave: (prompt: string) => void;
+  onMention: (fromNodeId: number) => void;
+  /** × on a connected-node thumbnail: disconnect that node (the edge
+   *  goes, the node itself stays on the canvas). */
+  onDisconnect?: (otherId: number) => void;
+  /** Clicking a blue mention chip in the box shows that node's
+   *  enlarged content in the centre of the screen (content only,
+   *  no prompt box). */
+  onOpenNode?: (id: number) => void;
+  large?: boolean;
+}) {
+  const [value, setValue] = useState(node.prompt);
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(
+    null,
+  );
+  /** Which category is expanded in the @ category menu (shown when
+   *  nothing is connected to this node). */
+  const [menuCat, setMenuCat] = useState<string | null>(null);
+  useEffect(() => {
+    if (!mention) setMenuCat(null);
+  }, [mention]);
+  /* Standalone @ list (owner 2026-11-16, same rule as the owner's
+   * own canvas: 「@ 的分类列表单开一个列表就行，不要和别的挤在
+   * 一起」): the @ list is portaled to <body> as its own floating
+   * list, fixed-positioned above the prompt box at its own width —
+   * never stretched across, or clipped by, the panel around the
+   * box. anchorRect tracks the box's screen rect while the list
+   * is open. The portaled list carries .jj-preview-popup so it
+   * keeps this edition's tokens outside .jj-scope. */
+  const boxAnchorRef = useRef<HTMLDivElement | null>(null);
+  const [anchorRect, setAnchorRect] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!mention) return;
+    const update = () => {
+      const r = boxAnchorRef.current?.getBoundingClientRect();
+      if (r) setAnchorRect({ left: r.left, top: r.top });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [mention]);
+  const listWidth = Math.min(340, window.innerWidth - 16);
+  const listStyle: CSSProperties | undefined = anchorRect
+    ? {
+        left: Math.min(
+          Math.max(8, anchorRect.left),
+          Math.max(8, window.innerWidth - listWidth - 8),
+        ),
+        bottom: window.innerHeight - anchorRect.top + 6,
+        width: listWidth,
+        maxHeight: Math.max(
+          200,
+          Math.min(
+            Math.round(window.innerHeight * 0.55),
+            anchorRect.top - 14,
+          ),
+        ),
+      }
+    : undefined;
+  /* Hover preview for the in-text @ chips (owner 2026-11-16):
+   * resting the pointer on a blue @ tag pops a small card with
+   * that node's content next to the tag. */
+  const [preview, setPreview] = useState<{ n: NodeT; rect: DOMRect } | null>(
+    null,
+  );
+  const previewTimer = useRef<number | null>(null);
+  const cancelClosePreview = () => {
+    if (previewTimer.current != null) {
+      window.clearTimeout(previewTimer.current);
+      previewTimer.current = null;
+    }
+  };
+  const openPreview = (n: NodeT, rect: DOMRect) => {
+    cancelClosePreview();
+    setPreview({ n, rect });
+  };
+  const scheduleClosePreview = () => {
+    cancelClosePreview();
+    previewTimer.current = window.setTimeout(() => setPreview(null), 220);
+  };
+  /* Dashed-underline name suggestion (owner 2026-11-16): a node name
+   * appearing in the text without an @ gets a dashed underline;
+   * clicking it opens this confirm card, and confirming turns those
+   * characters into a real @ mention (connecting the node first if
+   * needed). */
+  const [suggest, setSuggest] = useState<{
+    start: number;
+    end: number;
+    target: NodeT;
+  } | null>(null);
+  const [taScroll, setTaScroll] = useState({ x: 0, y: 0 });
+  const [taScrollable, setTaScrollable] = useState(false);
+  const areaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    setValue(node.prompt);
+  }, [node.id, node.prompt]);
+
+  // Closing without a blur (Escape or a backdrop click in the large editor,
+  // or the node panel unmounting) never fires onBlur, so flush any unsaved
+  // draft on unmount instead of silently dropping the edit.
+  const latestRef = useRef({ value, saved: node.prompt, save: onSave });
+  latestRef.current = { value, saved: node.prompt, save: onSave };
+  useEffect(
+    () => () => {
+      const { value: v, saved, save } = latestRef.current;
+      if (v !== saved) save(v);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const el = areaRef.current;
+    if (el) setTaScrollable(el.scrollHeight > el.clientHeight + 1);
+  });
+
+  const candidates = mention
+    ? others.filter((o) =>
+        mentionNamesOf(o).some((s) =>
+          s.toLowerCase().includes(mention.query.toLowerCase()),
+        ),
+      )
+    : [];
+
+  const detect = (text: string, caret: number) => {
+    const upto = text.slice(0, caret);
+    const m = /@([^@\s]{0,20})$/.exec(upto);
+    const query = m?.[1];
+    if (m && query !== undefined) {
+      setMention({ start: caret - query.length - 1, query });
+    } else {
+      setMention(null);
+    }
+  };
+
+  const pick = (target: NodeT) => {
+    if (!mention) return;
+    const caret = areaRef.current?.selectionStart ?? value.length;
+    const inserted = `@${nodeMentionName(target)} `;
+    const next = value.slice(0, mention.start) + inserted + value.slice(caret);
+    setValue(next);
+    setMention(null);
+    onSave(next);
+    onMention(target.id);
+    requestAnimationFrame(() => {
+      const el = areaRef.current;
+      if (el) {
+        const pos = mention.start + inserted.length;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  };
+
+  /** Clicking a connected node's thumbnail @s that node into the
+   *  prompt at the caret (owner 2026-11-16). */
+  const insertMentionFor = (o: NodeT) => {
+    const el = areaRef.current;
+    const caret = el?.selectionStart ?? value.length;
+    const before = value.slice(0, caret);
+    const insert = `${before !== "" && !/\s$/.test(before) ? " " : ""}@${nodeMentionName(o)} `;
+    const next = value.slice(0, caret) + insert + value.slice(caret);
+    setValue(next);
+    onSave(next);
+    onMention(o.id);
+    requestAnimationFrame(() => {
+      const el2 = areaRef.current;
+      if (el2) {
+        const pos = caret + insert.length;
+        el2.focus();
+        el2.setSelectionRange(pos, pos);
+      }
+    });
+  };
+
+  /** Category-menu camera preset: the typed @… is replaced by the
+   *  preset's phrase — plain prompt text, not a node reference. */
+  const insertPreset = (p: { label: string; phrase: string }) => {
+    if (!mention) return;
+    const caret = areaRef.current?.selectionStart ?? value.length;
+    const insert = `${p.phrase} `;
+    const next = value.slice(0, mention.start) + insert + value.slice(caret);
+    setValue(next);
+    setMention(null);
+    onSave(next);
+    requestAnimationFrame(() => {
+      const el = areaRef.current;
+      if (el) {
+        const pos = mention.start + insert.length;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  };
+
+  /* ---- mention machinery (same rules as the owner's own canvas) -- */
+  const pool = ((): NodeT[] => {
+    const m = new Map<number, NodeT>();
+    for (const o of [...others, ...(allOthers ?? [])]) m.set(o.id, o);
+    return [...m.values()];
+  })();
+  const nameEntries = ((): { s: string; n: NodeT }[] => {
+    const out: { s: string; n: NodeT }[] = [];
+    for (const n of pool)
+      for (const s of mentionNamesOf(n)) out.push({ s, n });
+    return out.sort((a, b) => b.s.length - a.s.length);
+  })();
+  const mentionRanges = ((): {
+    start: number;
+    end: number;
+    n: NodeT;
+  }[] => {
+    const out: { start: number; end: number; n: NodeT }[] = [];
+    let i = 0;
+    while (i < value.length) {
+      const ch = value[i];
+      if (ch === "@" || ch === "＠") {
+        const rest = value.slice(i + 1);
+        const hit = nameEntries.find(
+          (e) => e.s !== "" && rest.startsWith(e.s),
+        );
+        if (hit) {
+          out.push({ start: i, end: i + 1 + hit.s.length, n: hit.n });
+          i += 1 + hit.s.length;
+          continue;
+        }
+      }
+      i++;
+    }
+    return out;
+  })();
+  const suggestionRanges = ((): {
+    start: number;
+    end: number;
+    target: NodeT;
+  }[] => {
+    if (pool.length === 0) return [];
+    const strings: { s: string; n: NodeT }[] = [];
+    for (const n of pool) {
+      strings.push({ s: nodeMentionName(n), n });
+      for (const s of mentionNamesOf(n))
+        if (s.length >= 2 && s !== nodeMentionName(n))
+          strings.push({ s, n });
+    }
+    strings.sort((a, b) => b.s.length - a.s.length);
+    const found: { start: number; end: number; target: NodeT }[] = [];
+    const overlaps = (
+      r: { start: number; end: number },
+      s: number,
+      e: number,
+    ) => s < r.end && e > r.start;
+    for (const { s, n } of strings) {
+      if (s.length < 2) continue;
+      let idx = value.indexOf(s);
+      while (idx >= 0) {
+        const end = idx + s.length;
+        if (
+          !mentionRanges.some((r) => overlaps(r, idx, end)) &&
+          !found.some((r) => overlaps(r, idx, end))
+        )
+          found.push({ start: idx, end, target: n });
+        idx = value.indexOf(s, idx + 1);
+      }
+    }
+    return found.sort((a, b) => a.start - b.start);
+  })();
+
+  /** Confirms a dashed-underline suggestion: those characters become
+   *  `@完整名`, and an unconnected node is connected automatically
+   *  (onMention draws the edge). */
+  const confirmSuggest = () => {
+    if (!suggest) return;
+    const t = suggest.target;
+    const start =
+      suggest.start > 0 &&
+      (value[suggest.start - 1] === "@" || value[suggest.start - 1] === "＠")
+        ? suggest.start - 1
+        : suggest.start;
+    const insert = `@${nodeMentionName(t)}`;
+    const after = value.slice(suggest.end);
+    const next =
+      value.slice(0, start) +
+      insert +
+      (after !== "" && !/^\s/.test(after) ? " " : "") +
+      after;
+    setValue(next);
+    onSave(next);
+    if (!others.some((o) => o.id === t.id)) onMention(t.id);
+    setSuggest(null);
+    const pos = start + insert.length;
+    requestAnimationFrame(() => {
+      const el = areaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  };
+
+  /** Backspace right behind a mention deletes the WHOLE @ tag at
+   *  once (owner 2026-11-16) — tag plus its one trailing space. */
+  const atomicBackspace = (el: HTMLTextAreaElement): boolean => {
+    const caret = el.selectionStart ?? -1;
+    if (caret < 0 || el.selectionEnd !== caret) return false;
+    const r = mentionRanges.find(
+      (x) =>
+        x.end === caret ||
+        (x.end === caret - 1 && value[caret - 1] === " "),
+    );
+    if (!r) return false;
+    const next = value.slice(0, r.start) + value.slice(caret);
+    setValue(next);
+    onSave(next);
+    setMention(null);
+    setSuggest(null);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(r.start, r.start);
+    });
+    return true;
+  };
+
+  return (
+    <div className="relative">
+      {others.length > 0 ? (
+        <div className="mb-1.5">
+          <p className="text-[11px] font-medium text-[var(--dim)]">
+            已连接的节点（悬停小图看预览，点小图把节点 @ 进提示词，点右上角 × 只断开连线、不删节点）
+          </p>
+          <div
+            className="mt-1 flex gap-1.5 overflow-x-auto pb-0.5"
+            role="group"
+            aria-label="与这个节点相连的节点（悬停小图看预览，点小图把节点 @ 进提示词，点右上角的叉断开连线）"
+          >
+            {others.map((o) => (
+              <ConnectedNodeThumb
+                key={o.id}
+                n={o}
+                onDisconnect={onDisconnect}
+                onOpen={onOpenNode}
+                onMention={(id) => {
+                  const t = others.find((x) => x.id === id);
+                  if (t) insertMentionFor(t);
+                }}
+              />
+            ))}
+          </div>
+        </div>
+      ) : null}
+      <div className="relative" ref={boxAnchorRef}>
+      <textarea
+        ref={areaRef}
+        aria-label="提示词"
+        value={value}
+        rows={large ? 14 : 3}
+        placeholder={
+          node.kind === "text"
+            ? "写下创作要求，输入 @ 引用其他节点…"
+            : node.kind === "audio"
+              ? "给这段音频写个说明（音色、内容），供其他节点参考…"
+              : "描述想要的画面，输入 @ 引用其他节点作为参考…"
+        }
+        onChange={(e) => {
+          setSuggest(null);
+          setValue(e.target.value);
+          detect(e.target.value, e.target.selectionStart ?? 0);
+        }}
+        onClick={(e) => {
+          detect(value, e.currentTarget.selectionStart ?? 0);
+          const caret = e.currentTarget.selectionStart ?? -1;
+          /* Clicking ON an in-text mention chip (the blue tag in
+           * the text itself) shows that node's enlarged content
+           * in the centre of the current screen (content only, no
+           * prompt box) — a plain click landing strictly inside
+           * the tag; edge clicks still just place the caret. */
+          const mr =
+            caret >= 0 &&
+            e.currentTarget.selectionStart === e.currentTarget.selectionEnd
+              ? mentionRanges.find((x) => caret > x.start && caret < x.end)
+              : undefined;
+          if (mr && onOpenNode) {
+            setSuggest(null);
+            setMention(null);
+            onOpenNode(mr.n.id);
+            return;
+          }
+          const r =
+            caret >= 0
+              ? suggestionRanges.find(
+                  (x) => caret >= x.start && caret <= x.end,
+                )
+              : undefined;
+          setSuggest(r ?? null);
+          if (r) setMention(null);
+        }}
+        onKeyUp={(e) =>
+          detect(value, e.currentTarget.selectionStart ?? 0)
+        }
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && suggest) {
+            e.preventDefault();
+            setSuggest(null);
+            return;
+          }
+          if (e.key === "Escape" && mention) {
+            e.preventDefault();
+            setMention(null);
+            return;
+          }
+          if (e.key === "Backspace" && atomicBackspace(e.currentTarget)) {
+            e.preventDefault();
+          }
+        }}
+        onScroll={(e) =>
+          setTaScroll({
+            x: e.currentTarget.scrollLeft,
+            y: e.currentTarget.scrollTop,
+          })
+        }
+        onBlur={() => {
+          setMention(null);
+          if (value !== node.prompt) onSave(value);
+        }}
+        className={`w-full resize-none rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] outline-none focus:border-[var(--text)] ${
+          large ? "text-base leading-7" : "text-sm leading-5"
+        }`}
+      />
+      {suggestionRanges.length > 0 || mentionRanges.length > 0 ? (
+        /* Text-decoration layer: a transparent copy of the text over
+         * the textarea (clicks pass through), same metrics, scrolled
+         * in sync. It paints IN PLACE, inside the text itself: a
+         * resolved @ mention becomes a blue-backed chip — the @
+         * glyph's own slot carries the node's miniature (absolutely
+         * positioned, centred on that slot, so the segment keeps
+         * the text's exact width and nothing after it shifts), the
+         * name paints on the solid blue ground, hiding the plain
+         * glyphs underneath — and a node name written without @
+         * keeps its dashed underline. (Owner 2026-11-16: the tag is
+         * the prompt text becoming a label where it stands, never
+         * a separate row under the box.) */
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 z-10 overflow-hidden rounded-[var(--radius)] border border-transparent py-2 pl-3 text-transparent ${
+            large ? "text-base leading-7" : "text-sm leading-5"
+          }`}
+          style={{ paddingRight: 12 + (taScrollable ? 8 : 0) }}
+        >
+          <div
+            className="whitespace-pre-wrap break-words"
+            style={{
+              transform: `translate(${-taScroll.x}px, ${-taScroll.y}px)`,
+            }}
+          >
+            {(() => {
+              type Deco = {
+                start: number;
+                end: number;
+                kind: "mention" | "suggest";
+                n?: NodeT;
+                target?: NodeT;
+              };
+              const decos: Deco[] = [
+                ...mentionRanges.map((r) => ({
+                  start: r.start,
+                  end: r.end,
+                  kind: "mention" as const,
+                  n: r.n,
+                })),
+                ...suggestionRanges.map((r) => ({
+                  start: r.start,
+                  end: r.end,
+                  kind: "suggest" as const,
+                  target: r.target,
+                })),
+              ].sort((a, b) => a.start - b.start);
+              const segs: React.ReactNode[] = [];
+              let last = 0;
+              decos.forEach((d, i) => {
+                if (d.start < last) return;
+                if (d.start > last)
+                  segs.push(
+                    <span key={`t${i}`}>{value.slice(last, d.start)}</span>,
+                  );
+                if (d.kind === "mention" && d.n) {
+                  segs.push(
+                    <span
+                      key={`m${i}`}
+                      className="relative rounded-[4px]"
+                      style={{
+                        backgroundColor: "var(--mention-bg)",
+                        pointerEvents: "auto",
+                      }}
+                      /* The chip itself is hoverable (owner
+                       * 2026-11-16): resting the pointer on the @
+                       * tag pops the preview card with that node's
+                       * content; clicking it opens the node, like a
+                       * caret-click inside the tag did through the
+                       * textarea. The mirror layer around it stays
+                       * pointer-events-none. */
+                      onMouseEnter={(e) =>
+                        openPreview(
+                          d.n as NodeT,
+                          e.currentTarget.getBoundingClientRect(),
+                        )
+                      }
+                      onMouseLeave={scheduleClosePreview}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (d.n && onOpenNode) {
+                          setSuggest(null);
+                          setMention(null);
+                          onOpenNode(d.n.id);
+                        }
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-1/2 block -translate-y-1/2 overflow-hidden rounded-[3px]"
+                        style={{
+                          left: -2,
+                          boxShadow: "0 0 0 2px var(--mention-bg)",
+                        }}
+                      >
+                        <MentionNodeThumb n={d.n} size={large ? 15 : 13} />
+                      </span>
+                      <span className="text-transparent">
+                        {value.slice(d.start, d.start + 1)}
+                      </span>
+                      <span style={{ color: "var(--mention-fg)" }}>
+                        {value.slice(d.start + 1, d.end)}
+                      </span>
+                    </span>,
+                  );
+                } else {
+                  segs.push(
+                    <span
+                      key={`u${i}`}
+                      className="border-b-2 border-dashed border-blue-500/90"
+                    >
+                      {value.slice(d.start, d.end)}
+                    </span>,
+                  );
+                }
+                last = d.end;
+              });
+              if (last < value.length)
+                segs.push(<span key="tail">{value.slice(last)}</span>);
+              return segs;
+            })()}
+          </div>
+        </div>
+      ) : null}
+      {/* The dashed-name confirm card anchors to THIS wrapper — the
+          prompt box itself — so it opens directly ABOVE the box
+          (owner 2026-11-16: 「@ 的显示上方，不要下面」). The @ node
+          list no longer renders here at all: it is a standalone
+          floating list portaled to <body> (see listStyle above),
+          above the box at its own width, never squeezed into this
+          panel. Same arrangement as the main canvas. */}
+      {mention && anchorRect && listStyle ? (
+        createPortal(
+        <div
+          className="jj-preview-popup fixed z-[135] overflow-y-auto border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+          style={{ ...listStyle, borderRadius: 10 }}
+          data-keep-scroll=""
+        >
+          {others.length > 0 ? (
+            candidates.length === 0 ? (
+              <p className="px-3 py-2 text-xs text-[var(--dim)]">
+                已连接的节点里没有名字带「{mention.query}」的
+              </p>
+            ) : (
+              candidates.map((o) => (
+                <button
+                  key={o.id}
+                  type="button"
+                  aria-label={`引用 ${nodeMentionName(o)}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pick(o);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                >
+                  <MentionNodeThumb n={o} size={22} />
+                  <span className="truncate">{nodeMentionName(o)}</span>
+                </button>
+              ))
+            )
+          ) : (
+            /* Nothing connected (owner 2026-11-16, Jimeng-style):
+             * the @ opens a category browser above the box — canvas
+             * nodes grouped 图片 / 视频 / 音频 / 文本 (expanding one
+             * lists its nodes; picking one connects it and inserts
+             * its @ name) plus 运镜， which expands to the
+             * camera-move presets (picking one writes the phrase
+             * into the text). With a query typed it flattens to
+             * matching nodes and presets. */
+            (() => {
+              const kindOrder: { kind: Kind; label: string }[] = [
+                { kind: "image", label: "图片" },
+                { kind: "video", label: "视频" },
+                { kind: "audio", label: "音频" },
+                { kind: "text", label: "文本" },
+              ];
+              const pool = allOthers ?? [];
+              const nodeBtn = (o: NodeT, indented: boolean) => (
+                <button
+                  key={o.id}
+                  type="button"
+                  aria-label={`引用 ${nodeMentionName(o)}（还没连线，点了自动连过来）`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pick(o);
+                  }}
+                  className={`flex w-full items-center gap-2 py-2 pr-3 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)] ${indented ? "pl-11" : "pl-3"}`}
+                >
+                  <MentionNodeThumb n={o} size={22} />
+                  <span className="truncate">{nodeMentionName(o)}</span>
+                </button>
+              );
+              const presetBtn = (p: { label: string; phrase: string }) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  aria-label={`把运镜「${p.label}」写进提示词：${p.phrase}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    insertPreset(p);
+                  }}
+                  className="flex w-full items-center gap-2 py-2 pl-11 pr-3 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                >
+                  <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[3px] bg-black/15 text-[11px] font-semibold">
+                    镜
+                  </span>
+                  <span className="font-medium">{p.label}</span>
+                  <span className="text-xs text-[var(--dim)]">运镜</span>
+                </button>
+              );
+              if (mention.query !== "") {
+                const q = mention.query.toLowerCase();
+                const nodeHits = pool
+                  .filter((o) =>
+                    mentionNamesOf(o).some((s) =>
+                      s.toLowerCase().includes(q),
+                    ),
+                  )
+                  .slice(0, 8);
+                const camHits = CAMERA_MOVE_PRESETS.filter((p) =>
+                  p.label.includes(mention.query),
+                );
+                return (
+                  <div>
+                    {nodeHits.map((o) => nodeBtn(o, false))}
+                    {camHits.map(presetBtn)}
+                    {nodeHits.length === 0 && camHits.length === 0 ? (
+                      <p className="px-3 py-2 text-xs text-[var(--dim)]">
+                        没有名字里带「{mention.query}
+                        」的节点或运镜，清空输入可以按分类浏览
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              }
+              const catRow = (label: string, count: number) => (
+                <button
+                  type="button"
+                  aria-expanded={menuCat === label}
+                  aria-label={`${menuCat === label ? "收起" : "展开"}分类「${label}」（${count} 项）`}
+                  className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setMenuCat((c) => (c === label ? null : label));
+                  }}
+                >
+                  <span className="min-w-0 flex-1">{label}</span>
+                  <span className="text-xs text-[var(--dim)]">{count}</span>
+                  <span className="text-[var(--dim)]">
+                    {menuCat === label ? "⌄" : "›"}
+                  </span>
+                </button>
+              );
+              return (
+                <div>
+                  {kindOrder
+                    .filter((k) => pool.some((o) => o.kind === k.kind))
+                    .map((k) => (
+                      <div
+                        key={k.kind}
+                        className="border-b border-[var(--border)] last:border-b-0"
+                      >
+                        {catRow(
+                          k.label,
+                          pool.filter((o) => o.kind === k.kind).length,
+                        )}
+                        {menuCat === k.label
+                          ? pool
+                              .filter((o) => o.kind === k.kind)
+                              .map((o) => nodeBtn(o, true))
+                          : null}
+                      </div>
+                    ))}
+                  <div>
+                    {catRow("运镜", CAMERA_MOVE_PRESETS.length)}
+                    {menuCat === "运镜"
+                      ? CAMERA_MOVE_PRESETS.map(presetBtn)
+                      : null}
+                  </div>
+                </div>
+              );
+            })()
+          )}
+        </div>,
+        document.body,
+        )
+      ) : null}
+      {preview ? (
+        <JjNodePreviewPopup
+          rect={preview.rect}
+          n={preview.n}
+          onEnter={cancelClosePreview}
+          onLeave={scheduleClosePreview}
+        />
+      ) : null}
+      {!mention && suggest ? (
+        <div
+          className="absolute inset-x-0 bottom-full z-40 mb-1 flex items-center gap-2.5 rounded-[var(--radius)] border border-blue-500/50 bg-[var(--surface)] p-2.5 shadow-xl"
+          role="dialog"
+          aria-label={`正文里的「${value.slice(suggest.start, suggest.end)}」是节点「${nodeMentionName(suggest.target)}」的名字，确认后改成 @ 它`}
+        >
+          <MentionNodeThumb n={suggest.target} size={30} />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium text-[var(--text)]">
+              {nodeMentionName(suggest.target)}
+            </p>
+            <p className="truncate text-xs text-[var(--dim)]">
+              {KIND_LABEL[suggest.target.kind]}节点
+              {others.some((o) => o.id === suggest.target.id)
+                ? ""
+                : " · 还没连线，确认后自动连过来"}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="shrink-0 rounded-full bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-blue-500"
+            aria-label={`确认 @ 节点「${nodeMentionName(suggest.target)}」：把正文里这几个字换成 @${nodeMentionName(suggest.target)}`}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={confirmSuggest}
+          >
+            @ 该节点
+          </button>
+          <button
+            type="button"
+            className="shrink-0 rounded-full border border-[var(--border)] px-2.5 py-1.5 text-xs text-[var(--dim)]"
+            aria-label="不用这个 @ 提示，关掉"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setSuggest(null)}
+          >
+            不用了
+          </button>
+        </div>
+      ) : null}
+      </div>
+      {/* No chips row under the box (owner 2026-11-16 correction):
+          the @ tags live IN the prompt text itself as blue-backed
+          labels painted by the mirror layer above. */}
+    </div>
+  );
+}
+
+/* ------------------------------- node card ------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* 3D 导演台节点：工具栏入口和双击新建菜单都会新建一个导演台节点。
+   节点里的导演台是完整 3D 导演台（DirectorDeskApp：完整 3D 舞台、
+   人物、机位、灯光、环境与时间轴，不精简）。导演台的场景存在共用的
+   dd_scenes 表里，按节点划作用域：作用域 id 是 JJ_DESK_OWNER_BASE
+   加 jj 节点 id。导演台新建时是全空白的（第一次进入时导演台给该节
+   点新建一个空白场景）。节点的 content 里仍存一份旧版场景 JSON，只
+   作摘要的备用来源。 */
+/* ------------------------------------------------------------------ */
+
+/** dd_scenes scope base for 九尾 desk nodes: scope id = base + jj
+ *  node id. Main-canvas asset ids are small autoincrements, so the
+ *  billion-offset scopes are permanently disjoint from them. The
+ *  server mirrors this constant (jinjieActions) to summarise a desk
+ *  node's staging into generation references. */
+const JJ_DESK_OWNER_BASE = 1_000_000_000;
+
+/** One-line summary of a full-desk scene doc (name · 人物 · 场景
+ *  元素 · 镜头）, parsed defensively; null when the doc is missing
+ *  or unreadable, so callers fall back to the legacy summary. */
+function summarizeDdSceneDoc(
+  docJson: string | null | undefined,
+): string | null {
+  if (!docJson) return null;
+  try {
+    const doc = JSON.parse(docJson) as {
+      name?: string;
+      elements?: { kind?: string }[];
+      shots?: unknown[];
+    };
+    const els = Array.isArray(doc.elements) ? doc.elements : [];
+    const people = els.filter((e) => e.kind === "mannequin").length;
+    const shots = Array.isArray(doc.shots) ? doc.shots.length : 0;
+    return `场景「${doc.name || "未命名场景"}」：人物 ${people} · 场景元素 ${els.length - people} · 镜头 ${shots}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The desk summary a 九尾 node shows (card face, hover preview):
+ *  the full desk's current scene when the node has one, otherwise
+ *  the legacy content summary. Shares the desk's own query key, so
+ *  the card and the desk never fetch the same scene twice. */
+function useJjDeskSummary(node: NodeT): string {
+  const ownerAssetId = JJ_DESK_OWNER_BASE + node.id;
+  const q = useQuery({
+    queryKey: ["scene", ownerAssetId],
+    queryFn: () => api.ddGetScene({ ownerAssetId }),
+    enabled: node.kind === "stage3d",
+  });
+  if (node.kind !== "stage3d") return "";
+  return summarizeDdSceneDoc(q.data?.scene?.doc) ?? jjSceneSummary(node);
+}
+
+/* 导演台节点在画布上存的旧版场景形状（仅作摘要与兼容解析用；实际
+   导演台走 DirectorDeskApp 与 dd_scenes，与本类型无关）。 */
+type JjStageScene = {
+  id: number;
+  projectId: number;
+  shotId: number;
+  assetId: number;
+  name: string;
+  sceneType: string;
+  walls: unknown[];
+  actors: unknown[];
+  props: unknown[];
+  cameras: unknown[];
+  lights: unknown[];
+  activeCameraIndex: number;
+  env: {
+    sky: string; weather: string; timeOfDay: string; terrain: string;
+    region: string; skyColor: string; preset: string; groundColor: string;
+    showGround: boolean; groundOpacity: number; exposure: number; showGrid: boolean;
+  };
+  timeline: { durationSec: number; loop: boolean; speed: number; tracks: unknown[] };
+  effects: unknown[];
+  annotations: unknown[];
+};
+
+const JJ_DESK_ENV: JjStageScene["env"] = {
+  sky: "晴空",
+  weather: "无",
+  timeOfDay: "正午",
+  terrain: "平地",
+  region: "",
+  skyColor: "",
+  preset: "",
+  groundColor: "",
+  showGround: true,
+  groundOpacity: 1,
+  exposure: 1.05,
+  showGrid: true,
+};
+const JJ_DESK_TIMELINE: JjStageScene["timeline"] = {
+  durationSec: 10,
+  loop: false,
+  speed: 1,
+  tracks: [],
+};
+
+function blankJjScene(node: NodeT): JjStageScene {
+  return {
+    id: node.id,
+    projectId: node.projectId,
+    shotId: 0,
+    assetId: node.id,
+    name: "导演台场景",
+    sceneType: "室内",
+    walls: [],
+    actors: [],
+    props: [],
+    cameras: [],
+    lights: [],
+    activeCameraIndex: 0,
+    env: { ...JJ_DESK_ENV },
+    timeline: { ...JJ_DESK_TIMELINE, tracks: [] },
+    effects: [],
+    annotations: [],
+  };
+}
+
+/** The node's scene, parsed defensively: anything missing or
+ *  malformed falls back to the blank desk, with env / timeline
+ *  defaults filled in exactly like the main canvas's scene parser. */
+function parseJjScene(node: NodeT): JjStageScene {
+  const blank = blankJjScene(node);
+  try {
+    const raw = JSON.parse(node.content || "{}") as Partial<JjStageScene>;
+    return {
+      ...blank,
+      ...raw,
+      id: node.id,
+      projectId: node.projectId,
+      shotId: 0,
+      assetId: node.id,
+      name: typeof raw.name === "string" && raw.name ? raw.name : blank.name,
+      sceneType:
+        typeof raw.sceneType === "string" && raw.sceneType
+          ? raw.sceneType
+          : blank.sceneType,
+      walls: Array.isArray(raw.walls) ? raw.walls : [],
+      actors: Array.isArray(raw.actors) ? raw.actors : [],
+      props: Array.isArray(raw.props) ? raw.props : [],
+      cameras: Array.isArray(raw.cameras) ? raw.cameras : [],
+      lights: Array.isArray(raw.lights) ? raw.lights : [],
+      effects: Array.isArray(raw.effects) ? raw.effects : [],
+      annotations: Array.isArray(raw.annotations) ? raw.annotations : [],
+      activeCameraIndex:
+        typeof raw.activeCameraIndex === "number" ? raw.activeCameraIndex : 0,
+      env: { ...JJ_DESK_ENV, ...(raw.env ?? {}) },
+      timeline: {
+        ...JJ_DESK_TIMELINE,
+        ...(raw.timeline ?? {}),
+        tracks: Array.isArray(raw.timeline?.tracks) ? raw.timeline.tracks : [],
+      },
+    };
+  } catch {
+    return blank;
+  }
+}
+
+function jjSceneSummary(node: NodeT): string {
+  const s = parseJjScene(node);
+  return `场景「${s.name}」：演员 ${s.actors.length} · 道具 ${s.props.length} · 机位 ${s.cameras.length} · 灯光 ${s.lights.length}`;
+}
+
+/* 上传图片的顶部工具条动作（2026-11-24 使用者要求）：使用者自己
+ * 上传的图片节点只显示图片本身、不再展开下方编辑面板，改在选中时
+ * 于图片上方出一条工具条——高清 / 宫格切图 / 更多（选模型、提示词
+ * 反推、扩图、抠图、重绘）。动作本体都在 Canvas 里执行（要建节点、
+ * 连线、调生成、切图），NodeCard 只把意图经 onImageTool 报上去。 */
+type ImageToolRequest =
+  | { type: "hd" }
+  | { type: "expand" }
+  | { type: "cutout" }
+  | { type: "redraw" }
+  | { type: "reverse" }
+  | { type: "grid"; rows: number; cols: number };
+
+/* 上传视频的顶部工具条动作（2026-11-24 使用者要求，与上传图片同
+ * 批的视频版）：使用者自己上传的视频节点只显示视频本身、不再展开
+ * 下方编辑面板，改在选中时于视频上方出一条工具条——高清 / 去字幕
+ * / 更多（选模型、提示词反推、片段截取、画面裁剪）。高清 / 去字幕
+ * 在原视频右侧新建视频节点、连好原视频当参考并直接生成；反推抽
+ * 一帧画面送视觉模型、结果落成文本节点；截取 / 裁剪把源视频字节
+ * 送服务端用 ffmpeg 真处理、产物落成右侧新节点。动作本体都在
+ * Canvas 里执行，NodeCard 只把意图经 onVideoTool 报上去。 */
+type VideoToolRequest =
+  | { type: "hd" }
+  | { type: "desub" }
+  | { type: "reverse" }
+  | { type: "trim"; startSec: number; endSec: number }
+  | { type: "crop"; ratioW: number; ratioH: number; label: string };
+
+function NodeCard({
+  node,
+  others,
+  allOthers,
+  selected,
+  onSelect,
+  onDragStart,
+  onLongPress,
+  onPortDown,
+  onExpandPrompt,
+  onExpandMedia,
+  onSavePrompt,
+  onSaveTitle,
+  onSaveContent,
+  onSaveSettings,
+  onMention,
+  onDisconnectNode,
+  onOpenNode,
+  onUpload,
+  onGenerate,
+  onImageTool,
+  onVideoTool,
+  onDelete,
+  onDeleteDeskExport,
+  uploading,
+  genPending,
+}: {
+  node: NodeT;
+  others: NodeT[];
+  /** Every other node on the canvas (name-suggestion pool). */
+  allOthers?: NodeT[];
+  selected: boolean;
+  onSelect: () => void;
+  onDragStart: (e: React.PointerEvent) => void;
+  onLongPress: (clientX: number, clientY: number) => void;
+  onPortDown: (e: React.PointerEvent, side: "left" | "right") => void;
+  onExpandPrompt: () => void;
+  onExpandMedia: () => void;
+  onSavePrompt: (prompt: string) => void;
+  onSaveTitle: (title: string) => void;
+  onSaveContent: (content: string) => void;
+  onSaveSettings: (settings: Record<string, string>) => void;
+  onMention: (fromNodeId: number) => void;
+  /** × on a connected-node thumbnail in the prompt box: disconnect
+   *  that node from this one (edge only, node stays). */
+  onDisconnectNode?: (otherId: number) => void;
+  /** Clicking a blue mention chip shows that node's enlarged
+   *  content in the centre of the screen (content only, no
+   *  prompt box). */
+  onOpenNode?: (id: number) => void;
+  onUpload: (file: File) => void;
+  onGenerate: () => void;
+  /** 上传图片顶部工具条的动作（高清 / 宫格切图 / 反推 / 扩图 /
+   *  抠图 / 重绘），由 Canvas 执行；返回的 Promise 落定后工具条
+   *  才解除忙碌态。 */
+  onImageTool: (tool: ImageToolRequest) => Promise<void>;
+  /** 上传视频顶部工具条的动作（高清 / 去字幕 / 反推 / 片段截取 /
+   *  画面裁剪），由 Canvas 执行；同上，Promise 落定后解除忙碌。 */
+  onVideoTool: (tool: VideoToolRequest) => Promise<void>;
+  onDelete: () => void;
+  /** 导演台节点导出存档的删除（视频 / 第 index 张截图）：导出就存在
+   *  节点自己身上，从选中面板里删。 */
+  onDeleteDeskExport?: (kind: "video" | "screenshot", index?: number) => void;
+  uploading: boolean;
+  genPending: boolean;
+}) {
+  const settings = parseSettings(node);
+  /* 外部通道在模型下拉里逐个列出勾选清单里的模型名（见
+   * useExtModelChoices）：节点设置里 model 仍存 "外部模型"（服务端
+   * 判通道的口径不变），具体用哪个模型存 extModel。节点已选的
+   * extModel 就算后来在设置里取消勾选，也补进选项里保证选得回来。 */
+  const extChoices = useExtModelChoices();
+  const nodeExtChannel =
+    node.kind === "video"
+      ? extChoices.video
+      : node.kind === "audio"
+        ? extChoices.voice
+        : extChoices.image;
+  const nodeExtModel = (settings["extModel"] ?? "").trim();
+  const nodeExtOptions = [...nodeExtChannel.options];
+  if (nodeExtModel && !nodeExtOptions.includes(nodeExtModel))
+    nodeExtOptions.push(nodeExtModel);
+  /* 音频没有内置模型：下拉永远是配音通道的外部选项，没点选过时
+     显示通道里单个存的模型名（服务端按同一口径回落）。 */
+  const nodeModelSelectValue =
+    node.kind === "audio"
+      ? nodeExtModel
+        ? `external:${nodeExtModel}`
+        : "外部模型"
+      : settings["model"] === "外部模型"
+        ? nodeExtModel
+          ? `external:${nodeExtModel}`
+          : "外部模型"
+        : (settings["model"] ?? defaultModelFor(node.kind));
+  /* 音色（voice_id）草稿：失焦才存，与正文草稿同一口径。 */
+  const [voiceDraft, setVoiceDraft] = useState(settings["voice"] ?? "");
+  /* 导演台节点的场景摘要（完整导演台的当前场景，见 useJjDeskSummary）。 */
+  const deskSummary = useJjDeskSummary(node);
+  /* 导演台截图放大查看（作者 2026-11-18：节点上的截图也要能点一下
+     放大/全屏看，不只是视频）：点节点脸上的截图或面板里的缩略图，
+     开一层全屏大图（与 JjVideoFsButton 的全屏层同一套样子），点
+     任意处或「关闭」收起，节点本身不动。 */
+  const [deskShotZoom, setDeskShotZoom] = useState<{ url: string; index: number } | null>(null);
+  /* Download feedback inside the screenshot layer (owner
+   * 2026-11-19: 下载点了要有反应、真把原图存下来）. */
+  const [deskShotDlNote, setDeskShotDlNote] = useState("");
+  const deskShotZoomLayer = deskShotZoom
+    ? createPortal(
+        <div
+          className="fixed inset-0 z-[300] flex items-center justify-center bg-black"
+          role="dialog"
+          aria-modal="true"
+          aria-label="放大查看导演台截图"
+          onClick={(e) => {
+            /* Only the backdrop itself closes now — the picture is
+             * zoomable (pinch / wheel / buttons, owner 2026-11-19:
+             * 节点里面的图片也要能放大缩小）, and a drag on it must
+             * never read as a close tap. */
+            if (e.target === e.currentTarget) setDeskShotZoom(null);
+          }}
+        >
+          <ZoomableMediaImage
+            url={deskShotZoom.url}
+            alt={`导演台截图 ${deskShotZoom.index + 1}（放大查看）`}
+          />
+          <div className="absolute right-3 top-3 flex items-center gap-2">
+            <button
+              type="button"
+              aria-label="下载这张导演台截图"
+              title="下载原图"
+              className="flex h-9 items-center justify-center rounded-full bg-black/60 px-3.5 text-sm leading-none text-white shadow"
+              onClick={() => {
+                const shot = deskShotZoom;
+                setDeskShotDlNote("正在准备原图…");
+                void (async () => {
+                  try {
+                    const res = await saveMediaFile(
+                      shot.url,
+                      `导演台截图${shot.index + 1}`,
+                      "image",
+                    );
+                    setDeskShotDlNote(res.note);
+                  } catch {
+                    setDeskShotDlNote("下载失败，请再点一次。");
+                  }
+                })();
+              }}
+            >
+              ⬇ 下载
+            </button>
+            <button
+              type="button"
+              aria-label="关闭放大查看"
+              onClick={() => setDeskShotZoom(null)}
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-base text-white shadow"
+            >
+              ✕
+            </button>
+          </div>
+          {deskShotDlNote ? (
+            <p
+              role="status"
+              className="absolute left-3 top-3 max-w-[55%] rounded-full bg-white/15 px-3 py-1.5 text-xs leading-5 text-white"
+            >
+              {deskShotDlNote}
+            </p>
+          ) : null}
+        </div>,
+        document.body,
+      )
+    : null;
+  /* 视频时长（作者 2026-11-18）：1–10 秒滑杆自由拖，不要 5/10 固定
+   * 档位。存量值（"5s"/"10s" 或历史怪值）解析成秒数并夹到 1–10。 */
+  const videoDurSec = (() => {
+    const n = parseInt(settings["duration"] ?? "5s", 10);
+    return Number.isFinite(n) ? Math.min(10, Math.max(1, n)) : 5;
+  })();
+  /* 时长滑杆跟手（作者 2026-11-18）：和九尾一样用本地状态托住滑杆 —
+   * 以前滑杆的值直接读存量设置，拖动要等保存 + 回读一整圈才动，
+   * 拖起来一卡一卡不跟手。现在拖动先改本地值（滑杆立即跟手），
+   * 同时每次变化立即存；存量值只在换节点时同步进来，保存回读
+   * 不会把正在拖的滑杆拽回去。 */
+  const [durDraft, setDurDraft] = useState(videoDurSec);
+  useEffect(() => {
+    setDurDraft(videoDurSec);
+    // Only re-sync when the card switches to another node — a mid-drag
+    // refetch must never move the thumb.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.id]);
+  const longTimer = useRef<number | null>(null);
+  const downPos = useRef<{ x: number; y: number } | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const mediaFileRef = useRef<HTMLInputElement | null>(null);
+  const [titleDraft, setTitleDraft] = useState(node.title);
+  /* Title-bar rename (owner 2026-11-17): the name sits in the title
+   * bar right of the kind label — double-click it to rename in
+   * place, like the main canvas's nodes. */
+  const [titleEditing, setTitleEditing] = useState(false);
+  const [contentDraft, setContentDraft] = useState(node.content);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+
+  /* 上传图片的顶部工具条（2026-11-24 使用者要求）：当前内容是使用
+   * 者自己上传的图片时，节点只显示图片、不展开下方编辑面板，选中
+   * 时改在图片上方出工具条。生成出来的图（或被生成覆盖过的节点）
+   * 不走这条，照旧是完整编辑面板。 */
+  const isUploadedImage =
+    node.kind === "image" && node.fromUpload && !!node.mediaUrl;
+  const [toolMenu, setToolMenu] = useState<"more" | "grid" | null>(null);
+  const [toolBusy, setToolBusy] = useState<string | null>(null);
+  const [toolConfirmDelete, setToolConfirmDelete] = useState(false);
+  const toolFileRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (!selected) {
+      setToolMenu(null);
+      setToolConfirmDelete(false);
+    }
+  }, [selected]);
+  const runImageTool = (key: string, tool: ImageToolRequest) => {
+    if (toolBusy) return;
+    setToolMenu(null);
+    setToolConfirmDelete(false);
+    setToolBusy(key);
+    void (async () => {
+      try {
+        await onImageTool(tool);
+      } finally {
+        setToolBusy(null);
+      }
+    })();
+  };
+  /* 工具条「更多」里的模型选择：与下方编辑面板的模型下拉同一套
+   * 存法（model 存通道、具体外部模型存 extModel），选完即存到这个
+   * 节点上，高清 / 扩图 / 抠图 / 重绘建新节点时照它出图。 */
+  const pickToolModel = (v: string) => {
+    if (v === "外部模型") {
+      onSaveSettings({ ...settings, model: "外部模型", extModel: "" });
+    } else if (v.startsWith("external:")) {
+      onSaveSettings({
+        ...settings,
+        model: "外部模型",
+        extModel: v.slice("external:".length),
+      });
+    } else {
+      onSaveSettings({ ...settings, model: v });
+    }
+  };
+
+  /* 上传视频的顶部工具条（2026-11-24 使用者要求，与上传图片同
+   * 批）：当前内容是使用者自己上传的视频时，节点只显示视频、不展
+   * 开下方编辑面板，选中时改在视频上方出工具条——高清 / 去字幕 /
+   * 更多（选模型、提示词反推、片段截取、画面裁剪）。生成出来的视
+   * 频（或被生成覆盖过的节点）不走这条，照旧是完整编辑面板。 */
+  const isUploadedVideo =
+    node.kind === "video" && node.fromUpload && !!node.mediaUrl;
+  const [videoMenu, setVideoMenu] = useState<"more" | null>(null);
+  const [videoSection, setVideoSection] = useState<"trim" | "crop" | null>(
+    null,
+  );
+  const [videoConfirmDelete, setVideoConfirmDelete] = useState(false);
+  const videoFileRef = useRef<HTMLInputElement | null>(null);
+  /* 片段截取的起止秒数（本地草稿，字符串托住输入框）与探到的视频
+   * 时长：时长在展开截取区时用离屏 <video> 读一次 metadata，读不
+   * 到就只靠手填数字、服务端再按真实时长校验。 */
+  const [trimStart, setTrimStart] = useState("0");
+  const [trimEnd, setTrimEnd] = useState("");
+  const [videoDuration, setVideoDuration] = useState<number | null>(null);
+  useEffect(() => {
+    if (!selected) {
+      setVideoMenu(null);
+      setVideoSection(null);
+      setVideoConfirmDelete(false);
+    }
+  }, [selected]);
+  useEffect(() => {
+    setVideoDuration(null);
+    setTrimStart("0");
+    setTrimEnd("");
+  }, [node.id]);
+  const probeVideoDuration = () => {
+    if (videoDuration != null || !node.mediaUrl) return;
+    const rawUrl = node.mediaUrl;
+    void (async () => {
+      try {
+        const url = await mediaObjectUrl(rawUrl);
+        const v = document.createElement("video");
+        v.preload = "metadata";
+        v.muted = true;
+        v.src = url;
+        await new Promise<void>((resolve, reject) => {
+          v.onloadedmetadata = () => resolve();
+          v.onerror = () => reject(new Error("读不到视频信息"));
+        });
+        if (Number.isFinite(v.duration) && v.duration > 0) {
+          setVideoDuration(v.duration);
+          setTrimEnd((prev) =>
+            prev === "" ? String(Math.round(v.duration * 10) / 10) : prev,
+          );
+        }
+      } catch {
+        /* 读不到时长就留空，截取时手填秒数、服务端按真实时长校验。 */
+      }
+    })();
+  };
+  const runVideoTool = (key: string, tool: VideoToolRequest) => {
+    if (toolBusy) return;
+    setVideoMenu(null);
+    setVideoSection(null);
+    setVideoConfirmDelete(false);
+    setToolBusy(key);
+    void (async () => {
+      try {
+        await onVideoTool(tool);
+      } finally {
+        setToolBusy(null);
+      }
+    })();
+  };
+  const trimStartNum = Number(trimStart);
+  const trimEndNum = Number(trimEnd);
+  const trimValid =
+    Number.isFinite(trimStartNum) &&
+    Number.isFinite(trimEndNum) &&
+    trimStartNum >= 0 &&
+    trimEndNum > trimStartNum &&
+    (videoDuration == null || trimEndNum <= videoDuration + 0.05);
+
+  const hasContent =
+    node.kind === "text" ? node.content.trim() !== "" : !!node.mediaUrl;
+
+  const handleDownload = async () => {
+    if (downloading || !hasContent) return;
+    const base = safeFileBase(
+      node.title,
+      `${KIND_LABEL[node.kind]}节点-${node.id}`,
+    );
+    if (node.kind === "text") {
+      const blob = new Blob([node.content], {
+        type: "text/plain;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      triggerDownload(url, `${base}.txt`);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return;
+    }
+    if (!node.mediaUrl) return;
+    setDownloading(true);
+    try {
+      const res = await fetch(node.mediaUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      triggerDownload(
+        url,
+        `${base}.${extFromMime(node.mimeType ?? blob.type, node.kind)}`,
+      );
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch {
+      // Fall back to a plain link download if fetching the bytes fails.
+      triggerDownload(
+        node.mediaUrl,
+        `${base}.${extFromMime(node.mimeType, node.kind)}`,
+      );
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  useEffect(() => setTitleDraft(node.title), [node.id, node.title]);
+  useEffect(() => setTitleEditing(false), [node.id]);
+  useEffect(() => setContentDraft(node.content), [node.id, node.content]);
+
+  // Same flush-on-unmount guard as PromptBox: leaving the canvas (or the
+  // panel closing) without a blur must not silently drop title/body edits.
+  const titleFlushRef = useRef({
+    draft: titleDraft,
+    saved: node.title,
+    save: onSaveTitle,
+  });
+  titleFlushRef.current = {
+    draft: titleDraft,
+    saved: node.title,
+    save: onSaveTitle,
+  };
+  const contentFlushRef = useRef({
+    draft: contentDraft,
+    saved: node.content,
+    save: onSaveContent,
+  });
+  contentFlushRef.current = {
+    draft: contentDraft,
+    saved: node.content,
+    save: onSaveContent,
+  };
+  useEffect(
+    () => () => {
+      const t = titleFlushRef.current;
+      if (t.draft !== t.saved) t.save(t.draft);
+      const c = contentFlushRef.current;
+      if (c.draft !== c.saved) c.save(c.draft);
+    },
+    [],
+  );
+
+  const clearLong = () => {
+    if (longTimer.current != null) {
+      window.clearTimeout(longTimer.current);
+      longTimer.current = null;
+    }
+  };
+
+  // Text/image generation runs inside the action, so until the mutation
+  // settles and the refetch lands, the node's saved status is still "idle"
+  // and the generate button would stay clickable — a double-tap would fire
+  // two generations at once. The mutation's pending state locks it (and
+  // shows 生成中) from the moment of the click.
+  const generating = node.status === "generating" || genPending;
+
+  // When did this generation start? The server records genStartedAt in
+  // the node's settings (video tasks and interrupted-action recovery rely
+  // on it); a just-clicked synchronous generation has no server timestamp
+  // yet, so remember the moment `generating` flipped on locally.
+  const localGenStart = useRef<number | null>(null);
+  useEffect(() => {
+    if (generating && localGenStart.current == null) {
+      localGenStart.current = Date.now();
+    }
+    if (!generating) localGenStart.current = null;
+  }, [generating]);
+  const serverGenStart = Number(settings["genStartedAt"] ?? 0);
+  const genStartedAt =
+    serverGenStart > 0 ? serverGenStart : localGenStart.current;
+
+  return (
+    <div
+      data-node-id={node.id}
+      className="absolute"
+      style={{
+        left: node.x,
+        top: node.y,
+        width: node.w,
+        zIndex: selected ? 1000 + node.z : node.z,
+      }}
+      onPointerDown={(e) => {
+        onSelect();
+        const target = e.target as HTMLElement;
+        if (target.closest("button,textarea,input,select,a,video,[data-nodrag]")) {
+          return;
+        }
+        downPos.current = { x: e.clientX, y: e.clientY };
+        clearLong();
+        longTimer.current = window.setTimeout(() => {
+          onLongPress(e.clientX, e.clientY);
+        }, 550);
+        onDragStart(e);
+      }}
+      onPointerMove={(e) => {
+        if (
+          downPos.current &&
+          Math.hypot(e.clientX - downPos.current.x, e.clientY - downPos.current.y) > 8
+        ) {
+          clearLong();
+        }
+      }}
+      onPointerUp={clearLong}
+      onPointerCancel={clearLong}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onSelect();
+        onLongPress(e.clientX, e.clientY);
+      }}
+    >
+      {/* 上传图片的顶部工具条（2026-11-24 使用者要求，样子对着他给
+          的参考图：图片上方一条圆角条，功能直接点）：高清 / 宫格
+          切图 / 更多。只在选中时出现；菜单是工具条内的绝对定位层，
+          点别处换选别的节点时整条随节点取消选中一起收起。 */}
+      {selected && isUploadedImage ? (
+        <div
+          className="absolute left-1/2 z-30 -translate-x-1/2"
+          style={{ bottom: "calc(100% + 10px)" }}
+        >
+          <div className="flex items-center gap-0.5 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 shadow-xl">
+            <button
+              type="button"
+              aria-label="高清：用当前选中的模型把这张图高清重绘到右侧一个新节点，原图不动"
+              disabled={!!toolBusy}
+              onClick={() => runImageTool("hd", { type: "hd" })}
+              className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+            >
+              {toolBusy === "hd" ? "高清生成中…" : "高清"}
+            </button>
+            <span className="h-4 w-px bg-[var(--border)]" aria-hidden="true" />
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="宫格切图：把这张图切成宫格小图，每块建成一个节点排在右侧"
+                aria-expanded={toolMenu === "grid"}
+                disabled={!!toolBusy}
+                onClick={() =>
+                  setToolMenu(toolMenu === "grid" ? null : "grid")
+                }
+                className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+              >
+                {toolBusy === "grid" ? "切图中…" : "宫格切图"} ▾
+              </button>
+              {toolMenu === "grid" ? (
+                <div
+                  role="menu"
+                  aria-label="选择宫格切图的规格"
+                  className="absolute left-1/2 top-full z-40 mt-2 -translate-x-1/2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-xl"
+                >
+                  {[2, 3, 4].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      role="menuitem"
+                      aria-label={`切成 ${n} 乘 ${n} 宫格，共 ${n * n} 块`}
+                      onClick={() =>
+                        runImageTool("grid", { type: "grid", rows: n, cols: n })
+                      }
+                      className="block w-full rounded px-3 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                    >
+                      {n}×{n}（{n * n} 块）
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            <span className="h-4 w-px bg-[var(--border)]" aria-hidden="true" />
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="更多图片工具：选择模型、提示词反推、扩图、抠图、重绘、替换图片、删除节点"
+                aria-expanded={toolMenu === "more"}
+                disabled={!!toolBusy}
+                onClick={() =>
+                  setToolMenu(toolMenu === "more" ? null : "more")
+                }
+                className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+              >
+                更多 ▾
+              </button>
+              {toolMenu === "more" ? (
+                <div
+                  role="menu"
+                  aria-label="更多图片工具菜单"
+                  className="absolute right-0 top-full z-40 mt-2 w-60 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-xl"
+                >
+                  <p className="px-2 pb-1 pt-1 text-[11px] leading-4 text-[var(--dim)]">
+                    模型（高清 / 扩图 / 抠图 / 重绘用它生成）
+                  </p>
+                  {modelOptionsFor("image")
+                    .filter((m) => m !== "外部模型")
+                    .map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={nodeModelSelectValue === m}
+                        aria-label={`生成模型选 ${m}`}
+                        onClick={() => pickToolModel(m)}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                      >
+                        <span className="w-4 shrink-0 text-center">
+                          {nodeModelSelectValue === m ? "✓" : ""}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{m}</span>
+                      </button>
+                    ))}
+                  {nodeExtOptions.length > 0 ? (
+                    nodeExtOptions.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={
+                          nodeModelSelectValue === `external:${name}`
+                        }
+                        aria-label={`生成模型选 ${name}（外部模型通道）`}
+                        onClick={() => pickToolModel(`external:${name}`)}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                      >
+                        <span className="w-4 shrink-0 text-center">
+                          {nodeModelSelectValue === `external:${name}`
+                            ? "✓"
+                            : ""}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{name}</span>
+                      </button>
+                    ))
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={nodeModelSelectValue === "外部模型"}
+                      aria-label="生成模型选外部模型（未配置，去首页外部模型里填）"
+                      onClick={() => pickToolModel("外部模型")}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                    >
+                      <span className="w-4 shrink-0 text-center">
+                        {nodeModelSelectValue === "外部模型" ? "✓" : ""}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {extOptionLabel("")}
+                      </span>
+                    </button>
+                  )}
+                  <div className="mx-1 my-1.5 h-px bg-[var(--border)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="提示词反推：看这张图写出一段生成提示词，落成右侧的文本节点"
+                    onClick={() => runImageTool("reverse", { type: "reverse" })}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    {toolBusy === "reverse" ? "反推中…" : "提示词反推"}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="扩图：把画面向四周延展扩展，生成到右侧一个新节点"
+                    onClick={() => runImageTool("expand", { type: "expand" })}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    扩图
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="抠图：把主体抠出来去掉背景，生成到右侧一个新节点"
+                    onClick={() => runImageTool("cutout", { type: "cutout" })}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    抠图
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="重绘：在右侧新建一个连好原图的节点，写清怎么重绘再生成"
+                    onClick={() => runImageTool("redraw", { type: "redraw" })}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    重绘
+                  </button>
+                  <div className="mx-1 my-1.5 h-px bg-[var(--border)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="替换图片：上传一张新图片换掉当前这张"
+                    onClick={() => {
+                      setToolMenu(null);
+                      toolFileRef.current?.click();
+                    }}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    替换图片
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label={
+                      toolConfirmDelete
+                        ? "确认删除这个图片节点"
+                        : "删除这个图片节点"
+                    }
+                    onClick={() => {
+                      if (toolConfirmDelete) {
+                        setToolMenu(null);
+                        setToolConfirmDelete(false);
+                        onDelete();
+                      } else {
+                        setToolConfirmDelete(true);
+                      }
+                    }}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
+                  >
+                    {toolConfirmDelete ? "确认删除这个节点？" : "删除节点"}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+          <input
+            ref={toolFileRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            aria-label="选择要替换的图片文件"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) onUpload(f);
+              e.target.value = "";
+            }}
+          />
+        </div>
+      ) : null}
+      {/* 上传视频的顶部工具条（2026-11-24 使用者要求，样子与上传图
+          片那条一致：视频上方一条圆角条）：高清 / 去字幕 / 更多。
+          只在选中时出现；「更多」菜单里选模型、提示词反推、片段
+          截取（填起止秒数）、画面裁剪（选目标画幅，中央取景）。 */}
+      {selected && isUploadedVideo ? (
+        <div
+          className="absolute left-1/2 z-30 -translate-x-1/2"
+          style={{ bottom: "calc(100% + 10px)" }}
+        >
+          <div className="flex items-center gap-0.5 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 shadow-xl">
+            <button
+              type="button"
+              aria-label="高清：用当前选中的模型把这段视频高清重绘到右侧一个新节点，原视频不动"
+              disabled={!!toolBusy}
+              onClick={() => runVideoTool("hd", { type: "hd" })}
+              className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+            >
+              {toolBusy === "hd" ? "高清生成中…" : "高清"}
+            </button>
+            <span className="h-4 w-px bg-[var(--border)]" aria-hidden="true" />
+            <button
+              type="button"
+              aria-label="去字幕：用当前选中的模型把这段视频去掉字幕和文字重绘到右侧一个新节点，原视频不动"
+              disabled={!!toolBusy}
+              onClick={() => runVideoTool("desub", { type: "desub" })}
+              className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+            >
+              {toolBusy === "desub" ? "去字幕生成中…" : "去字幕"}
+            </button>
+            <span className="h-4 w-px bg-[var(--border)]" aria-hidden="true" />
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="更多视频工具：选择模型、提示词反推、片段截取、画面裁剪、替换视频、删除节点"
+                aria-expanded={videoMenu === "more"}
+                disabled={!!toolBusy}
+                onClick={() => {
+                  setVideoConfirmDelete(false);
+                  setVideoMenu(videoMenu === "more" ? null : "more");
+                }}
+                className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+              >
+                更多 ▾
+              </button>
+              {videoMenu === "more" ? (
+                <div
+                  role="menu"
+                  aria-label="更多视频工具菜单"
+                  className="absolute right-0 top-full z-40 mt-2 w-64 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-xl"
+                >
+                  <p className="px-2 pb-1 pt-1 text-[11px] leading-4 text-[var(--dim)]">
+                    模型（高清 / 去字幕用它生成）
+                  </p>
+                  {modelOptionsFor("video")
+                    .filter((m) => m !== "外部模型")
+                    .map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={nodeModelSelectValue === m}
+                        aria-label={`生成模型选 ${m}`}
+                        onClick={() => pickToolModel(m)}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                      >
+                        <span className="w-4 shrink-0 text-center">
+                          {nodeModelSelectValue === m ? "✓" : ""}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{m}</span>
+                      </button>
+                    ))}
+                  {nodeExtOptions.length > 0 ? (
+                    nodeExtOptions.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={
+                          nodeModelSelectValue === `external:${name}`
+                        }
+                        aria-label={`生成模型选 ${name}（外部模型通道）`}
+                        onClick={() => pickToolModel(`external:${name}`)}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                      >
+                        <span className="w-4 shrink-0 text-center">
+                          {nodeModelSelectValue === `external:${name}`
+                            ? "✓"
+                            : ""}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{name}</span>
+                      </button>
+                    ))
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={nodeModelSelectValue === "外部模型"}
+                      aria-label="生成模型选外部模型（未配置，去首页外部模型里填）"
+                      onClick={() => pickToolModel("外部模型")}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                    >
+                      <span className="w-4 shrink-0 text-center">
+                        {nodeModelSelectValue === "外部模型" ? "✓" : ""}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {extOptionLabel("")}
+                      </span>
+                    </button>
+                  )}
+                  <div className="mx-1 my-1.5 h-px bg-[var(--border)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="提示词反推：抽取这段视频的一帧画面写出生成提示词，落成右侧的文本节点"
+                    onClick={() => runVideoTool("reverse", { type: "reverse" })}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    {toolBusy === "reverse" ? "反推中…" : "提示词反推"}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-expanded={videoSection === "trim"}
+                    aria-label="片段截取：按起止秒数截取一段，落成右侧的新视频节点"
+                    onClick={() => {
+                      const next = videoSection === "trim" ? null : "trim";
+                      setVideoSection(next);
+                      if (next === "trim") probeVideoDuration();
+                    }}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    片段截取 {videoSection === "trim" ? "▴" : "▾"}
+                  </button>
+                  {videoSection === "trim" ? (
+                    <div className="px-2 pb-2 pt-1">
+                      <p className="text-[11px] leading-4 text-[var(--dim)]">
+                        {videoDuration != null
+                          ? `视频共 ${videoDuration.toFixed(1)} 秒，填要保留的起止秒数`
+                          : "填要保留的起止秒数（秒）"}
+                      </p>
+                      <div className="mt-1.5 flex items-center gap-1.5">
+                        <input
+                          {...FIELDS.jjProcessVideo.startSec}
+                          step={0.1}
+                          value={trimStart}
+                          onChange={(e) => setTrimStart(e.target.value)}
+                          aria-label="截取开始时间（秒）"
+                          className="w-full min-w-0 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[13px] text-[var(--text)] outline-none focus:border-[var(--text)]"
+                        />
+                        <span className="text-[var(--dim)]">–</span>
+                        <input
+                          {...FIELDS.jjProcessVideo.endSec}
+                          step={0.1}
+                          value={trimEnd}
+                          onChange={(e) => setTrimEnd(e.target.value)}
+                          aria-label="截取结束时间（秒）"
+                          className="w-full min-w-0 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[13px] text-[var(--text)] outline-none focus:border-[var(--text)]"
+                        />
+                        <span className="shrink-0 text-[12px] text-[var(--dim)]">
+                          秒
+                        </span>
+                      </div>
+                      {!trimValid && trimEnd !== "" ? (
+                        <p className="mt-1 text-[11px] leading-4 text-[var(--accent-2)]">
+                          结束时间要大于开始时间、且不超过视频时长
+                        </p>
+                      ) : null}
+                      <button
+                        type="button"
+                        aria-label="确认截取：按上面的起止秒数截取并落成右侧新节点"
+                        disabled={!trimValid}
+                        onClick={() =>
+                          runVideoTool("trim", {
+                            type: "trim",
+                            startSec: trimStartNum,
+                            endSec: trimEndNum,
+                          })
+                        }
+                        className="mt-2 w-full rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent-text)] disabled:opacity-40"
+                      >
+                        {toolBusy === "trim" ? "截取中…" : "截取到右侧新节点"}
+                      </button>
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-expanded={videoSection === "crop"}
+                    aria-label="画面裁剪：把画面裁成选定的画幅（中央取景），落成右侧的新视频节点"
+                    onClick={() =>
+                      setVideoSection(videoSection === "crop" ? null : "crop")
+                    }
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    画面裁剪 {videoSection === "crop" ? "▴" : "▾"}
+                  </button>
+                  {videoSection === "crop" ? (
+                    <div
+                      role="menu"
+                      aria-label="选择裁剪的目标画幅"
+                      className="px-1 pb-1"
+                    >
+                      {(
+                        [
+                          [16, 9],
+                          [9, 16],
+                          [1, 1],
+                          [4, 3],
+                          [3, 4],
+                        ] as const
+                      ).map(([rw, rh]) => (
+                        <button
+                          key={`${rw}:${rh}`}
+                          type="button"
+                          role="menuitem"
+                          aria-label={`裁剪为 ${rw} 比 ${rh} 画幅，落成右侧新节点`}
+                          onClick={() =>
+                            runVideoTool("crop", {
+                              type: "crop",
+                              ratioW: rw,
+                              ratioH: rh,
+                              label: `${rw}:${rh}`,
+                            })
+                          }
+                          className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                        >
+                          {toolBusy === "crop" ? "裁剪中…" : `裁成 ${rw}:${rh}`}
+                        </button>
+                      ))}
+                      <p className="px-2 pb-1 pt-0.5 text-[11px] leading-4 text-[var(--dim)]">
+                        取画面中央区域裁切，两边 / 上下多出的部分会被切掉
+                      </p>
+                    </div>
+                  ) : null}
+                  <div className="mx-1 my-1.5 h-px bg-[var(--border)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="替换视频：上传一段新视频换掉当前这段"
+                    onClick={() => {
+                      setVideoMenu(null);
+                      videoFileRef.current?.click();
+                    }}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                  >
+                    替换视频
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label={
+                      videoConfirmDelete
+                        ? "确认删除这个视频节点"
+                        : "删除这个视频节点"
+                    }
+                    onClick={() => {
+                      if (videoConfirmDelete) {
+                        setVideoMenu(null);
+                        setVideoConfirmDelete(false);
+                        onDelete();
+                      } else {
+                        setVideoConfirmDelete(true);
+                      }
+                    }}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[13px] text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
+                  >
+                    {videoConfirmDelete ? "确认删除这个节点？" : "删除节点"}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+          <input
+            ref={videoFileRef}
+            type="file"
+            accept="video/*"
+            className="hidden"
+            aria-label="选择要替换的视频文件"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) onUpload(f);
+              e.target.value = "";
+            }}
+          />
+        </div>
+      ) : null}
+      <div
+        className={`overflow-hidden rounded-[var(--radius)] bg-[var(--surface)] ${
+          selected
+            ? "border-2 border-[var(--text)]"
+            : "border border-[var(--border)]"
+        }`}
+      >
+        {/* title bar: drag handle */}
+        <div className="flex h-8 cursor-grab items-center gap-2 border-b border-[var(--border)] px-3 active:cursor-grabbing">
+          <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] leading-4 text-[var(--dim)]">
+            {KIND_LABEL[node.kind]}
+          </span>
+          {titleEditing ? (
+            <input
+              aria-label="节点名称（编辑中，Enter 或点别处保存，Esc 取消）"
+              value={titleDraft}
+              autoFocus
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+                if (e.key === "Escape") {
+                  setTitleDraft(node.title);
+                  setTitleEditing(false);
+                }
+              }}
+              onBlur={() => {
+                setTitleEditing(false);
+                if (titleDraft !== node.title) onSaveTitle(titleDraft);
+              }}
+              placeholder="给节点起个名字（@ 引用时用它）"
+              className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-1.5 py-0.5 text-[13px] font-medium text-[var(--text)] outline-none focus:border-[var(--text)]"
+            />
+          ) : (
+            <span
+              role="button"
+              tabIndex={0}
+              data-nodrag
+              aria-label={`节点名称：${node.title.trim() || "未命名"}（双击改名）`}
+              title="双击改名"
+              className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--text)]"
+              onDoubleClick={() => setTitleEditing(true)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") setTitleEditing(true);
+              }}
+            >
+              {node.title.trim() || `${KIND_LABEL[node.kind]}节点`}
+            </span>
+          )}
+          {generating ? (
+            <span className="text-[11px] text-[var(--dim)]">
+              生成中…
+              <GenElapsed startedAt={genStartedAt} className="ml-1" />
+            </span>
+          ) : node.status === "error" ? (
+            <span className="text-[11px] text-[var(--text)]">生成失败</span>
+          ) : null}
+        </div>
+
+        {/* media area */}
+        <div
+          className="relative w-full overflow-hidden bg-[var(--surface-alt)]"
+          style={{ height: node.h }}
+        >
+          {/* 图片生成进度百分比 (owner 2026-11-18): image nodes only,
+              while generating — same pill as the main canvas. */}
+          {node.kind === "image" && generating && (
+            <GenImagePct startedAt={genStartedAt} />
+          )}
+          {node.kind === "stage3d" && node.deskVideoUrl ? (
+            /* 主体导演台 (owner 2026-11-18): the desk exported a video
+               onto its own node — the face IS that video, with the
+               desk entry kept as a button under it. */
+            <div className="relative size-full bg-black">
+              <MediaVideo
+                url={node.deskVideoUrl}
+                controls
+                controlsList="nofullscreen"
+                playsInline
+                preload="metadata"
+                data-nodrag
+                className="size-full object-contain"
+                aria-label="导演台导出的预演视频（存在这个节点上）"
+              />
+              <JjVideoFsButton
+                src={node.deskVideoUrl}
+                label="导演台导出的预演视频：全屏播放"
+              />
+              <button
+                type="button"
+                aria-label="打开导演台：进入完整 3D 导演台（舞台、人物、机位、灯光、环境与时间轴）"
+                onClick={onExpandMedia}
+                className="absolute bottom-2 left-2 rounded-full border border-[var(--border)] bg-[var(--surface)]/90 px-3 py-1.5 text-xs text-[var(--text)] shadow"
+              >
+                打开导演台
+              </button>
+            </div>
+          ) : node.kind === "stage3d" && node.deskShotUrls.length > 0 ? (
+            /* Screenshots exported onto the node, no video yet: the
+               face shows the latest screenshot. */
+            <div className="relative size-full bg-black">
+              <MediaImg
+                url={node.deskShotUrls[node.deskShotUrls.length - 1] as string}
+                alt="导演台截图（存在这个节点上）"
+                draggable={false}
+                className="size-full object-cover"
+              />
+              <button
+                type="button"
+                aria-label="放大查看导演台截图：全屏看这张截图"
+                title="全屏看"
+                data-nodrag
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const url = node.deskShotUrls[node.deskShotUrls.length - 1];
+                  if (url)
+                    setDeskShotZoom({ url, index: node.deskShotUrls.length - 1 });
+                }}
+                className="absolute right-2 top-2 z-20 flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-sm leading-none text-white shadow"
+              >
+                ⤢
+              </button>
+              {deskShotZoomLayer}
+              <button
+                type="button"
+                aria-label="打开导演台：进入完整 3D 导演台（舞台、人物、机位、灯光、环境与时间轴）"
+                onClick={onExpandMedia}
+                className="absolute bottom-2 left-2 rounded-full border border-[var(--border)] bg-[var(--surface)]/90 px-3 py-1.5 text-xs text-[var(--text)] shadow"
+              >
+                打开导演台
+              </button>
+            </div>
+          ) : node.kind === "stage3d" ? (
+            /* The desk node's face (owner 2026-11-18, same as the
+               main canvas's desk nodes): an entry face — the FULL
+               director's desk opens from the button, full-screen. */
+            <div className="relative flex size-full flex-col items-center justify-center gap-2 bg-black px-4 text-center">
+              <p className="text-sm text-white/85">
+                在 3D 空间中设计角色、机位与镜头
+              </p>
+              <p className="max-w-full truncate text-xs text-white/55">
+                {deskSummary}
+              </p>
+              <button
+                type="button"
+                aria-label="打开导演台：进入完整 3D 导演台（舞台、人物、机位、灯光、环境与时间轴）"
+                onClick={onExpandMedia}
+                className="mt-1 rounded-full border border-[var(--border)] bg-[var(--surface)]/90 px-4 py-1.5 text-xs text-[var(--text)] shadow"
+              >
+                打开导演台
+              </button>
+            </div>
+          ) : node.kind === "image" ? (
+            node.mediaUrl ? (
+              <MediaImg
+                url={node.mediaUrl}
+                alt={node.title || "图片节点内容"}
+                draggable={false}
+                className="size-full object-cover"
+              />
+            ) : (
+              <div className="grid size-full place-items-center px-4 text-center">
+                <div>
+                  <p className="text-sm text-[var(--dim)]">
+                    还没有图片，写提示词点 ↑ 生成，或上传一张作主体
+                  </p>
+                  <input
+                    ref={mediaFileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    aria-label="选择要上传的图片"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUpload(f);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="上传图片到这个节点"
+                    disabled={uploading}
+                    onClick={() => mediaFileRef.current?.click()}
+                    className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] disabled:opacity-40"
+                  >
+                    {uploading ? "上传中…" : "上传图片"}
+                  </button>
+                </div>
+              </div>
+            )
+          ) : node.kind === "audio" ? (
+            node.mediaUrl ? (
+              <div className="grid size-full place-items-center px-4">
+                <div className="w-full">
+                  <MediaAudio
+                    url={node.mediaUrl}
+                    controls
+                    preload="metadata"
+                    data-nodrag
+                    className="w-full"
+                  />
+                  <p className="mt-2 text-center text-xs text-[var(--dim)]">
+                    连线或 @ 给其他节点当参考（以文字说明传入生成）
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="grid size-full place-items-center px-4 text-center">
+                <div>
+                  <p className="text-sm text-[var(--dim)]">
+                    还没有音频，在下面写要念的文本点生成配音，或上传一段
+                  </p>
+                  <input
+                    ref={mediaFileRef}
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    aria-label="选择要上传的音频"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUpload(f);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="上传音频到这个节点"
+                    disabled={uploading}
+                    onClick={() => mediaFileRef.current?.click()}
+                    className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] disabled:opacity-40"
+                  >
+                    {uploading ? "上传中…" : "上传音频"}
+                  </button>
+                </div>
+              </div>
+            )
+          ) : node.kind === "video" ? (
+            node.mediaUrl ? (
+              <>
+                <MediaVideo
+                  url={node.mediaUrl}
+                  controls
+                  controlsList="nofullscreen"
+                  /* Fullscreen is the canvas's own ⤢ button pinned
+                     to the video's top-right corner (JjVideoFsButton,
+                     below): the bar's own fullscreen button is
+                     removed (controlsList above) — it was locked in
+                     the app's frame and cannot be unlocked. */
+                  playsInline
+                  preload="metadata"
+                  data-nodrag
+                  className="size-full object-contain"
+                />
+                <JjVideoFsButton
+                  src={node.mediaUrl}
+                  label={`${nodeMentionName(node)}：全屏播放`}
+                />
+              </>
+            ) : (
+              <div className="grid size-full place-items-center px-4 text-center">
+                <div>
+                  {node.status === "error" && node.statusNote ? (
+                    <p className="text-sm leading-6 text-[var(--text)]">
+                      {node.statusNote}
+                    </p>
+                  ) : (
+                    <p className="text-sm text-[var(--dim)]">
+                      还没有视频，写提示词点 ↑ 生成，或上传一段
+                    </p>
+                  )}
+                  <input
+                    ref={mediaFileRef}
+                    type="file"
+                    accept="video/*"
+                    className="hidden"
+                    aria-label="选择要上传的视频"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUpload(f);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="上传视频到这个节点"
+                    disabled={uploading}
+                    onClick={() => mediaFileRef.current?.click()}
+                    className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] disabled:opacity-40"
+                  >
+                    {uploading ? "上传中…" : "上传视频"}
+                  </button>
+                </div>
+              </div>
+            )
+          ) : node.content.trim() ? (
+            <div className="size-full overflow-y-auto whitespace-pre-wrap px-3 py-2 text-sm leading-6 text-[var(--text)]">
+              {node.content}
+            </div>
+          ) : (
+            <div className="grid size-full place-items-center px-4 text-center text-sm text-[var(--dim)]">
+              还没有内容，写下创作要求点 ↑ 生成
+            </div>
+          )}
+          {generating ? (
+            <div className="absolute inset-0 grid place-items-center bg-[var(--surface)]/70">
+              <span className="animate-pulse text-sm text-[var(--text)]">
+                生成中…
+                <GenElapsed
+                  startedAt={genStartedAt}
+                  className="mt-1 block text-center text-xs text-[var(--dim)]"
+                />
+              </span>
+            </div>
+          ) : null}
+          {hasContent ? (
+            <div className="absolute right-2 top-2 z-10 flex gap-1.5">
+              <button
+                type="button"
+                aria-label={`下载${KIND_LABEL[node.kind]}内容`}
+                title="下载到本地"
+                disabled={downloading}
+                onClick={() => void handleDownload()}
+                className="rounded-full border border-[var(--border)] bg-[var(--surface)]/90 px-2.5 py-1 text-xs text-[var(--text)] shadow disabled:opacity-40"
+              >
+                {downloading ? "下载中…" : "↓ 下载"}
+              </button>
+              {node.kind !== "video" ? (
+                <button
+                  type="button"
+                  aria-label={`放大查看${KIND_LABEL[node.kind]}`}
+                  title="放大查看"
+                  onClick={onExpandMedia}
+                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)]/90 text-sm leading-none text-[var(--text)] shadow"
+                >
+                  ⤢
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        {/* editor panel, only when selected. Uploaded images and
+            uploaded videos never get it (owner 2026-11-24): their
+            node shows the media only, with the tool strip above it
+            instead — the panel's jobs live there （模型 in 更多，
+            删除/替换 in 更多）. */}
+        {selected && !isUploadedImage && !isUploadedVideo ? (
+          <div className="border-t border-[var(--border)] p-3">
+            <div className="mb-2 flex items-center gap-2">
+              <input
+                aria-label="节点标题"
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => {
+                  if (titleDraft !== node.title) onSaveTitle(titleDraft);
+                }}
+                placeholder="给节点起个名字（@ 引用时用它）"
+                className="min-w-0 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-sm text-[var(--text)] outline-none focus:border-[var(--text)]"
+              />
+              <button
+                type="button"
+                aria-label="确认改名"
+                disabled={titleDraft === node.title}
+                onClick={() => onSaveTitle(titleDraft)}
+                className="shrink-0 rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-[var(--accent-text)] disabled:opacity-40"
+              >
+                确认
+              </button>
+            </div>
+            {node.kind === "stage3d" ? (
+              /* A desk node has no prompt / model / generate — its
+                 panel just opens the full desk (everything is edited
+                 in there) or deletes the node. */
+              <div>
+                <p className="text-xs leading-5 text-[var(--dim)]">
+                  完整 3D
+                  导演台：舞台、人物、道具、机位、灯光、环境与时间轴都在导演台里摆，改动自动保存，每个导演台节点有自己独立的一套场景。连线或
+                  @ 这个节点，生成时会把摆好的站位、机位与镜头以文字说明传给生成。
+                </p>
+                <div className="mt-2 flex gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="打开导演台：进入完整 3D 导演台（舞台、人物、机位、灯光、环境与时间轴）"
+                    onClick={onExpandMedia}
+                    className="rounded-[var(--radius)] bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent-text)]"
+                  >
+                    打开导演台
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="删除这个导演台节点"
+                    onClick={onDelete}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-2.5 py-1.5 text-xs text-[var(--text)]"
+                  >
+                    删除节点
+                  </button>
+                </div>
+                {(node.deskVideoUrl || node.deskShotUrls.length > 0) && (
+                  <div className="mt-3 border-t border-[var(--border)] pt-2">
+                    <p className="text-[11px] leading-4 text-[var(--dim)]">
+                      导演台导出（就存在这个节点上：视频最多 1 个、截图最多 3 张；删掉不影响导演台，随时能再进导演台重新导出）
+                    </p>
+                    {node.deskVideoUrl && (
+                      <div className="mt-1.5">
+                        {/* 全屏看（与主画布同一条规矩，作者 2026-11-18
+                            报障导出视频不能放大看）：原生全屏钮已被
+                            controlsList 摘掉，补画布自己的
+                            JjVideoFsButton，手机上点一下也能放大。 */}
+                        <div className="relative">
+                          <MediaVideo
+                            url={node.deskVideoUrl}
+                            controls
+                            controlsList="nofullscreen"
+                            playsInline
+                            preload="metadata"
+                            data-nodrag
+                            className="h-32 w-full rounded-lg bg-black object-contain"
+                            aria-label="导演台导出的预演视频（存在这个节点上）"
+                          />
+                          <JjVideoFsButton
+                            src={node.deskVideoUrl}
+                            label="导演台导出的预演视频：全屏播放"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="删除这个导演台节点上的导出视频"
+                          onClick={() => onDeleteDeskExport?.("video")}
+                          className="mt-1 rounded-full border border-[var(--border)] px-2.5 py-1 text-[11px] text-[var(--dim)] transition-colors hover:text-[var(--text)]"
+                        >
+                          删除视频
+                        </button>
+                      </div>
+                    )}
+                    {node.deskShotUrls.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-2">
+                        {node.deskShotUrls.map((u, i) => (
+                          <div key={u} className="relative">
+                            {/* 点一下放大看（作者 2026-11-18：截图也要
+                                能放大/全屏看）：缩略图本身是按钮。 */}
+                            <button
+                              type="button"
+                              aria-label={`放大查看导演台截图 ${i + 1}`}
+                              title="点一下放大看"
+                              onClick={() => setDeskShotZoom({ url: u, index: i })}
+                              className="block cursor-zoom-in"
+                            >
+                              <MediaImg
+                                url={u}
+                                alt={`导演台截图 ${i + 1}（存在这个节点上）`}
+                                className="h-16 w-24 rounded-md object-cover"
+                                draggable={false}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`删除导演台截图 ${i + 1}`}
+                              onClick={() => onDeleteDeskExport?.("screenshot", i)}
+                              className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-[11px] text-white transition-colors hover:bg-black/85"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {deskShotZoomLayer}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+            <div className="mb-1 flex items-center justify-between">
+              <span className="text-xs text-[var(--dim)]">提示词</span>
+              <button
+                type="button"
+                aria-label="放大编辑提示词"
+                onClick={onExpandPrompt}
+                className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)]"
+              >
+                ⤢ 放大编辑
+              </button>
+            </div>
+            <PromptBox
+              node={node}
+              others={others}
+              allOthers={allOthers}
+              onSave={onSavePrompt}
+              onMention={onMention}
+              onDisconnect={onDisconnectNode}
+              onOpenNode={onOpenNode}
+            />
+            {node.kind === "text" ? (
+              <textarea
+                aria-label="文本正文"
+                value={contentDraft}
+                rows={3}
+                placeholder="正文（生成后会出现在这里，也可以直接编辑）"
+                onChange={(e) => setContentDraft(e.target.value)}
+                onBlur={() => {
+                  if (contentDraft !== node.content) onSaveContent(contentDraft);
+                }}
+                className="mt-2 w-full resize-none rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm leading-5 text-[var(--text)] outline-none focus:border-[var(--text)]"
+              />
+            ) : null}
+
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {node.kind === "image" ||
+              node.kind === "video" ||
+              node.kind === "audio" ? (
+                <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+                  模型
+                  <select
+                    aria-label="选择模型"
+                    value={nodeModelSelectValue}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === "外部模型") {
+                        onSaveSettings({
+                          ...settings,
+                          model: "外部模型",
+                          extModel: "",
+                        });
+                      } else if (v.startsWith("external:")) {
+                        onSaveSettings({
+                          ...settings,
+                          model: "外部模型",
+                          extModel: v.slice("external:".length),
+                        });
+                      } else {
+                        onSaveSettings({ ...settings, model: v });
+                      }
+                    }}
+                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-xs text-[var(--text)]"
+                  >
+                    {modelOptionsFor(node.kind)
+                      .filter((m) => m !== "外部模型")
+                      .map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    {nodeExtOptions.length > 0 ? (
+                      nodeExtOptions.map((name) => (
+                        <option key={name} value={`external:${name}`}>
+                          {name}
+                        </option>
+                      ))
+                    ) : (
+                      <option value="外部模型">{extOptionLabel("")}</option>
+                    )}
+                  </select>
+                </label>
+              ) : (
+                <span className="text-xs text-[var(--dim)]">
+                  {MODEL_LABEL[node.kind]}
+                </span>
+              )}
+              {node.kind === "audio" ? (
+                <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+                  音色
+                  <input
+                    aria-label="音色 voice_id（可不填）"
+                    value={voiceDraft}
+                    placeholder="voice_id，可不填"
+                    onChange={(e) => setVoiceDraft(e.target.value)}
+                    onBlur={() => {
+                      if (voiceDraft !== (settings["voice"] ?? "")) {
+                        onSaveSettings({
+                          ...settings,
+                          voice: voiceDraft.trim(),
+                        });
+                      }
+                    }}
+                    className="w-36 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-xs text-[var(--text)] outline-none"
+                  />
+                </label>
+              ) : null}
+              {node.kind === "image" || node.kind === "video" ? (
+                <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+                  画幅
+                  <select
+                    aria-label="画幅"
+                    value={settings["aspect"] ?? "16:9"}
+                    onChange={(e) =>
+                      onSaveSettings({ ...settings, aspect: e.target.value })
+                    }
+                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-xs text-[var(--text)]"
+                  >
+                    <option value="16:9">16:9</option>
+                    <option value="9:16">9:16</option>
+                    <option value="1:1">1:1</option>
+                    {node.kind === "image" ? (
+                      <option value="4:3">4:3</option>
+                    ) : null}
+                  </select>
+                </label>
+              ) : null}
+              {node.kind === "video" ? (
+                <span className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+                  时长
+                  <input
+                    type="range"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={durDraft}
+                    aria-label="视频时长滑杆（1 到 10 秒）"
+                    className="w-20 accent-[var(--accent)]"
+                    onChange={(e) => {
+                      const n = Number(e.target.value);
+                      setDurDraft(n);
+                      onSaveSettings({
+                        ...settings,
+                        duration: `${n}s`,
+                      });
+                    }}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={durDraft}
+                    aria-label="视频时长数字（秒，1 到 10）"
+                    className="w-12 rounded border border-[var(--border)] bg-[var(--surface)] px-1 py-1 text-center text-xs text-[var(--text)] outline-none"
+                    onChange={(e) => {
+                      const n = Math.min(
+                        10,
+                        Math.max(
+                          1,
+                          Math.floor(Number(e.target.value) || 5),
+                        ),
+                      );
+                      setDurDraft(n);
+                      onSaveSettings({ ...settings, duration: `${n}s` });
+                    }}
+                  />
+                  秒
+                </span>
+              ) : null}
+              {node.kind !== "text" ? (
+                <>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept={
+                      node.kind === "image"
+                        ? "image/*"
+                        : node.kind === "audio"
+                          ? "audio/*"
+                          : "video/*"
+                    }
+                    className="hidden"
+                    aria-label="上传文件"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUpload(f);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="上传文件到节点"
+                    disabled={uploading}
+                    onClick={() => fileRef.current?.click()}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-2.5 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+                  >
+                    {uploading ? "上传中…" : "上传"}
+                  </button>
+                </>
+              ) : null}
+              <span className="flex-1" />
+              {confirmDelete ? (
+                <>
+                  <button
+                    type="button"
+                    aria-label="确认删除节点"
+                    onClick={onDelete}
+                    className="rounded-[var(--radius)] bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent-text)]"
+                  >
+                    确认删除
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="取消删除节点"
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-2.5 py-1.5 text-xs text-[var(--text)]"
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  aria-label="删除节点"
+                  onClick={() => setConfirmDelete(true)}
+                  className="rounded-[var(--radius)] border border-[var(--border)] px-2.5 py-1.5 text-xs text-[var(--dim)]"
+                >
+                  删除
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label={`生成${KIND_LABEL[node.kind]}`}
+                disabled={generating}
+                onClick={onGenerate}
+                className="grid size-10 place-items-center rounded-full bg-[var(--accent)] text-lg leading-none text-[var(--accent-text)] disabled:opacity-40"
+              >
+                ↑
+              </button>
+            </div>
+
+            {node.kind !== "text" &&
+            node.kind !== "audio" &&
+            settings["model"] !== "外部模型" ? (
+              <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+                说明：连线或 @ 进来的主体参考，生成时以文字说明传入，并非把原图/原视频像素级喂给模型。
+              </p>
+            ) : null}
+            {node.kind === "audio" ? (
+              <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+                配音：
+                {extOptionLabel(nodeExtModel || extChoices.voice.primary)}
+                ：提示词框里写要念的文本，点 ↑ 生成，念好的音频落回本节点、可播放可下载；提示词留空时念连进来的文本节点正文。走首页「外部模型」里填的配音通道（lk888 的语音模型走 /media/generate 异步通道），接口没填好时生成会直接报错并写明缺什么。上传的音频照旧能连给其他节点当参考。
+              </p>
+            ) : null}
+            {node.kind === "image" && settings["model"] === "外部模型" ? (
+              <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+                {extOptionLabel(nodeExtModel || extChoices.image.primary)}：走首页「外部模型」里填的生图接口出图，用的就是下拉里选中的这个模型；连着的参考图会以像素传入，不只是文字说明。个别模型不收标准生图端点（如 lk888 的 tt-image 系列），点生成时会自动改走它自家的 /media/generate 异步通道，参考图照样以像素传入。接口没填好时生成会直接报错并写明缺什么。
+              </p>
+            ) : null}
+            {node.kind === "video" && settings["model"] === "外部模型" ? (
+              <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+                {extOptionLabel(nodeExtModel || extChoices.video.primary)}：走首页「外部模型」里填的生视频接口出片，用的就是下拉里选中的这个模型：点生成把任务提交到接口的 /media/generate 异步通道，成片好了自动落回节点（一般几分钟）。连着的图片参考会以像素传入（当首帧 / 参考图，按模型支持的模式）；连着的视频参考需要公网直链、传不了像素，只以文字说明传入。接口没填好时生成会直接报错并写明缺什么。
+                {settings["videoWidth"] && settings["videoHeight"]
+                  ? `最近一次成片实测分辨率 ${settings["videoWidth"]}×${settings["videoHeight"]}。`
+                  : ""}
+              </p>
+            ) : null}
+            {node.kind === "video" && settings["model"] !== "外部模型" ? (
+              <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+                视频默认约 720p：「高清」档只是加强提示词，不是真的提升分辨率。参考图只传文字描述、像素传不进视频模型；文字描述涉及身体、泳装等内容时，可能被平台内容过滤拒绝（平台限制）。
+                {settings["videoWidth"] && settings["videoHeight"]
+                  ? `最近一次成片实测分辨率 ${settings["videoWidth"]}×${settings["videoHeight"]}。`
+                  : ""}
+              </p>
+            ) : null}
+            {generating ? (
+              <p className="mt-2 text-xs text-[var(--dim)]">
+                正在生成，
+                <GenElapsed startedAt={genStartedAt} />
+                {node.kind === "audio"
+                  ? "（配音一般几十秒，超过 5 分钟会自动结束并可重新生成）"
+                  : settings["model"] === "外部模型"
+                    ? "（外部通道一般几分钟，超过 15 分钟会自动结束并可重新生成）"
+                    : "（视频一般约 2 分钟，超过 5 分钟会自动结束并可重新生成）"}
+              </p>
+            ) : null}
+            {node.genSeconds != null ? (
+              <p className="mt-2 text-xs text-[var(--dim)]">
+                生成用时 {node.genSeconds} 秒
+              </p>
+            ) : null}
+            {node.statusNote ? (
+              <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+                {node.statusNote}
+              </p>
+            ) : null}
+              </>
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      {/* connection ports: middle of the left and right sides */}
+      {(["left", "right"] as const).map((side) => (
+        <button
+          key={side}
+          type="button"
+          aria-label={`从 ${nodeLabel(node)} ${side === "left" ? "左侧" : "右侧"}拉出连线`}
+          title="按住拖到另一个节点上连线，或点一下再点目标节点"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onPortDown(e, side);
+          }}
+          className="absolute z-20 grid size-6 -translate-y-1/2 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-sm leading-none text-[var(--text)] shadow"
+          style={{
+            top: TITLE_H + node.h / 2,
+            ...(side === "left" ? { left: -13 } : { right: -13 }),
+          }}
+        >
+          +
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* -------------------------------- canvas -------------------------------- */
+
+type View = { x: number; y: number; k: number };
+
+type Gesture =
+  | { type: "pan"; startX: number; startY: number; viewX: number; viewY: number }
+  | {
+      type: "node";
+      id: number;
+      dx: number;
+      dy: number;
+      ox: number;
+      oy: number;
+      moved: boolean;
+    }
+  | { type: "edge"; fromId: number; side: "left" | "right"; sx: number; sy: number }
+  | { type: "marquee"; sx: number; sy: number }
+  | {
+      type: "pinch";
+      d0: number;
+      k0: number;
+      cx: number;
+      cy: number;
+      wx: number;
+      wy: number;
+    };
+
+const TITLE_H = 32;
+
+function anchorOut(n: NodeT): { x: number; y: number } {
+  return { x: n.x + n.w, y: n.y + TITLE_H + n.h / 2 };
+}
+function anchorIn(n: NodeT): { x: number; y: number } {
+  return { x: n.x, y: n.y + TITLE_H + n.h / 2 };
+}
+function edgePath(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+  bulge = 0,
+): string {
+  const dx = Math.max(48, Math.abs(b.x - a.x) / 2);
+  return `M ${a.x} ${a.y} C ${a.x + dx} ${a.y + bulge}, ${b.x - dx} ${b.y + bulge}, ${b.x} ${b.y}`;
+}
+
+/* One line per pair of nodes (owner 2026-11-16, superseding the
+ * both-ways bow-apart geometry from earlier the same day): a pair
+ * carries exactly one line, in the direction it was first drawn —
+ * jjCreateEdge returns the existing line for any repeat or reverse
+ * attempt, and migration 0034 removed the second lines older pairs
+ * had accumulated. Lines therefore never need a pair bulge: every
+ * edgePath call takes the default 0. */
+
+/* ------------------------------------------------------------------
+ * 第一批开源借鉴升级（2026-12-31 使用者要求「去学习 github 的开源
+ * 的来更新九尾空间」）：只借鉴设计、自研实现，不复制任何第三方
+ * 代码，不新增依赖，不换画布引擎。
+ * ① 命令面板+节点搜索跳转（借鉴 Excalidraw MIT 的 Ctrl+K 设计）
+ * ② 小地图+全图适配（借鉴 xyflow MIT 的 MiniMap 设计；全图适配
+ *    原有 fitView 已有，这里只补小地图）
+ * ③ 选中节点浮动工具条（借鉴 xyflow NodeToolbar、Iris MIT 的拆
+ *    网格、BeatDesign Apache-2.0 的尾帧续接设计；上传图片原有
+ *    宫格切图不重复，浮动条补生成图片拆网格与视频截帧/尾帧）
+ * ④ 分镜表视图+导出 CSV/Markdown（借鉴 DramaCanvas MIT、
+ *    Storyboarder 的分镜表设计）
+ * ⑤ 生成前体检（借鉴 LocalMiniDrama MIT、ViMax MIT 的生成前
+ *    检查设计，纯前端规则）
+ * ------------------------------------------------------------------ */
+
+const KIND_DOT: Record<Kind, string> = {
+  text: "#94a3b8",
+  image: "#5ea9b8",
+  video: "#b06a86",
+  audio: "#d9a441",
+  stage3d: "#8b7fd4",
+};
+
+function collapseSummary(s: string, max = 140): string {
+  const flat = s.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+function downloadTextFile(filename: string, text: string, mime: string) {
+  const blob = new Blob([text], { type: `${mime};charset=utf-8` });
+  const url = URL.createObjectURL(blob);
+  triggerDownload(url, filename);
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+interface StoryRow {
+  node: NodeT;
+  index: number;
+  summary: string;
+}
+
+/* 分镜表顺序：先按连线拓扑（上游在前、下游在后），同层再按
+ * 画布位置从上到下、从左到右；成环的节点按位置补在后面，
+ * 一个不丢。只列图片 / 视频 / 文本 / 音频四类分镜节点。 */
+function storyboardRows(nodes: NodeT[], edges: EdgeT[]): StoryRow[] {
+  const rows = nodes.filter((n) => n.kind !== "stage3d");
+  const ids = new Set(rows.map((n) => n.id));
+  const indeg = new Map<number, number>(rows.map((n) => [n.id, 0]));
+  const next = new Map<number, number[]>();
+  for (const e of edges) {
+    if (!ids.has(e.fromNodeId) || !ids.has(e.toNodeId)) continue;
+    if (e.fromNodeId === e.toNodeId) continue;
+    indeg.set(e.toNodeId, (indeg.get(e.toNodeId) ?? 0) + 1);
+    const list = next.get(e.fromNodeId) ?? [];
+    list.push(e.toNodeId);
+    next.set(e.fromNodeId, list);
+  }
+  const byPos = (a: NodeT, b: NodeT) =>
+    a.y - b.y || a.x - b.x || a.id - b.id;
+  const byId = new Map(rows.map((n) => [n.id, n]));
+  const ready = rows.filter((n) => (indeg.get(n.id) ?? 0) === 0).sort(byPos);
+  const ordered: NodeT[] = [];
+  const seen = new Set<number>();
+  while (ready.length > 0) {
+    const n = ready.shift();
+    if (!n || seen.has(n.id)) continue;
+    seen.add(n.id);
+    ordered.push(n);
+    for (const toId of next.get(n.id) ?? []) {
+      const d = (indeg.get(toId) ?? 0) - 1;
+      indeg.set(toId, d);
+      const to = byId.get(toId);
+      if (d <= 0 && to && !seen.has(to.id)) {
+        ready.push(to);
+        ready.sort(byPos);
+      }
+    }
+  }
+  for (const n of [...rows].sort(byPos)) {
+    if (!seen.has(n.id)) ordered.push(n);
+  }
+  return ordered.map((node, i) => ({
+    node,
+    index: i + 1,
+    summary: collapseSummary(node.prompt.trim() || node.content),
+  }));
+}
+
+function storyStatusLabel(n: NodeT): string {
+  if (n.mediaUrl && n.status !== "generating" && n.status !== "error")
+    return "已完成";
+  return NODE_STATUS_LABEL[n.status] ?? n.status;
+}
+
+function exportStoryboard(
+  rows: StoryRow[],
+  projectName: string,
+  format: "csv" | "md",
+) {
+  const base = safeFileBase(projectName, "九尾项目");
+  if (format === "csv") {
+    const cell = (s: string) => `"${s.replace(/"/g, '""')}"`;
+    const lines = [
+      ["序号", "类型", "标题", "提示词/台词摘要", "状态"].map(cell).join(","),
+      ...rows.map((r) =>
+        [
+          String(r.index),
+          KIND_LABEL[r.node.kind],
+          nodeLabel(r.node),
+          r.summary,
+          storyStatusLabel(r.node),
+        ]
+          .map(cell)
+          .join(","),
+      ),
+    ];
+    downloadTextFile(
+      `${base}-分镜表.csv`,
+      `﻿${lines.join("\r\n")}`,
+      "text/csv",
+    );
+  } else {
+    const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\n/g, " ");
+    const lines = [
+      `# ${projectName || "九尾项目"} · 分镜表`,
+      "",
+      "| 序号 | 类型 | 标题 | 提示词/台词摘要 | 状态 |",
+      "| --- | --- | --- | --- | --- |",
+      ...rows.map(
+        (r) =>
+          `| ${r.index} | ${KIND_LABEL[r.node.kind]} | ${cell(nodeLabel(r.node))} | ${cell(r.summary)} | ${storyStatusLabel(r.node)} |`,
+      ),
+      "",
+    ];
+    downloadTextFile(`${base}-分镜表.md`, lines.join("\n"), "text/markdown");
+  }
+}
+
+interface PreflightIssue {
+  nodeId: number;
+  level: "error" | "warn";
+  text: string;
+}
+
+type ExtChannelState = {
+  channel: ExtChannelKey;
+  baseUrl: string;
+  model: string;
+  models: string[];
+  hasKey: boolean;
+};
+
+/* 生成前体检：纯前端规则，逐条定位到节点。外部通道状态取自
+ * jjGetApiSettings 的只读回传（地址 / 模型名 / 有没有 Key），
+ * 不读 Key 本身。 */
+function preflightIssues(
+  nodes: NodeT[],
+  edges: EdgeT[],
+  channels: ExtChannelState[] | undefined,
+): PreflightIssue[] {
+  const issues: PreflightIssue[] = [];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const incoming = new Map<number, NodeT[]>();
+  const linked = new Map<number, NodeT[]>();
+  for (const e of edges) {
+    const from = byId.get(e.fromNodeId);
+    const to = byId.get(e.toNodeId);
+    if (!from || !to) {
+      const alive = from ?? to;
+      if (alive)
+        issues.push({
+          nodeId: alive.id,
+          level: "error",
+          text: `「${nodeLabel(alive)}」有一条连线指向已不存在的节点，建议删掉这条线`,
+        });
+      continue;
+    }
+    incoming.set(to.id, [...(incoming.get(to.id) ?? []), from]);
+    linked.set(from.id, [...(linked.get(from.id) ?? []), to]);
+    linked.set(to.id, [...(linked.get(to.id) ?? []), from]);
+  }
+  const channelReady = (ch: ExtChannelKey): boolean | null => {
+    if (!channels) return null;
+    const info = channels.find((c) => c.channel === ch);
+    if (!info) return false;
+    return Boolean(
+      info.baseUrl.trim() &&
+        info.hasKey &&
+        (info.model.trim() || info.models.length > 0),
+    );
+  };
+  const allNames = nodes.flatMap((n) => mentionNamesOf(n));
+  for (const n of nodes) {
+    const label = nodeLabel(n);
+    const ins = incoming.get(n.id) ?? [];
+    /* 缺提示词：还没出结果的图片/视频节点，提示词为空且没有连
+     * 进来的文本节点供它参考，点生成只会失败或出空图。已上传/
+     * 已生成的节点不查。 */
+    if (
+      (n.kind === "image" || n.kind === "video") &&
+      !n.mediaUrl &&
+      n.status !== "generating" &&
+      !n.prompt.trim() &&
+      !ins.some((m) => m.kind === "text" && (m.content.trim() || m.prompt.trim()))
+    ) {
+      issues.push({
+        nodeId: n.id,
+        level: "error",
+        text: `「${label}」缺提示词：写清画面内容，或连一个文本节点进来再生成`,
+      });
+    }
+    if (
+      n.kind === "audio" &&
+      !n.mediaUrl &&
+      !n.prompt.trim() &&
+      !ins.some((m) => m.kind === "text" && m.content.trim())
+    ) {
+      issues.push({
+        nodeId: n.id,
+        level: "error",
+        text: `「${label}」没有要念的文本：在提示词里写台词，或连一个文本节点进来`,
+      });
+    }
+    /* @ 引用了不存在/已删除的节点：提示词里每个 @ 后面都应是
+     * 某个现存节点的 @ 名字开头，对不上就是断引用。 */
+    if (n.prompt.includes("@")) {
+      const seenBad = new Set<string>();
+      for (const m of n.prompt.matchAll(/@([^\s@，。；：、,.!?！？;:]{1,40})/g)) {
+        const token = m[1] ?? "";
+        if (!token || seenBad.has(token)) continue;
+        const ok = allNames.some(
+          (name) => token.startsWith(name) || name.startsWith(token),
+        );
+        if (!ok) {
+          seenBad.add(token);
+          issues.push({
+            nodeId: n.id,
+            level: "error",
+            text: `「${label}」的提示词引用了不存在或已删除的节点「@${token}」，生成时这份参考会落空`,
+          });
+        }
+      }
+    }
+    /* 参考图过多：连进来的图片超过 5 张，多数模型吃不下。 */
+    const refImgs = ins.filter((m) => m.kind === "image" && m.mediaUrl);
+    if (refImgs.length > 5) {
+      issues.push({
+        nodeId: n.id,
+        level: "warn",
+        text: `「${label}」连了 ${refImgs.length} 张参考图，超过 5 张多数模型用不全，建议只留最关键的几张`,
+      });
+    }
+    /* 台词过长：音频节点自己的台词、与音频节点相连的文本（要念
+     * 的稿子），按约 4 字/秒估算超过 15 秒（60 字）提示拆分。
+     * 只连视频的分镜/提示词文本不算台词，不查，免得误报。 */
+    const dialogueText =
+      n.kind === "audio"
+        ? n.prompt
+        : n.kind === "text" &&
+            (linked.get(n.id) ?? []).some((m) => m.kind === "audio")
+          ? n.content.trim() || n.prompt
+          : "";
+    const chars = dialogueText.replace(/\s/g, "").length;
+    if (chars > 60) {
+      issues.push({
+        nodeId: n.id,
+        level: "warn",
+        text: `「${label}」台词约 ${chars} 字，按约 4 字/秒估算约 ${Math.round(chars / 4)} 秒，超过 15 秒建议拆成几段分别配音/生成`,
+      });
+    }
+    if (n.status === "error") {
+      issues.push({
+        nodeId: n.id,
+        level: "error",
+        text: `「${label}」是失败状态未处理${n.statusNote ? `：${collapseSummary(n.statusNote, 80)}` : ""}`,
+      });
+    }
+    /* 外部通道未配置却有节点依赖它。 */
+    const settings = parseSettings(n);
+    if (
+      (n.kind === "image" || n.kind === "video") &&
+      settings["model"] === "外部模型"
+    ) {
+      const ch: ExtChannelKey = n.kind === "image" ? "image" : "video";
+      if (channelReady(ch) === false) {
+        issues.push({
+          nodeId: n.id,
+          level: "error",
+          text: `「${label}」选了外部${n.kind === "image" ? "生图" : "生视频"}模型，但外部${n.kind === "image" ? "生图" : "生视频"}通道还没配置好（地址 / Key / 模型名），去首页「外部模型」填好再生成`,
+        });
+      }
+    }
+    if (n.kind === "audio" && !n.mediaUrl && channelReady("voice") === false) {
+      issues.push({
+        nodeId: n.id,
+        level: "error",
+        text: `「${label}」要生成配音，但外部配音通道还没配置好（地址 / Key / 模型名），去首页「外部模型」填好再生成`,
+      });
+    }
+  }
+  return issues;
+}
+
+/* 小地图：节点分布 + 当前视口框，点击/拖动把视口中心移到
+ * 点到的世界坐标。纯 SVG 自研，不引 xyflow。 */
+
+/* ============ 第二批升级（2026-12-31）：Take 定版 / 角色锁定包 /
+   批量队列+成本预估。借鉴 BeatDesign Takes、InvokeAI 快照与队列、
+   OpenStudio Subject Lock、Toonflow 角色资产、ArcReel 成本台账的
+   设计，自研实现。 ============ */
+
+type PackT = ApiResponse<typeof api, "jjListCharacterPacks">["packs"][number];
+type EstimateT = ApiResponse<typeof api, "jjEstimateBatch">;
+
+const PACK_REF_LABEL: Record<string, string> = {
+  face: "人脸",
+  subject: "主体",
+  style: "风格",
+};
+const PACK_STRENGTH_LABEL: Record<string, string> = {
+  weak: "弱",
+  medium: "中",
+  strong: "强",
+};
+const BATCH_STATUS_LABEL: Record<string, string> = {
+  queued: "排队",
+  running: "运行",
+  done: "完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+/* Take 条：选中媒体节点时浮在工具条下方，逐版缩略图可切换查看
+   （点击即设为定版并同步主显示）、定版有明显标记、非当前版可删。 */
+function TakeStrip({
+  node,
+  onChanged,
+}: {
+  node: NodeT;
+  onChanged: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const takes = useQuery({
+    queryKey: ["jj-takes", node.id],
+    queryFn: () => api.jjListTakes({ nodeId: node.id }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["jj-takes", node.id] });
+    onChanged();
+  };
+  const setFinal = useMutation({
+    mutationFn: (takeId: number) =>
+      api.jjSetFinalTake({ nodeId: node.id, takeId }),
+    onSuccess: refresh,
+  });
+  const remove = useMutation({
+    mutationFn: (takeId: number) => api.jjDeleteTake({ takeId }),
+    onSuccess: refresh,
+  });
+  const list = takes.data?.takes ?? [];
+  if (list.length === 0) return null;
+  return (
+    <div
+      aria-label={`节点 ${nodeLabel(node)} 的 Take 版本条`}
+      className="mt-1.5 flex max-w-[92vw] items-center gap-1.5 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 shadow-xl"
+    >
+      <span className="shrink-0 text-[11px] text-[var(--dim)]">
+        Take（点一版设为定版）
+      </span>
+      {list.map((t, i) => (
+        <span key={t.id} className="relative shrink-0">
+          <button
+            type="button"
+            aria-label={`把 Take ${i + 1} 设为定版${t.model ? `（${t.model}）` : ""}${t.isFinal ? "，当前定版" : ""}`}
+            aria-pressed={t.isFinal}
+            disabled={setFinal.isPending}
+            onClick={() => setFinal.mutate(t.id)}
+            className={`block overflow-hidden rounded border-2 ${
+              t.isFinal
+                ? "border-[var(--accent)]"
+                : t.isCurrent
+                  ? "border-[var(--text)]"
+                  : "border-[var(--border)]"
+            } disabled:opacity-40`}
+            title={`${t.model || "模型未记录"} · ${new Date(t.createdAt).toLocaleString()}`}
+          >
+            {node.kind === "image" && t.mediaUrl ? (
+              <MediaImg
+                url={t.mediaUrl}
+                alt={`Take ${i + 1} 缩略图`}
+                className="h-10 w-14 object-cover"
+              />
+            ) : node.kind === "video" && t.mediaUrl ? (
+              <MediaVideo
+                url={t.mediaUrl}
+                muted
+                playsInline
+                preload="metadata"
+                aria-label={`Take ${i + 1} 缩略图`}
+                className="h-10 w-14 object-cover"
+              />
+            ) : (
+              <span className="grid h-10 w-14 place-items-center bg-[var(--surface-alt)] text-[11px] text-[var(--text)]">
+                {node.kind === "audio" ? "♪" : ""} T{i + 1}
+              </span>
+            )}
+          </button>
+          <span className="pointer-events-none absolute bottom-0 left-0 rounded-tr bg-black/65 px-1 text-[10px] leading-4 text-white">
+            {i + 1}
+            {t.isFinal ? " 定版" : t.isCurrent ? " 当前" : ""}
+          </span>
+          {!t.isCurrent ? (
+            <button
+              type="button"
+              aria-label={`删除 Take ${i + 1}`}
+              disabled={remove.isPending}
+              onClick={() => remove.mutate(t.id)}
+              className="absolute -right-1.5 -top-1.5 grid size-5 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[10px] text-[var(--dim)] disabled:opacity-40"
+            >
+              ✕
+            </button>
+          ) : null}
+        </span>
+      ))}
+      {setFinal.isError || remove.isError ? (
+        <span className="shrink-0 text-[11px] text-red-200">
+          {(setFinal.error ?? remove.error) instanceof Error
+            ? ((setFinal.error ?? remove.error) as Error).message
+            : "操作失败"}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+const PACK_LAYERS: { key: string; label: string; placeholder: string }[] = [
+  { key: "face", label: "面部轮廓", placeholder: "如：鹅蛋脸、下颌线柔和" },
+  { key: "hair", label: "发型发色", placeholder: "如：黑色高马尾、碎发刘海" },
+  { key: "features", label: "五官", placeholder: "如：剑眉、丹凤眼、左眉尾小痣" },
+  { key: "body", label: "体型", placeholder: "如：身高约175、清瘦挺拔" },
+  { key: "outfit", label: "服装主色", placeholder: "如：深青长衫、腰间赭红布带" },
+  { key: "signature", label: "标志物与气质", placeholder: "如：右手虎口旧茧、沉静克制" },
+];
+
+/* 角色锁定包库：空间级跨项目复用。新建/编辑 6 层锁词、负面词、
+   参考类型与强度；参考图可上传或从本项目图片节点选取；插入画布
+   后连线或 @ 角色名即可在生成时自动注入。 */
+function CharacterPackPanel({
+  nodes,
+  onInsert,
+  onClose,
+}: {
+  nodes: NodeT[];
+  onInsert: (pack: PackT) => void;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const packs = useQuery({
+    queryKey: ["jj-packs"],
+    queryFn: () => api.jjListCharacterPacks({}),
+  });
+  const [editing, setEditing] = useState<PackT | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [note, setNote] = useState("");
+  const refresh = () =>
+    void queryClient.invalidateQueries({ queryKey: ["jj-packs"] });
+  const startEdit = (pack: PackT | null) => {
+    setEditing(pack);
+    setCreating(pack === null);
+    setForm(
+      pack
+        ? {
+            name: pack.name,
+            refType: pack.refType,
+            lockStrength: pack.lockStrength,
+            face: pack.face,
+            hair: pack.hair,
+            features: pack.features,
+            body: pack.body,
+            outfit: pack.outfit,
+            signature: pack.signature,
+            negative: pack.negative,
+          }
+        : { name: "", refType: "subject", lockStrength: "medium" },
+    );
+    setNote("");
+  };
+  const save = useMutation({
+    mutationFn: () =>
+      api.jjSaveCharacterPack({
+        ...(editing ? { id: editing.id } : {}),
+        name: (form["name"] ?? "").trim(),
+        refType: (form["refType"] ?? "subject") as PackT["refType"],
+        lockStrength: (form["lockStrength"] ??
+          "medium") as PackT["lockStrength"],
+        face: form["face"] ?? "",
+        hair: form["hair"] ?? "",
+        features: form["features"] ?? "",
+        body: form["body"] ?? "",
+        outfit: form["outfit"] ?? "",
+        signature: form["signature"] ?? "",
+        negative: form["negative"] ?? "",
+      }),
+    onSuccess: (res) => {
+      refresh();
+      setNote("已保存。给它加参考图，或直接插入画布使用。");
+      if (!editing) {
+        setCreating(false);
+        const found = packs.data?.packs.find((x) => x.id === res.id);
+        if (found) setEditing(found);
+      }
+    },
+    onError: (e) =>
+      setNote(`保存失败：${e instanceof Error ? e.message : String(e)}`),
+  });
+  const removePack = useMutation({
+    mutationFn: (id: number) => api.jjDeleteCharacterPack({ id }),
+    onSuccess: () => {
+      refresh();
+      setEditing(null);
+      setCreating(false);
+      setNote("角色包已删除，已生成的结果不受影响。");
+    },
+  });
+  const uploadImage = async (pack: PackT, file: File) => {
+    try {
+      const dataBase64 = await blobToBase64(file);
+      await api.jjUploadPackImage({
+        packId: pack.id,
+        dataBase64,
+        mimeType: file.type,
+      });
+      refresh();
+      setNote("参考图已加入。");
+    } catch (e) {
+      setNote(`加图失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  const inputCls =
+    "w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]";
+  const imageNodes = nodes.filter((n) => n.kind === "image" && n.mediaUrl);
+  const current =
+    editing && packs.data
+      ? (packs.data.packs.find((x) => x.id === editing.id) ?? editing)
+      : editing;
+  return (
+    <div
+      className="fixed inset-0 z-[70] grid place-items-center bg-black/50 px-3 py-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="角色锁定包库"
+        className="flex max-h-[92dvh] w-full max-w-3xl flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+          <h2 className="min-w-0 flex-1 text-sm font-semibold text-[var(--text)]">
+            角色锁定包（跨项目复用）
+          </h2>
+          <button
+            type="button"
+            aria-label="新建角色包"
+            onClick={() => startEdit(null)}
+            className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-text)]"
+          >
+            新建角色包
+          </button>
+          <button
+            type="button"
+            aria-label="关闭角色锁定包库"
+            onClick={onClose}
+            className="rounded-[var(--radius)] px-2 py-1.5 text-xs text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            ✕
+          </button>
+        </div>
+        <p className="px-4 pt-2 text-[11px] leading-5 text-[var(--dim)]">
+          把角色包插入画布后，连线到图片/视频生成节点，或在提示词里
+          @角色名，生成时自动注入锁词与参考图（外部通道以像素带入，
+          内置通道进参考清单），并在节点说明里记录用了哪个角色包。
+        </p>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+          {packs.isPending ? (
+            <p className="text-sm text-[var(--dim)]">加载中…</p>
+          ) : (packs.data?.packs.length ?? 0) === 0 && !creating ? (
+            <p className="text-sm leading-6 text-[var(--dim)]">
+              还没有角色包。点「新建角色包」，填名称和 6
+              层外观锁词，再加几张参考图，之后每个项目都能复用同一张脸。
+            </p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {(packs.data?.packs ?? []).map((pack) => (
+                <div
+                  key={pack.id}
+                  className="flex flex-wrap items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2"
+                >
+                  <span className="flex -space-x-2">
+                    {pack.images.slice(0, 3).map((im) =>
+                      im.url ? (
+                        <MediaImg
+                          key={im.blobKey}
+                          url={im.url}
+                          alt={`角色 ${pack.name} 参考图`}
+                          className="size-10 rounded-full border border-[var(--border)] object-cover"
+                        />
+                      ) : null,
+                    )}
+                    {pack.images.length === 0 ? (
+                      <span className="grid size-10 place-items-center rounded-full bg-[var(--surface-alt)] text-xs text-[var(--dim)]">
+                        无图
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium text-[var(--text)]">
+                      {pack.name}
+                    </span>
+                    <span className="block text-xs text-[var(--dim)]">
+                      {PACK_REF_LABEL[pack.refType]}参考 · 锁定
+                      {PACK_STRENGTH_LABEL[pack.lockStrength]} ·{" "}
+                      {pack.images.length} 张参考图
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`把角色包 ${pack.name} 插入画布`}
+                    onClick={() => onInsert(pack)}
+                    className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-text)]"
+                  >
+                    插入画布
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`编辑角色包 ${pack.name}`}
+                    onClick={() => startEdit(pack)}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                  >
+                    编辑
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {creating || editing ? (
+            <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] px-3 py-3">
+              <h3 className="text-sm font-semibold text-[var(--text)]">
+                {editing ? `编辑「${editing.name}」` : "新建角色包"}
+              </h3>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">
+                    角色名（@引用用这个名字）
+                  </span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.name}
+                    aria-label="角色包名称"
+                    value={form["name"] ?? ""}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, name: e.target.value }))
+                    }
+                    placeholder="如：沈砺"
+                    className={inputCls}
+                  />
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block">
+                    <span className="mb-1 block text-xs text-[var(--dim)]">
+                      参考类型
+                    </span>
+                    <select
+                      aria-label="角色包参考类型"
+                      value={form["refType"] ?? "subject"}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, refType: e.target.value }))
+                      }
+                      className={inputCls}
+                    >
+                      <option value="face">人脸</option>
+                      <option value="subject">主体</option>
+                      <option value="style">风格</option>
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs text-[var(--dim)]">
+                      锁定强度
+                    </span>
+                    <select
+                      aria-label="角色包锁定强度"
+                      value={form["lockStrength"] ?? "medium"}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          lockStrength: e.target.value,
+                        }))
+                      }
+                      className={inputCls}
+                    >
+                      <option value="weak">弱（只带标志物/服装）</option>
+                      <option value="medium">中（6 层全带）</option>
+                      <option value="strong">强（6 层+负面词加重）</option>
+                    </select>
+                  </label>
+                </div>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">面部轮廓</span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.face}
+                    aria-label="角色包面部轮廓锁词"
+                    value={form["face"] ?? ""}
+                    onChange={(e) => setForm((f) => ({ ...f, face: e.target.value }))}
+                    placeholder="如：鹅蛋脸、下颌线柔和"
+                    className={inputCls}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">发型发色</span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.hair}
+                    aria-label="角色包发型发色锁词"
+                    value={form["hair"] ?? ""}
+                    onChange={(e) => setForm((f) => ({ ...f, hair: e.target.value }))}
+                    placeholder="如：黑色高马尾、碎发刘海"
+                    className={inputCls}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">五官</span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.features}
+                    aria-label="角色包五官锁词"
+                    value={form["features"] ?? ""}
+                    onChange={(e) => setForm((f) => ({ ...f, features: e.target.value }))}
+                    placeholder="如：剑眉、丹凤眼、左眉尾小痣"
+                    className={inputCls}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">体型</span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.body}
+                    aria-label="角色包体型锁词"
+                    value={form["body"] ?? ""}
+                    onChange={(e) => setForm((f) => ({ ...f, body: e.target.value }))}
+                    placeholder="如：身高约175、清瘦挺拔"
+                    className={inputCls}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">服装主色</span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.outfit}
+                    aria-label="角色包服装主色锁词"
+                    value={form["outfit"] ?? ""}
+                    onChange={(e) => setForm((f) => ({ ...f, outfit: e.target.value }))}
+                    placeholder="如：深青长衫、腰间赭红布带"
+                    className={inputCls}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">标志物与气质</span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.signature}
+                    aria-label="角色包标志物与气质锁词"
+                    value={form["signature"] ?? ""}
+                    onChange={(e) => setForm((f) => ({ ...f, signature: e.target.value }))}
+                    placeholder="如：右手虎口旧茧、沉静克制"
+                    className={inputCls}
+                  />
+                </label>
+                <label className="block sm:col-span-2">
+                  <span className="mb-1 block text-xs text-[var(--dim)]">
+                    负面词（不要出现什么）
+                  </span>
+                  <input
+                    {...FIELDS.jjSaveCharacterPack.negative}
+                    aria-label="角色包负面词"
+                    value={form["negative"] ?? ""}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, negative: e.target.value }))
+                    }
+                    placeholder="如：不要换发型、不要多手指、不要现代服饰"
+                    className={inputCls}
+                  />
+                </label>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  aria-label="保存角色包"
+                  disabled={save.isPending || !(form["name"] ?? "").trim()}
+                  onClick={() => save.mutate()}
+                  className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-text)] disabled:opacity-40"
+                >
+                  保存角色包
+                </button>
+                {editing ? (
+                  <button
+                    type="button"
+                    aria-label={`删除角色包 ${editing.name}`}
+                    disabled={removePack.isPending}
+                    onClick={() => removePack.mutate(editing.id)}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 text-xs text-[var(--dim)] disabled:opacity-40"
+                  >
+                    删除角色包
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label="取消编辑角色包"
+                  onClick={() => {
+                    setEditing(null);
+                    setCreating(false);
+                  }}
+                  className="rounded-[var(--radius)] px-3 py-2 text-xs text-[var(--dim)]"
+                >
+                  取消
+                </button>
+              </div>
+              {current ? (
+                <div className="mt-3 border-t border-[var(--border)] pt-3">
+                  <span className="text-xs text-[var(--dim)]">
+                    参考图组（{current.images.length}/8）：上传，或从本项目
+                    图片节点选取
+                  </span>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {current.images.map((im) => (
+                      <span key={im.blobKey} className="relative">
+                        {im.url ? (
+                          <MediaImg
+                            url={im.url}
+                            alt={`角色 ${current.name} 参考图`}
+                            className="h-16 w-16 rounded object-cover"
+                          />
+                        ) : null}
+                        <button
+                          type="button"
+                          aria-label="移除这张角色参考图"
+                          onClick={() =>
+                            void api
+                              .jjRemovePackImage({
+                                packId: current.id,
+                                blobKey: im.blobKey,
+                              })
+                              .then(refresh)
+                          }
+                          className="absolute -right-1.5 -top-1.5 grid size-5 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[10px] text-[var(--dim)]"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    ))}
+                    <label className="grid h-16 w-16 cursor-pointer place-items-center rounded border border-dashed border-[var(--border)] text-xs text-[var(--dim)]">
+                      上传图片
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg"
+                        aria-label="上传角色参考图"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void uploadImage(current, f);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {imageNodes.length > 0 ? (
+                    <div className="mt-2">
+                      <span className="text-xs text-[var(--dim)]">
+                        从本项目图片节点选取：
+                      </span>
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        {imageNodes.slice(0, 24).map((n) => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            aria-label={`把图片节点 ${nodeLabel(n)} 加入角色包参考图`}
+                            onClick={() =>
+                              void api
+                                .jjAddPackImageFromNode({
+                                  packId: current.id,
+                                  nodeId: n.id,
+                                })
+                                .then(() => {
+                                  refresh();
+                                  setNote("参考图已加入。");
+                                })
+                                .catch((e: unknown) =>
+                                  setNote(
+                                    `加图失败：${e instanceof Error ? e.message : String(e)}`,
+                                  ),
+                                )
+                            }
+                            className="overflow-hidden rounded border border-[var(--border)]"
+                            title={nodeLabel(n)}
+                          >
+                            {n.mediaUrl ? (
+                              <MediaImg
+                                url={n.mediaUrl}
+                                alt={`${nodeLabel(n)} 缩略图`}
+                                className="h-10 w-14 object-cover"
+                              />
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {note ? (
+            <p className="mt-3 text-xs leading-5 text-[var(--dim)]">{note}</p>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* 批量队列面板：勾选待生成节点 → 预估（任务数/预计总价，含付费
+   必须确认）→ 入队；任务状态服务端持久化，刷新不丢；可取消排队、
+   只重试失败、调并发上限；单价表可编辑。 */
+function BatchQueuePanel({
+  projectId,
+  nodes,
+  concurrency,
+  onConcurrency,
+  onStartBatch,
+  onJump,
+  onClose,
+}: {
+  projectId: number;
+  nodes: NodeT[];
+  concurrency: number;
+  onConcurrency: (n: number) => void;
+  onStartBatch: (ids: number[]) => Promise<void>;
+  onJump: (n: NodeT) => void;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const tasks = useQuery({
+    queryKey: ["jj-batch", projectId],
+    queryFn: () => api.jjListBatchTasks({ projectId }),
+    refetchInterval: 2000,
+  });
+  const rules = useQuery({
+    queryKey: ["jj-price-rules"],
+    queryFn: () => api.jjListPriceRules({}),
+  });
+  const [picked, setPicked] = useState<number[]>([]);
+  const [showRules, setShowRules] = useState(false);
+  const [note, setNote] = useState("");
+  const refreshTasks = () =>
+    void queryClient.invalidateQueries({ queryKey: ["jj-batch", projectId] });
+  const candidates = nodes.filter(
+    (n) =>
+      (n.kind === "image" || n.kind === "video" || n.kind === "audio" || n.kind === "text") &&
+      n.status !== "generating",
+  );
+  const taskList = tasks.data?.tasks ?? [];
+  const active = taskList.filter(
+    (t) => t.status === "queued" || t.status === "running",
+  );
+  const estDone = taskList
+    .filter((t) => t.status === "done")
+    .reduce((a, t) => a + t.estYuan, 0);
+  const inputCls =
+    "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-xs text-[var(--text)] outline-none";
+  return (
+    <div
+      className="fixed inset-0 z-[70] grid place-items-center bg-black/50 px-3 py-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="批量生成队列"
+        className="flex max-h-[92dvh] w-full max-w-3xl flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+          <h2 className="min-w-0 flex-1 text-sm font-semibold text-[var(--text)]">
+            批量队列
+            {active.length > 0 ? `（${active.length} 个进行中）` : ""}
+          </h2>
+          <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+            并发上限
+            <select
+              aria-label="批量队列并发上限"
+              value={concurrency}
+              onChange={(e) => onConcurrency(Number(e.target.value))}
+              className={inputCls}
+            >
+              {[1, 2, 3, 4].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            aria-label="关闭批量队列"
+            onClick={onClose}
+            className="rounded-[var(--radius)] px-2 py-1.5 text-xs text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+          <h3 className="text-xs font-semibold text-[var(--text)]">
+            勾选待生成节点（也可去分镜表勾选，或在画布上框选）
+          </h3>
+          {candidates.length === 0 ? (
+            <p className="mt-1 text-xs text-[var(--dim)]">
+              没有可批量生成的节点（图片/视频/音频/文本，且不在生成中）。
+            </p>
+          ) : (
+            <div className="mt-2 flex max-h-44 flex-col gap-1 overflow-y-auto">
+              {candidates.map((n) => (
+                <label
+                  key={n.id}
+                  className="flex items-center gap-2 rounded px-2 py-1 text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`勾选节点 ${nodeLabel(n)} 加入批量队列`}
+                    checked={picked.includes(n.id)}
+                    onChange={(e) =>
+                      setPicked((prev) =>
+                        e.target.checked
+                          ? [...prev, n.id]
+                          : prev.filter((x) => x !== n.id),
+                      )
+                    }
+                    className="size-4 shrink-0"
+                  />
+                  <span
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ background: KIND_DOT[n.kind] }}
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex-1 truncate">
+                    {nodeLabel(n)}
+                  </span>
+                  <span className="shrink-0 text-xs text-[var(--dim)]">
+                    {KIND_LABEL[n.kind]} · {storyStatusLabel(n)}
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="预估并加入批量队列"
+              disabled={picked.length === 0}
+              onClick={() =>
+                void onStartBatch(picked).then(() => {
+                  setPicked([]);
+                  refreshTasks();
+                })
+              }
+              className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-text)] disabled:opacity-40"
+            >
+              预估并加入队列（{picked.length} 个）
+            </button>
+            <span className="text-xs text-[var(--dim)]">
+              入队前按单价表预估总价；含付费任务会先弹窗确认，全免费直接开跑。
+            </span>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <h3 className="flex-1 text-xs font-semibold text-[var(--text)]">
+              任务（服务端持久化，刷新不丢）
+            </h3>
+            <button
+              type="button"
+              aria-label="只重试失败的批量任务"
+              onClick={() =>
+                void api
+                  .jjRetryFailedBatch({ projectId })
+                  .then((r) => {
+                    setNote(
+                      r.requeued > 0
+                        ? `已重新排队 ${r.requeued} 个失败任务。`
+                        : "没有失败的任务可重试。",
+                    );
+                    refreshTasks();
+                  })
+                  .catch((e: unknown) =>
+                    setNote(
+                      `重试失败：${e instanceof Error ? e.message : String(e)}`,
+                    ),
+                  )
+              }
+              className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+            >
+              只重试失败
+            </button>
+            <button
+              type="button"
+              aria-label="取消全部排队中的批量任务"
+              onClick={() =>
+                void api
+                  .jjCancelBatchTasks({ projectId })
+                  .then((r) => {
+                    setNote(`已取消 ${r.cancelled} 个排队任务（运行中的不打断）。`);
+                    refreshTasks();
+                  })
+                  .catch((e: unknown) =>
+                    setNote(
+                      `取消失败：${e instanceof Error ? e.message : String(e)}`,
+                    ),
+                  )
+              }
+              className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+            >
+              取消全部排队
+            </button>
+          </div>
+          {taskList.length === 0 ? (
+            <p className="mt-1 text-xs text-[var(--dim)]">还没有批量任务。</p>
+          ) : (
+            <div className="mt-2 flex flex-col gap-1">
+              {taskList.slice(0, 60).map((t) => (
+                <div
+                  key={t.id}
+                  className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)]/60 px-2.5 py-1.5 text-xs"
+                >
+                  <span
+                    className={`shrink-0 rounded-full px-2 py-0.5 ${
+                      t.status === "done"
+                        ? "bg-emerald-500/20 text-emerald-200"
+                        : t.status === "failed"
+                          ? "bg-red-500/20 text-red-200"
+                          : t.status === "running"
+                            ? "bg-[var(--accent)]/25 text-[var(--text)]"
+                            : "bg-[var(--surface-alt)] text-[var(--dim)]"
+                    }`}
+                  >
+                    {BATCH_STATUS_LABEL[t.status]}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`定位到批量任务节点 ${t.nodeTitle}`}
+                    onClick={() => {
+                      const n = nodes.find((x) => x.id === t.nodeId);
+                      if (n) onJump(n);
+                    }}
+                    className="min-w-[45%] flex-1 truncate text-left text-[var(--text)]"
+                  >
+                    {t.nodeTitle}
+                  </button>
+                  <span className="shrink-0 text-[var(--dim)]">
+                    {t.channel} · {t.model}
+                  </span>
+                  <span className="shrink-0 text-[var(--dim)]">
+                    {t.estYuan > 0 ? `预计 ¥${t.estYuan.toFixed(2)}` : t.priceNote}
+                  </span>
+                  {t.status === "queued" ? (
+                    <button
+                      type="button"
+                      aria-label={`取消批量任务 ${t.nodeTitle}`}
+                      onClick={() =>
+                        void api
+                          .jjCancelBatchTasks({ projectId, ids: [t.id] })
+                          .then(refreshTasks)
+                      }
+                      className="shrink-0 rounded border border-[var(--border)] px-2 py-0.5 text-[var(--dim)]"
+                    >
+                      取消
+                    </button>
+                  ) : null}
+                  {t.status === "failed" && t.error ? (
+                    <span className="w-full text-red-200">{t.error}</span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="mt-2 text-xs text-[var(--dim)]">
+            已完成任务预计费用合计 ¥{estDone.toFixed(2)}
+            （预估口径，实际以服务商账单为准）。
+          </p>
+          <div className="mt-3 border-t border-[var(--border)] pt-3">
+            <button
+              type="button"
+              aria-label={showRules ? "收起单价表" : "展开单价表编辑"}
+              aria-expanded={showRules}
+              onClick={() => setShowRules((v) => !v)}
+              className="text-xs font-semibold text-[var(--text)]"
+            >
+              单价表（可编辑）{showRules ? " ▾" : " ▸"}
+            </button>
+            {showRules ? (
+              <div className="mt-2 flex flex-col gap-1.5">
+                {(rules.data?.rules ?? []).map((r) => (
+                  <PriceRuleRow key={r.id} rule={r} />
+                ))}
+                <PriceRuleRow rule={null} />
+              </div>
+            ) : null}
+          </div>
+          {note ? (
+            <p className="mt-3 text-xs leading-5 text-[var(--dim)]">{note}</p>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PriceRuleRow({
+  rule,
+}: {
+  rule: {
+    id: number;
+    modelPattern: string;
+    unit: string;
+    priceYuan: number;
+    note: string;
+  } | null;
+}) {
+  const queryClient = useQueryClient();
+  const [pattern, setPattern] = useState(rule?.modelPattern ?? "");
+  const [unit, setUnit] = useState(rule?.unit ?? "per_image");
+  const [price, setPrice] = useState(String(rule?.priceYuan ?? 0));
+  const refresh = () =>
+    void queryClient.invalidateQueries({ queryKey: ["jj-price-rules"] });
+  const inputCls =
+    "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-xs text-[var(--text)] outline-none";
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+      <input
+        {...FIELDS.jjSavePriceRule.modelPattern}
+        aria-label={rule ? `单价规则模型名 ${rule.modelPattern}` : "新单价规则模型名"}
+        value={pattern}
+        onChange={(e) => setPattern(e.target.value)}
+        placeholder="模型名包含"
+        className={`${inputCls} w-36`}
+      />
+      <select
+        aria-label="单价规则计价单位"
+        value={unit}
+        onChange={(e) => setUnit(e.target.value)}
+        className={inputCls}
+      >
+        <option value="per_image">元/张</option>
+        <option value="per_second">元/秒</option>
+        <option value="per_kchar">元/千字符</option>
+        <option value="free">免费</option>
+        <option value="quota">走 Muse 额度</option>
+      </select>
+      <input
+        aria-label="单价规则价格（元）"
+        value={price}
+        onChange={(e) => setPrice(e.target.value)}
+        inputMode="decimal"
+        className={`${inputCls} w-20`}
+      />
+      {rule?.note ? (
+        <span className="text-[var(--dim)]">{rule.note}</span>
+      ) : null}
+      <button
+        type="button"
+        aria-label={rule ? `保存单价规则 ${rule.modelPattern}` : "添加单价规则"}
+        disabled={!pattern.trim()}
+        onClick={() =>
+          void api
+            .jjSavePriceRule({
+              ...(rule ? { id: rule.id } : {}),
+              modelPattern: pattern.trim(),
+              unit: unit as
+                | "per_image"
+                | "per_kchar"
+                | "per_second"
+                | "free"
+                | "quota",
+              priceYuan: Math.max(0, Number(price) || 0),
+              note: rule?.note ?? "",
+            })
+            .then(() => {
+              refresh();
+              if (!rule) {
+                setPattern("");
+                setPrice("0");
+              }
+            })
+        }
+        className="rounded border border-[var(--border)] px-2 py-1 text-[var(--text)] disabled:opacity-40"
+      >
+        {rule ? "保存" : "添加"}
+      </button>
+      {rule ? (
+        <button
+          type="button"
+          aria-label={`删除单价规则 ${rule.modelPattern}`}
+          onClick={() =>
+            void api.jjDeletePriceRule({ id: rule.id }).then(refresh)
+          }
+          className="rounded border border-[var(--border)] px-2 py-1 text-[var(--dim)]"
+        >
+          删除
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/* 含付费任务时的预估确认弹窗：列清任务数与预计总价，确认才入队。 */
+function BatchEstimateConfirm({
+  estimate,
+  onConfirm,
+  onCancel,
+}: {
+  estimate: EstimateT;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const runnable = estimate.items.filter((i) => !i.skipReason);
+  const skipped = estimate.items.filter((i) => i.skipReason);
+  return (
+    <div className="fixed inset-0 z-[80] grid place-items-center bg-black/60 px-3 py-4">
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-label="批量生成费用确认"
+        className="w-full max-w-md rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-4 shadow-2xl"
+      >
+        <h2 className="text-sm font-semibold text-[var(--text)]">
+          这批含付费任务，先确认预计费用
+        </h2>
+        <p className="mt-2 text-sm leading-6 text-[var(--text)]">
+          共 {runnable.length} 个任务，预计总价{" "}
+          <strong>¥{estimate.totalYuan.toFixed(2)}</strong>
+          （按单价表预估，实际以服务商账单为准）。
+        </p>
+        <div className="mt-2 max-h-48 overflow-y-auto text-xs leading-5 text-[var(--dim)]">
+          {runnable.map((i) => (
+            <p key={i.nodeId}>
+              {i.nodeTitle} · {i.channel} {i.model} ·{" "}
+              {i.estYuan > 0 ? `¥${i.estYuan.toFixed(2)}（${i.priceNote}）` : i.priceNote}
+            </p>
+          ))}
+          {skipped.map((i) => (
+            <p key={i.nodeId}>
+              跳过 {i.nodeTitle}：{i.skipReason}
+            </p>
+          ))}
+        </div>
+        <div className="mt-4 flex gap-2">
+          <button
+            type="button"
+            aria-label="确认预计费用并加入批量队列开跑"
+            onClick={onConfirm}
+            className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-text)]"
+          >
+            确认并开跑
+          </button>
+          <button
+            type="button"
+            aria-label="取消批量生成"
+            onClick={onCancel}
+            className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm text-[var(--text)]"
+          >
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CanvasMinimap({
+  nodes,
+  view,
+  boardW,
+  boardH,
+  selectedId,
+  onCenterWorld,
+  onFit,
+  onClose,
+}: {
+  nodes: NodeT[];
+  view: View;
+  boardW: number;
+  boardH: number;
+  selectedId: number | null;
+  onCenterWorld: (wx: number, wy: number) => void;
+  onFit: () => void;
+  onClose: () => void;
+}) {
+  const vp = {
+    x: -view.x / view.k,
+    y: -view.y / view.k,
+    w: boardW / view.k,
+    h: boardH / view.k,
+  };
+  let minX = vp.x;
+  let minY = vp.y;
+  let maxX = vp.x + vp.w;
+  let maxY = vp.y + vp.h;
+  for (const n of nodes) {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + n.w);
+    maxY = Math.max(maxY, n.y + TITLE_H + n.h);
+  }
+  const pad = Math.max(80, (maxX - minX) * 0.06);
+  minX -= pad;
+  minY -= pad;
+  maxX += pad;
+  maxY += pad;
+  const bw = Math.max(1, maxX - minX);
+  const bh = Math.max(1, maxY - minY);
+  const jump = (e: React.PointerEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const wx = minX + ((e.clientX - rect.left) / rect.width) * bw;
+    const wy = minY + ((e.clientY - rect.top) / rect.height) * bh;
+    onCenterWorld(wx, wy);
+  };
+  return (
+    <div className="absolute bottom-3 right-3 z-40 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 p-1.5 shadow-xl">
+      <div className="mb-1 flex items-center justify-between gap-2 px-0.5">
+        <span className="text-[11px] text-[var(--dim)]">小地图</span>
+        <span className="flex items-center gap-1">
+          <button
+            type="button"
+            aria-label="全图适配：把全部节点收进当前视图"
+            onClick={onFit}
+            className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text)] hover:bg-[var(--surface-alt)]"
+          >
+            全图适配
+          </button>
+          <button
+            type="button"
+            aria-label="收起小地图"
+            onClick={onClose}
+            className="rounded px-1.5 py-0.5 text-[11px] text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            收起
+          </button>
+        </span>
+      </div>
+      <svg
+        role="img"
+        aria-label="画布小地图：点或拖动移动视口"
+        viewBox={`${minX} ${minY} ${bw} ${bh}`}
+        preserveAspectRatio="none"
+        className="block h-[92px] w-[132px] cursor-pointer touch-none rounded bg-[var(--canvas-bg,#0a0d13)] sm:h-[110px] sm:w-[168px]"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          jump(e);
+        }}
+        onPointerMove={(e) => {
+          if (e.buttons !== 0) jump(e);
+        }}
+      >
+        {nodes.map((n) => (
+          <rect
+            key={n.id}
+            x={n.x}
+            y={n.y}
+            width={Math.max(n.w, bw * 0.012)}
+            height={Math.max(TITLE_H + n.h, bh * 0.012)}
+            rx={Math.min(n.w, TITLE_H + n.h) * 0.08}
+            fill={KIND_DOT[n.kind]}
+            opacity={n.id === selectedId ? 1 : 0.55}
+            stroke={n.id === selectedId ? "#ffffff" : "none"}
+            strokeWidth={bw * 0.004}
+          />
+        ))}
+        <rect
+          x={vp.x}
+          y={vp.y}
+          width={vp.w}
+          height={vp.h}
+          fill="rgba(94,169,184,0.12)"
+          stroke="var(--accent)"
+          strokeWidth={bw * 0.006}
+        />
+      </svg>
+    </div>
+  );
+}
+
+interface PaletteAction {
+  label: string;
+  hint: string;
+  run: () => void;
+}
+
+/* 命令面板：搜索节点（标题/文本/提示词/类型/编号）回车或点击
+ * 定位选中；不输入时列常用动作。键盘上下+回车，Esc 关闭。 */
+function CommandPalette({
+  nodes,
+  actions,
+  onPickNode,
+  onClose,
+}: {
+  nodes: NodeT[];
+  actions: PaletteAction[];
+  onPickNode: (n: NodeT) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const q = query.trim().toLowerCase();
+  const matchedActions = actions.filter(
+    (a) => !q || `${a.label} ${a.hint}`.toLowerCase().includes(q),
+  );
+  const matchedNodes = nodes
+    .filter((n) => {
+      if (!q) return false;
+      const hay =
+        `${nodeLabel(n)} ${KIND_LABEL[n.kind]}节点 ${n.id} ${n.title} ${n.prompt} ${n.content}`.toLowerCase();
+      return q.split(/\s+/).every((part) => hay.includes(part));
+    })
+    .slice(0, 30);
+  const items: { key: string; label: string; sub: string; run: () => void }[] =
+    [
+      ...matchedActions.map((a) => ({
+        key: `action-${a.label}`,
+        label: a.label,
+        sub: a.hint,
+        run: a.run,
+      })),
+      ...matchedNodes.map((n) => ({
+        key: `node-${n.id}`,
+        label: `${KIND_LABEL[n.kind]} · ${nodeLabel(n)}`,
+        sub: collapseSummary(n.prompt.trim() || n.content, 60) || "定位到这个节点",
+        run: () => onPickNode(n),
+      })),
+    ];
+  const activeItem = items[Math.min(active, Math.max(0, items.length - 1))];
+  return (
+    <div
+      className="fixed inset-0 z-[80] bg-black/50 px-3 pt-[10dvh]"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板：搜索节点或常用动作"
+        className="mx-auto w-full max-w-lg overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <input
+          autoFocus
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setActive(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setActive((v) => Math.min(v + 1, items.length - 1));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setActive((v) => Math.max(v - 1, 0));
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              if (activeItem) {
+                onClose();
+                activeItem.run();
+              }
+            } else if (e.key === "Escape") {
+              onClose();
+            }
+          }}
+          placeholder="搜索节点标题 / 文本 / 类型，或输入动作…"
+          aria-label="搜索节点或动作"
+          className="w-full border-b border-[var(--border)] bg-transparent px-4 py-3 text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
+        />
+        <div className="max-h-[52dvh] overflow-y-auto p-1.5">
+          {items.length === 0 ? (
+            <p className="px-3 py-4 text-sm text-[var(--dim)]">
+              没找到匹配的节点或动作，换个关键词试试。
+            </p>
+          ) : (
+            items.map((item, i) => (
+              <button
+                key={item.key}
+                type="button"
+                aria-label={item.label}
+                onMouseEnter={() => setActive(i)}
+                onClick={() => {
+                  onClose();
+                  item.run();
+                }}
+                className={`block w-full rounded px-3 py-2 text-left ${
+                  i === Math.min(active, items.length - 1)
+                    ? "bg-[var(--surface-alt)]"
+                    : ""
+                }`}
+              >
+                <span className="block truncate text-sm text-[var(--text)]">
+                  {item.label}
+                </span>
+                <span className="block truncate text-xs text-[var(--dim)]">
+                  {item.sub}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+        <p className="border-t border-[var(--border)] px-4 py-2 text-[11px] text-[var(--dim)]">
+          ↑↓ 选择 · 回车执行/定位 · Esc 关闭 · Ctrl/⌘+K 打开
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function StoryboardPanel({
+  rows,
+  projectName,
+  onPick,
+  onClose,
+  onEnqueue,
+}: {
+  rows: StoryRow[];
+  projectName: string;
+  onPick: (n: NodeT) => void;
+  onClose: () => void;
+  onEnqueue?: (ids: number[]) => void;
+}) {
+  const [picked, setPicked] = useState<number[]>([]);
+  return (
+    <div
+      className="fixed inset-0 z-[70] grid place-items-center bg-black/50 px-3 py-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="分镜表"
+        className="flex max-h-[92dvh] w-full max-w-4xl flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+          <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text)]">
+            分镜表{projectName ? ` · ${projectName}` : ""}（{rows.length} 个节点）
+          </h2>
+          {onEnqueue ? (
+            <button
+              type="button"
+              aria-label="把分镜表勾选的节点预估并加入批量队列"
+              disabled={picked.length === 0}
+              onClick={() => onEnqueue(picked)}
+              className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-text)] disabled:opacity-40"
+            >
+              加入批量队列（{picked.length}）
+            </button>
+          ) : null}
+          <button
+            type="button"
+            aria-label="导出分镜表为 CSV 文件"
+            onClick={() => exportStoryboard(rows, projectName, "csv")}
+            className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--surface-alt)]"
+          >
+            导出 CSV
+          </button>
+          <button
+            type="button"
+            aria-label="导出分镜表为 Markdown 文件"
+            onClick={() => exportStoryboard(rows, projectName, "md")}
+            className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--surface-alt)]"
+          >
+            导出 Markdown
+          </button>
+          <button
+            type="button"
+            aria-label="关闭分镜表"
+            onClick={onClose}
+            className="rounded-[var(--radius)] px-2 py-1.5 text-xs text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            ✕
+          </button>
+        </div>
+        <p className="px-4 pt-2 text-[11px] text-[var(--dim)]">
+          按连线顺序（上游在前）排列，点任意一行跳回画布对应节点；导出的文件与这张表一致。
+        </p>
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+          {rows.length === 0 ? (
+            <p className="px-3 py-6 text-sm text-[var(--dim)]">
+              这个项目还没有图片、视频、文本或音频节点，先在画布上建几个节点再来看分镜表。
+            </p>
+          ) : (
+            <table className="w-full border-collapse text-left text-sm">
+              <thead>
+                <tr className="text-xs text-[var(--dim)]">
+                  <th className="px-2 py-1.5 font-medium">勾选</th>
+                  <th className="px-2 py-1.5 font-medium">序号</th>
+                  <th className="hidden px-2 py-1.5 font-medium sm:table-cell">
+                    缩略图
+                  </th>
+                  <th className="px-2 py-1.5 font-medium">类型</th>
+                  <th className="px-2 py-1.5 font-medium">标题</th>
+                  <th className="hidden px-2 py-1.5 font-medium md:table-cell">
+                    提示词/台词摘要
+                  </th>
+                  <th className="px-2 py-1.5 font-medium">状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr
+                    key={r.node.id}
+                    onClick={() => onPick(r.node)}
+                    className="cursor-pointer border-t border-[var(--border)]/60 hover:bg-[var(--surface-alt)]"
+                    aria-label={`定位到节点 ${nodeLabel(r.node)}`}
+                  >
+                    <td
+                      className="px-2 py-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label={`勾选分镜节点 ${nodeLabel(r.node)} 加入批量队列`}
+                        checked={picked.includes(r.node.id)}
+                        onChange={(e) =>
+                          setPicked((prev) =>
+                            e.target.checked
+                              ? [...prev, r.node.id]
+                              : prev.filter((x) => x !== r.node.id),
+                          )
+                        }
+                        className="size-4"
+                      />
+                    </td>
+                    <td className="px-2 py-2 text-[var(--dim)]">{r.index}</td>
+                    <td className="hidden px-2 py-2 sm:table-cell">
+                      {r.node.kind === "image" && r.node.mediaUrl ? (
+                        <MediaImg
+                          url={r.node.mediaUrl}
+                          alt={`${nodeLabel(r.node)} 缩略图`}
+                          className="h-10 w-16 rounded object-cover"
+                        />
+                      ) : r.node.kind === "video" && r.node.mediaUrl ? (
+                        <MediaVideo
+                          url={r.node.mediaUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          aria-label={`${nodeLabel(r.node)} 缩略图`}
+                          className="h-10 w-16 rounded object-cover"
+                        />
+                      ) : (
+                        <span
+                          className="grid h-10 w-16 place-items-center rounded text-[11px] text-[var(--dim)]"
+                          style={{ background: "var(--surface-alt)" }}
+                        >
+                          {KIND_LABEL[r.node.kind]}
+                        </span>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap px-2 py-2 text-[var(--text)]">
+                      <span
+                        className="mr-1.5 inline-block size-2 rounded-full align-middle"
+                        style={{ background: KIND_DOT[r.node.kind] }}
+                        aria-hidden="true"
+                      />
+                      {KIND_LABEL[r.node.kind]}
+                    </td>
+                    <td className="max-w-44 px-2 py-2 text-[var(--text)]">
+                      <span className="block truncate">
+                        {nodeLabel(r.node)}
+                        {r.node.hasFinalTake ? (
+                          <span className="ml-1.5 rounded-full bg-[var(--accent)]/25 px-1.5 py-0.5 text-[10px] text-[var(--text)]">
+                            定版
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="block truncate text-xs text-[var(--dim)] md:hidden">
+                        {r.summary}
+                      </span>
+                    </td>
+                    <td className="hidden max-w-72 px-2 py-2 text-xs leading-5 text-[var(--dim)] md:table-cell">
+                      {r.summary || "—"}
+                    </td>
+                    <td className="whitespace-nowrap px-2 py-2 text-xs text-[var(--dim)]">
+                      {storyStatusLabel(r.node)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PreflightPanel({
+  issues,
+  nodeCount,
+  onPick,
+  onClose,
+}: {
+  issues: PreflightIssue[];
+  nodeCount: number;
+  onPick: (nodeId: number) => void;
+  onClose: () => void;
+}) {
+  const errors = issues.filter((i) => i.level === "error").length;
+  const warns = issues.length - errors;
+  return (
+    <div
+      className="fixed inset-0 z-[70] grid place-items-center bg-black/50 px-3 py-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="生成前体检报告"
+        className="flex max-h-[92dvh] w-full max-w-2xl flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+          <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text)]">
+            生成前体检
+            {issues.length > 0
+              ? ` · ${errors} 个问题${warns > 0 ? `、${warns} 个提醒` : ""}`
+              : ""}
+          </h2>
+          <button
+            type="button"
+            aria-label="关闭体检报告"
+            onClick={onClose}
+            className="rounded-[var(--radius)] px-2 py-1.5 text-xs text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+          {issues.length === 0 ? (
+            <p className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-5 text-sm leading-6 text-[var(--text)]">
+              体检通过：检查了 {nodeCount}{" "}
+              个节点，提示词、@ 引用、参考图数量、台词长度、失败状态和外部通道配置都没发现问题，可以放心生成。
+            </p>
+          ) : (
+            <>
+              <p className="px-1 pb-2 text-[11px] text-[var(--dim)]">
+                点任意一条定位到对应节点。检查项：缺提示词、@ 引用断裂、参考图超过
+                5 张、台词按约 4 字/秒超过 15 秒、失败状态未处理、外部通道未配置。
+              </p>
+              <ul className="space-y-1.5">
+                {issues.map((issue, i) => (
+                  <li key={`${issue.nodeId}-${i}`}>
+                    <button
+                      type="button"
+                      aria-label={`定位到问题节点：${issue.text}`}
+                      onClick={() => onPick(issue.nodeId)}
+                      className="flex w-full items-start gap-2 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2.5 text-left hover:bg-[var(--surface-alt)]"
+                    >
+                      <span
+                        className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                          issue.level === "error"
+                            ? "bg-red-500/20 text-red-300"
+                            : "bg-amber-500/20 text-amber-300"
+                        }`}
+                      >
+                        {issue.level === "error" ? "问题" : "提醒"}
+                      </span>
+                      <span className="min-w-0 text-sm leading-6 text-[var(--text)]">
+                        {issue.text}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Canvas({
+  projectId,
+  rotated = false,
+}: {
+  projectId: number;
+  /* 手机横屏（根 App 的旋转状态）：为真时指针坐标要先换算
+     （见 boardXY / boardDelta），横屏里拖画布才是横屏方向。 */
+  rotated?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const project = useQuery({
+    queryKey: ["jj-project", projectId],
+    queryFn: () => api.jjGetProject({ id: projectId }),
+    /* SPEED (owner 2026-11-19, both canvases alike): 1s while a
+     * node is generating, down from 3s — a landed product lights
+     * its node within about a second. */
+    refetchInterval: (query) =>
+      query.state.data?.nodes.some((n) => n.status === "generating")
+        ? 1000
+        : false,
+  });
+
+  const [view, setView] = useState<View>({ x: 40, y: 24, k: 1 });
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  /* 手机横屏坐标换算（作者 2026-11-18，与主画布同款）：整个空间被
+   * 根 App 的旋转框转了 90° 后，client 坐标还活在物理视口坐标系，
+   * 画布坐标活在框内坐标系，差一个 90° 旋转——框内坐标 =
+   * (clientY − rect.top, rect.right − clientX)，增量 (dx, dy) →
+   * (dy, −dx)。未旋转时恒等，竖屏与桌面不变。手势监听是 effect
+   * 闭包，所以状态放 ref 里读。 */
+  const rotatedRef = useRef(rotated);
+  rotatedRef.current = rotated;
+  const boardXY = (clientX: number, clientY: number, rect: DOMRect | null) =>
+    rotatedRef.current
+      ? { x: clientY - (rect?.top ?? 0), y: (rect?.right ?? 0) - clientX }
+      : {
+          x: rect ? clientX - rect.left : clientX,
+          y: rect ? clientY - rect.top : clientY,
+        };
+  const boardDelta = (dx: number, dy: number) =>
+    rotatedRef.current ? { x: dy, y: -dx } : { x: dx, y: dy };
+  const [localNodes, setLocalNodes] = useState<NodeT[] | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<number | null>(null);
+  const [createMenu, setCreateMenu] = useState<{
+    wx: number;
+    wy: number;
+    cx: number;
+    cy: number;
+  } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{
+    nodeId: number;
+    cx: number;
+    cy: number;
+  } | null>(null);
+  const [confirmCtxDelete, setConfirmCtxDelete] = useState(false);
+  const [confirmDeleteSel, setConfirmDeleteSel] = useState(false);
+  const [edgeDrag, setEdgeDrag] = useState<{
+    fromId: number;
+    side: "left" | "right";
+    wx: number;
+    wy: number;
+  } | null>(null);
+  /* Optimistic connection lines (owner 2026-11-16: on release the
+   * pulled line vanished for about a second before the saved line
+   * appeared). A committed connection is drawn from this list the
+   * instant the pointer is released and stays until the server's
+   * edge list actually contains it — the handover never blinks.
+   * Entries drop out when the matching edge lands in the query
+   * data, when the create fails, or by a failsafe timer. */
+  const [pendingEdges, setPendingEdges] = useState<
+    { fromNodeId: number; toNodeId: number }[]
+  >([]);
+  const [uploadingId, setUploadingId] = useState<number | null>(null);
+  const [boardUploading, setBoardUploading] = useState(false);
+  const [notice, setNotice] = useState("");
+  // The "视频生成中…" banner is not a free-floating message: it belongs to
+  // one video node and must disappear the moment that node leaves the
+  // generating state (done or error), otherwise it contradicts the node's
+  // own status. Tracked separately from `notice` so other messages are
+  // never auto-cleared.
+  const [genNotice, setGenNotice] = useState<{
+    nodeId: number;
+    text: string;
+  } | null>(null);
+  const genNoticeSawRef = useRef(false);
+  /* Collapsible canvas toolbar (owner 2026-11-16): the arrow folds
+   * the bar away until only the arrow remains; clicking it again
+   * unfolds the bar — the same open/close treatment as the owner's
+   * own canvas rails and bottom dock. */
+  const [toolbarOpen, setToolbarOpen] = useState(false);
+  /* 第一批开源借鉴升级（2026-12-31）：命令面板 / 小地图 / 分镜表 /
+   * 体检 / 选中节点浮动工具条的状态。纯前端，不动数据与通道。 */
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [minimapOpen, setMinimapOpen] = useState(true);
+  const [toolPanel, setToolPanel] = useState<
+    "storyboard" | "preflight" | "packs" | "queue" | null
+  >(null);
+  /* 第二批升级状态：框选批量、并发上限、付费预估确认。 */
+  const [batchSelIds, setBatchSelIds] = useState<number[]>([]);
+  const [marqueeMode, setMarqueeMode] = useState(false);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+  const [batchConcurrency, setBatchConcurrency] = useState(2);
+  const [pendingEstimate, setPendingEstimate] = useState<{
+    estimate: EstimateT;
+    ids: number[];
+  } | null>(null);
+  const [floatBusy, setFloatBusy] = useState("");
+  const [gridMenuOpen, setGridMenuOpen] = useState(false);
+  const [boardSize, setBoardSize] = useState({ w: 800, h: 600 });
+  /* 体检要看外部四通道配没配好：与节点下拉共用同一查询键缓存，
+   * 只读地址/模型名/有没有 Key，不碰 Key 本身。 */
+  const extSettings = useQuery({
+    queryKey: ["jj-api-settings"],
+    queryFn: () => api.jjGetApiSettings({}),
+  });
+  /* 角色包（生成时带参考图）与批量任务（队列执行器）共用缓存键。 */
+  const packsQuery = useQuery({
+    queryKey: ["jj-packs"],
+    queryFn: () => api.jjListCharacterPacks({}),
+  });
+  const batchTasksQuery = useQuery({
+    queryKey: ["jj-batch", projectId],
+    queryFn: () => api.jjListBatchTasks({ projectId }),
+    refetchInterval: 2000,
+  });
+  const [expand, setExpand] = useState<{
+    kind: "prompt" | "media";
+    nodeId: number;
+  } | null>(null);
+  /* Right-click download menu in the enlarged media view (owner
+   * 2026-11-16, same rule as the owner's own canvas): a
+   * right-click on the enlarged content opens this small menu;
+   * its one entry downloads it — all four kinds （图片/视频/
+   * 音频/文本）; text saves as a .txt (the app webview's own
+   * context menu offers no save). */
+  const [mediaDlMenu, setMediaDlMenu] = useState<{
+    x: number;
+    y: number;
+    nodeId: number;
+  } | null>(null);
+  /* Download feedback for the expanded media viewer (owner
+   * 2026-11-19: its 下载 button must visibly work and really save
+   * the file — the note line shows what happened). */
+  const [expandDlNote, setExpandDlNote] = useState("");
+  useEffect(() => {
+    setExpandDlNote("");
+  }, [expand]);
+  const [edgeCreateMenu, setEdgeCreateMenu] = useState<{
+    wx: number;
+    wy: number;
+    cx: number;
+    cy: number;
+    fromId: number;
+    side: "left" | "right";
+  } | null>(null);
+  /* Line deletion, same as the owner's own canvas (owner 2026-11-16):
+   * click a line and it turns RED with a white circle scissors badge
+   * at the click point — click the scissors to cut the line; a
+   * double-click / double-tap on the line cuts it directly. wx/wy
+   * are world coords; the badge follows the pointer along the line
+   * while the line is selected and hides shortly after the pointer
+   * leaves it. */
+  const [edgeScissors, setEdgeScissors] = useState<{
+    id: number;
+    wx: number;
+    wy: number;
+  } | null>(null);
+  const edgeScissorsHideRef = useRef<number | null>(null);
+  const cancelEdgeScissorsHide = () => {
+    if (edgeScissorsHideRef.current !== null) {
+      window.clearTimeout(edgeScissorsHideRef.current);
+      edgeScissorsHideRef.current = null;
+    }
+  };
+  const edgeTapRef = useRef<{
+    id: number;
+    t: number;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const boardRef = useRef<HTMLDivElement | null>(null);
+  const boardFileRef = useRef<HTMLInputElement | null>(null);
+  const tempEdgeRef = useRef<SVGPathElement | null>(null);
+  const pendingUploadPosRef = useRef<{ x: number; y: number } | null>(null);
+  const gestureRef = useRef<Gesture | null>(null);
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const lastTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
+  const pendingConnectRef = useRef<{ id: number; side: "left" | "right" } | null>(
+    null,
+  );
+  const draggingRef = useRef(false);
+
+  const data = project.data;
+  const nodes: NodeT[] = localNodes ?? data?.nodes ?? [];
+  const edges: EdgeT[] = data?.edges ?? [];
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  /* Optimistic lines not yet mirrored by a real edge. A pending line
+   * whose pair is already linked — in EITHER direction — is not
+   * shown: the pair's one line already exists (owner 2026-11-16). */
+  const pendingVisible = pendingEdges.filter(
+    (p) =>
+      !edges.some(
+        (e) =>
+          (e.fromNodeId === p.fromNodeId && e.toNodeId === p.toNodeId) ||
+          (e.fromNodeId === p.toNodeId && e.toNodeId === p.fromNodeId),
+      ),
+  );
+
+  useEffect(() => {
+    if (!draggingRef.current) setLocalNodes(null);
+  }, [data]);
+
+  /* Retire optimistic lines whose real edge has landed. */
+  useEffect(() => {
+    setPendingEdges((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter(
+        (p) =>
+          !edges.some(
+            (e) => e.fromNodeId === p.fromNodeId && e.toNodeId === p.toNodeId,
+          ),
+      );
+      return next.length === prev.length ? prev : next;
+    });
+  }, [edges]);
+
+  // Clear the video-generating banner as soon as its node finishes or
+  // fails. The saw-generating guard matters: right after dispatch, the
+  // cached node row can still show the pre-generation status, and the
+  // banner must not be dropped before the generating state was ever seen.
+  useEffect(() => {
+    if (!genNotice) return;
+    const n = nodes.find((x) => x.id === genNotice.nodeId);
+    if (!n) {
+      setGenNotice(null);
+      genNoticeSawRef.current = false;
+      return;
+    }
+    if (n.status === "generating") {
+      genNoticeSawRef.current = true;
+    } else if (genNoticeSawRef.current) {
+      setGenNotice(null);
+      genNoticeSawRef.current = false;
+    }
+  }, [genNotice, nodes]);
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["jj-project", projectId] });
+    void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
+  };
+
+  const updateNode = useMutation({
+    mutationFn: (args: Parameters<typeof api.jjUpdateNode>[0]) =>
+      api.jjUpdateNode(args),
+    onSuccess: invalidate,
+    // Blur / unmount-flush saves are fire-and-forget from the inputs' point
+    // of view; without this a rejected save (e.g. over a length cap or a
+    // dropped connection) looks saved but is not. Surface it instead.
+    onError: (e) =>
+      setNotice(
+        `保存失败：${e instanceof Error ? e.message : String(e)}（修改还留在界面上，网络恢复后重新点一下别处即可再存）`,
+      ),
+  });
+  /* 无延迟新建 / 删除 / 复制（作者 2026-11-17：所有操作都要无
+     延迟、跟手，九尾也算）：先改 ["jj-project"] 缓存——点下去
+     同一帧节点就出现 / 消失 / 多出一份——服务端回话后用真节点
+     替换占位行；失败就把占位撤掉、把删掉的原样放回。与九尾主
+     画布同一套办法。占位行用临时负数 id，字段与服务端新建的
+     默认值一致（尺寸、导演台标题、视频/图片默认设置）。 */
+  const jjTempRef = useRef(-1);
+  const nextJjTempId = () => {
+    jjTempRef.current -= 1;
+    return jjTempRef.current;
+  };
+  const patchProjectCache = (fn: (d: ProjectData) => ProjectData) =>
+    queryClient.setQueryData<ProjectData>(["jj-project", projectId], (old) =>
+      old ? fn(old) : old,
+    );
+  const createNode = useMutation({
+    mutationFn: (args: { kind: Kind; x: number; y: number }) =>
+      api.jjCreateNode({ projectId, kind: args.kind, x: args.x, y: args.y }),
+    onMutate: (args) => {
+      const tempId = nextJjTempId();
+      const isDesk = args.kind === "stage3d";
+      const settings =
+        args.kind === "video"
+          ? { aspect: "16:9", duration: "5s", model: "Muse Video" }
+          : args.kind === "image"
+            ? { aspect: "16:9", model: "Muse 图片" }
+            : {};
+      patchProjectCache((d) => ({
+        ...d,
+        nodes: [
+          ...d.nodes,
+          {
+            id: tempId,
+            projectId,
+            kind: args.kind,
+            x: args.x,
+            y: args.y,
+            w: isDesk ? 380 : 300,
+            h: isDesk ? 320 : 200,
+            z: d.nodes.reduce((m, n) => Math.max(m, n.z), 0) + 1,
+            title: isDesk ? "导演台" : "",
+            prompt: "",
+            content: "",
+            mediaUrl: null,
+            mimeType: null,
+            deskVideoUrl: null,
+            deskShotUrls: [],
+            status: "idle" as const,
+            statusNote: "",
+            settingsJson: JSON.stringify(settings),
+            genSeconds: null,
+            fromUpload: false,
+          takeCount: 0,
+          hasFinalTake: false,
+          },
+        ],
+      }));
+      setSelectedId(tempId);
+      return { tempId };
+    },
+    onSuccess: (res, _args, ctx) => {
+      if (ctx)
+        patchProjectCache((d) => ({
+          ...d,
+          nodes: d.nodes.map((n) => (n.id === ctx.tempId ? res.node : n)),
+        }));
+      setSelectedId(res.node.id);
+      invalidate();
+    },
+    onError: (_e, _args, ctx) => {
+      if (ctx)
+        patchProjectCache((d) => ({
+          ...d,
+          nodes: d.nodes.filter((n) => n.id !== ctx.tempId),
+        }));
+      setNotice("新建节点失败，请重试");
+    },
+  });
+  const deleteNode = useMutation({
+    mutationFn: (id: number) => api.jjDeleteNode({ id }),
+    onMutate: (id) => {
+      const prev = queryClient.getQueryData<ProjectData>([
+        "jj-project",
+        projectId,
+      ]);
+      patchProjectCache((d) => ({
+        ...d,
+        nodes: d.nodes.filter((n) => n.id !== id),
+        edges: d.edges.filter((e) => e.fromNodeId !== id && e.toNodeId !== id),
+      }));
+      setSelectedId(null);
+      setCtxMenu(null);
+      setConfirmDeleteSel(false);
+      return { prev };
+    },
+    onError: (_e, _id, ctx) => {
+      if (ctx?.prev)
+        queryClient.setQueryData(["jj-project", projectId], ctx.prev);
+      setNotice("删除失败，节点已放回画布，请重试");
+    },
+    onSuccess: () => {
+      invalidate();
+    },
+  });
+  const duplicateNode = useMutation({
+    mutationFn: (id: number) => api.jjDuplicateNode({ id }),
+    onMutate: (id) => {
+      const src = nodes.find((n) => n.id === id);
+      if (!src) return { tempId: null as number | null };
+      const tempId = nextJjTempId();
+      patchProjectCache((d) => ({
+        ...d,
+        nodes: [
+          ...d.nodes,
+          {
+            ...src,
+            id: tempId,
+            x: src.x + 36,
+            y: src.y + 36,
+            z: d.nodes.reduce((m, n) => Math.max(m, n.z), 0) + 1,
+            title: src.title.trim()
+              ? `${src.title} 副本`
+              : src.title,
+            status: src.status === "generating" ? ("idle" as const) : src.status,
+          },
+        ],
+      }));
+      setSelectedId(tempId);
+      return { tempId: tempId as number | null };
+    },
+    onSuccess: (res, _id, ctx) => {
+      if (ctx?.tempId != null)
+        patchProjectCache((d) => ({
+          ...d,
+          nodes: d.nodes.map((n) => (n.id === ctx.tempId ? res.node : n)),
+        }));
+      setSelectedId(res.node.id);
+      invalidate();
+    },
+    onError: (_e, _id, ctx) => {
+      if (ctx?.tempId != null)
+        patchProjectCache((d) => ({
+          ...d,
+          nodes: d.nodes.filter((n) => n.id !== ctx.tempId),
+        }));
+      setNotice("复制节点失败，请重试");
+    },
+  });
+  const createEdge = useMutation({
+    mutationFn: (args: { fromNodeId: number; toNodeId: number }) =>
+      api.jjCreateEdge({ projectId, ...args }),
+    /* Draw the line the instant the connection is committed (see
+     * pendingEdges); the saved edge replaces it seamlessly when the
+     * refetch lands, so the line never blinks out on release. When
+     * the pair is already linked in either direction (one line per
+     * pair, owner 2026-11-16) no ghost line is drawn: the server
+     * hands back the existing line instead. */
+    onMutate: (args) => {
+      const alreadyLinked = edges.some(
+        (e) =>
+          (e.fromNodeId === args.fromNodeId && e.toNodeId === args.toNodeId) ||
+          (e.fromNodeId === args.toNodeId && e.toNodeId === args.fromNodeId),
+      );
+      if (alreadyLinked) return;
+      setPendingEdges((prev) => [...prev, args]);
+      /* Failsafe: never leave a ghost line behind. */
+      window.setTimeout(() => {
+        setPendingEdges((prev) => {
+          const i = prev.findIndex(
+            (p) =>
+              p.fromNodeId === args.fromNodeId && p.toNodeId === args.toNodeId,
+          );
+          return i < 0 ? prev : prev.filter((_, j) => j !== i);
+        });
+      }, 8000);
+    },
+    onError: (_e, args) => {
+      setPendingEdges((prev) => {
+        const i = prev.findIndex(
+          (p) =>
+            p.fromNodeId === args.fromNodeId && p.toNodeId === args.toNodeId,
+        );
+        return i < 0 ? prev : prev.filter((_, j) => j !== i);
+      });
+    },
+    onSuccess: (res, args) => {
+      if (!res.created) {
+        /* The pair already had its one line: show no message — the
+         * duplicate connection is silently cancelled (owner
+         * 2026-11-16: the notice text hurt the look). */
+        setPendingEdges((prev) =>
+          prev.filter(
+            (p) =>
+              !(
+                (p.fromNodeId === args.fromNodeId &&
+                  p.toNodeId === args.toNodeId) ||
+                (p.fromNodeId === args.toNodeId &&
+                  p.toNodeId === args.fromNodeId)
+              ),
+          ),
+        );
+        /* No selection either (owner 2026-11-17): a line turns red
+         * only when the owner clicks the line itself — a finished
+         * connection, new or duplicate, leaves the canvas in its
+         * normal state, no red line and no depth of field. */
+        setSelectedEdgeId(null);
+        setSelectedId(null);
+        setEdgeScissors(null);
+      }
+      invalidate();
+    },
+  });
+  const createConnectedNode = useMutation({
+    mutationFn: async (args: {
+      kind: Kind;
+      x: number;
+      y: number;
+      fromId: number;
+      side: "left" | "right";
+    }) => {
+      const res = await api.jjCreateNode({
+        projectId,
+        kind: args.kind,
+        x: args.x,
+        y: args.y,
+      });
+      if (args.side === "right") {
+        await api.jjCreateEdge({
+          projectId,
+          fromNodeId: args.fromId,
+          toNodeId: res.node.id,
+        });
+      } else {
+        await api.jjCreateEdge({
+          projectId,
+          fromNodeId: res.node.id,
+          toNodeId: args.fromId,
+        });
+      }
+      return res;
+    },
+    onSuccess: (res) => {
+      setSelectedId(res.node.id);
+      setEdgeCreateMenu(null);
+      pendingConnectRef.current = null;
+      invalidate();
+    },
+    // Without this, a failed create/connect here failed silently: the menu
+    // just stayed (or the node appeared unconnected) with no explanation.
+    onError: (e) => {
+      setEdgeCreateMenu(null);
+      setNotice(
+        `新建节点并连线失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+      invalidate();
+    },
+  });
+  const deleteEdge = useMutation({
+    mutationFn: (id: number) => api.jjDeleteEdge({ id }),
+    onSuccess: () => {
+      setSelectedEdgeId(null);
+      setEdgeScissors(null);
+      invalidate();
+    },
+  });
+  /* 角色锁定包参考图：连进来的角色包节点（或提示词 @角色名）的
+     第一张参考图以像素带入外部通道，与图片参考同一条路。 */
+  const collectPackRefs = async (
+    node: NodeT,
+  ): Promise<{ dataBase64: string; mimeType: string }[]> => {
+    const packs = packsQuery.data?.packs ?? [];
+    if (packs.length === 0) return [];
+    const linkedIds = new Set(
+      edges
+        .filter((e) => e.toNodeId === node.id)
+        .map((e) => nodes.find((n) => n.id === e.fromNodeId))
+        .map((n) => (n ? Number(parseSettings(n)["characterPackId"] ?? 0) : 0))
+        .filter((x) => x > 0),
+    );
+    const out: { dataBase64: string; mimeType: string }[] = [];
+    for (const pack of packs) {
+      if (!linkedIds.has(pack.id) && !node.prompt.includes(`@${pack.name}`))
+        continue;
+      const url = pack.images[0]?.url;
+      if (!url) continue;
+      try {
+        const r = await fetch(url);
+        if (!r.ok) continue;
+        const blob = await r.blob();
+        if (blob.type !== "image/png" && blob.type !== "image/jpeg") continue;
+        const dataBase64 = await blobToBase64(blob);
+        if (dataBase64.length > 8_000_000) continue;
+        out.push({ dataBase64, mimeType: blob.type });
+      } catch {
+        /* 取不到角色参考图就跳过，锁词仍由服务端注入。 */
+      }
+    }
+    return out;
+  };
+  const generate = useMutation({
+    mutationFn: async (node: NodeT) => {
+      if (node.kind === "audio") {
+        /* 配音：走外部「配音」通道（jjGenerateAudio），文本取节点
+           提示词、留空时由服务端念连进来的文本节点正文。 */
+        return api.jjGenerateAudio({ nodeId: node.id });
+      }
+      if (node.kind === "text") return api.jjGenerateText({ nodeId: node.id });
+      if (node.kind === "image") {
+        /* 外部模型通道：把连着的参考图（图片节点）在客户端内联成
+           base64 随请求带上，服务端才能以像素喂给 edits 接口（服务
+           端读不回 blob 字节，与对话附图同一条路）。取不到的图跳
+           过，服务端会退回纯文生图并在节点上如实标注。 */
+        const s = parseSettings(node);
+        const refImages: { dataBase64: string; mimeType: string }[] = [];
+        if ((s["model"] ?? "") === "外部模型") {
+          const ups = edges
+            .filter((e) => e.toNodeId === node.id)
+            .map((e) => nodes.find((n) => n.id === e.fromNodeId))
+            .filter(
+              (n): n is NodeT => !!n && n.kind === "image" && !!n.mediaUrl,
+            )
+            .slice(0, 4);
+          for (const up of ups) {
+            const url = up.mediaUrl;
+            if (!url) continue;
+            try {
+              const r = await fetch(url);
+              if (!r.ok) continue;
+              const blob = await r.blob();
+              if (blob.type !== "image/png" && blob.type !== "image/jpeg")
+                continue;
+              const dataBase64 = await blobToBase64(blob);
+              if (dataBase64.length > 8_000_000) continue;
+              refImages.push({ dataBase64, mimeType: blob.type });
+            } catch {
+              /* 取不到这张参考图就跳过它，其余照常。 */
+            }
+          }
+        }
+        if ((s["model"] ?? "") === "外部模型") {
+          const packRefs = await collectPackRefs(node);
+          refImages.unshift(...packRefs.slice(0, Math.max(0, 4 - refImages.length)));
+        }
+        return api.jjGenerateImage({ nodeId: node.id, refImages });
+      }
+      if (node.kind === "video") {
+        /* 外部模型通道：把连着的参考图（图片节点）在客户端内联成
+           base64 随请求带上，服务端按模型参数表当首尾帧 / 参考图
+           以像素喂给 /media/generate（服务端读不回 blob 字节，
+           与生图同一条路）。视频参考给不出公网直链、传不了像素，
+           只走文字清单。取不到的图跳过，服务端会在节点上如实
+           标注。 */
+        const s = parseSettings(node);
+        const refImages: { dataBase64: string; mimeType: string }[] = [];
+        if ((s["model"] ?? "") === "外部模型") {
+          const ups = edges
+            .filter((e) => e.toNodeId === node.id)
+            .map((e) => nodes.find((n) => n.id === e.fromNodeId))
+            .filter(
+              (n): n is NodeT => !!n && n.kind === "image" && !!n.mediaUrl,
+            )
+            .slice(0, 2);
+          for (const up of ups) {
+            const url = up.mediaUrl;
+            if (!url) continue;
+            try {
+              const r = await fetch(url);
+              if (!r.ok) continue;
+              const blob = await r.blob();
+              if (blob.type !== "image/png" && blob.type !== "image/jpeg")
+                continue;
+              const dataBase64 = await blobToBase64(blob);
+              if (dataBase64.length > 8_000_000) continue;
+              refImages.push({ dataBase64, mimeType: blob.type });
+            } catch {
+              /* 取不到这张参考图就跳过它，其余照常。 */
+            }
+          }
+        }
+        if ((s["model"] ?? "") === "外部模型") {
+          const packRefs = await collectPackRefs(node);
+          refImages.unshift(...packRefs.slice(0, Math.max(0, 2 - refImages.length)));
+        }
+        return api.jjGenerateVideo({ nodeId: node.id, refImages });
+      }
+      return api.jjGenerateVideo({ nodeId: node.id });
+    },
+    onSuccess: (res, node) => {
+      if (node.kind === "video" && "note" in res) {
+        genNoticeSawRef.current = false;
+        setGenNotice({ nodeId: node.id, text: res.note });
+      }
+      invalidate();
+    },
+    onError: (e) => {
+      setNotice(e instanceof Error ? e.message : String(e));
+      invalidate();
+    },
+  });
+
+  /* 批量队列：先预估，含付费弹窗确认总价才入队，全免费直接入队。
+     执行器在画布里按并发上限驱动现有生成动作，任务状态回写服务端，
+     刷新后排队任务继续跑、运行中的视频任务按节点状态对账。 */
+  const startBatch = async (ids: number[]): Promise<void> => {
+    if (ids.length === 0) return;
+    try {
+      const estimate = await api.jjEstimateBatch({ projectId, nodeIds: ids });
+      if (estimate.runnableCount === 0) {
+        setNotice(
+          `这批没有可生成的节点：${estimate.items
+            .map((i) => `${i.nodeTitle}（${i.skipReason}）`)
+            .join("；")}`,
+        );
+        return;
+      }
+      if (estimate.hasPaid) {
+        setPendingEstimate({ estimate, ids });
+        return;
+      }
+      const res = await api.jjEnqueueBatch({ projectId, nodeIds: ids });
+      setNotice(
+        `已加入批量队列 ${res.enqueued} 个任务（免费/走额度），按并发 ${batchConcurrency} 开跑`,
+      );
+      setBatchSelIds([]);
+      void batchTasksQuery.refetch();
+    } catch (e) {
+      setNotice(`批量入队失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  const batchRunningRef = useRef<Set<number>>(new Set());
+  useEffect(() => {
+    const tasks = batchTasksQuery.data?.tasks ?? [];
+    /* 对账：运行中任务的节点已落 done/error（视频异步或刷新后）就
+       把任务状态补上，不重复生成。 */
+    for (const t of tasks) {
+      if (t.status !== "running" || batchRunningRef.current.has(t.id)) continue;
+      const node = nodes.find((n) => n.id === t.nodeId);
+      if (!node) continue;
+      if (node.status === "done") {
+        void api
+          .jjUpdateBatchTask({ id: t.id, status: "done", error: "" })
+          .then(() => batchTasksQuery.refetch());
+      } else if (node.status === "error") {
+        void api
+          .jjUpdateBatchTask({
+            id: t.id,
+            status: "failed",
+            error: node.statusNote || "生成失败",
+          })
+          .then(() => batchTasksQuery.refetch());
+      }
+    }
+    const runningCount =
+      tasks.filter((t) => t.status === "running").length;
+    const slots = Math.max(0, batchConcurrency - runningCount);
+    if (slots === 0) return;
+    const queued = tasks
+      .filter((t) => t.status === "queued")
+      .sort((a, b) => a.id - b.id)
+      .slice(0, slots);
+    for (const t of queued) {
+      if (batchRunningRef.current.has(t.id)) continue;
+      const node = nodes.find((n) => n.id === t.nodeId);
+      if (!node) {
+        void api.jjUpdateBatchTask({
+          id: t.id,
+          status: "failed",
+          error: "节点已不存在",
+        });
+        continue;
+      }
+      batchRunningRef.current.add(t.id);
+      void (async () => {
+        try {
+          await api.jjUpdateBatchTask({ id: t.id, status: "running", error: "" });
+          void batchTasksQuery.refetch();
+          const res = await generate.mutateAsync(node);
+          if (node.kind === "video" && "note" in res && !res.ok) {
+            await api.jjUpdateBatchTask({
+              id: t.id,
+              status: "failed",
+              error: res.note,
+            });
+          } else if (node.kind !== "video") {
+            await api.jjUpdateBatchTask({ id: t.id, status: "done", error: "" });
+          }
+          /* 视频异步：任务保持 running，等节点状态对账落 done/failed。 */
+        } catch (e) {
+          await api
+            .jjUpdateBatchTask({
+              id: t.id,
+              status: "failed",
+              error: e instanceof Error ? e.message : String(e),
+            })
+            .catch(() => undefined);
+        } finally {
+          if (node.kind !== "video") batchRunningRef.current.delete(t.id);
+          else {
+            /* 视频任务交给对账；本地标记留到节点落定后由对账清理。 */
+            setTimeout(() => batchRunningRef.current.delete(t.id), 1000);
+          }
+          void batchTasksQuery.refetch();
+          invalidate();
+        }
+      })();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [batchTasksQuery.data, nodes, batchConcurrency]);
+
+  /* 角色包插入画布：文本节点带 characterPackId，连线到生成节点或
+     在提示词 @角色名即可注入锁词与参考图。 */
+  const insertPackNode = async (pack: PackT): Promise<void> => {
+    try {
+      const rect = boardRef.current?.getBoundingClientRect();
+      const v = viewRef.current;
+      const cx = rect ? (rect.width / 2 - v.x) / v.k : 0;
+      const cy = rect ? (rect.height / 2 - v.y) / v.k : 0;
+      const created = await api.jjCreateNode({
+        projectId,
+        kind: "text",
+        x: cx - 150,
+        y: cy - 100,
+      });
+      const layers = PACK_LAYERS.map(
+        (l) => `${l.label}：${String(pack[l.key as keyof PackT] ?? "") || "（未填）"}`,
+      ).join("\n");
+      await api.jjUpdateNode({
+        id: created.node.id,
+        title: `角色包 · ${pack.name}`,
+        content: `【角色锁定包】${pack.name}（${PACK_REF_LABEL[pack.refType]}参考 · 锁定${PACK_STRENGTH_LABEL[pack.lockStrength]}）\n${layers}\n负面词：${pack.negative || "（未填）"}\n用法：把这个节点连到图片/视频生成节点，或在提示词里 @${pack.name}，生成时自动注入锁词与参考图。`,
+        settingsJson: JSON.stringify({ characterPackId: String(pack.id) }),
+      });
+      setSelectedId(created.node.id);
+      setToolPanel(null);
+      invalidate();
+      setNotice(
+        `角色包「${pack.name}」已插入画布，连线到生成节点或 @${pack.name} 即可锁定外观`,
+      );
+    } catch (e) {
+      setNotice(`插入角色包失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  /* 上传图片顶部工具条的动作本体（2026-11-24 使用者要求）：都在
+   * 原图右侧新建节点承接、原图不动。生成类（高清 / 扩图 / 抠图）
+   * 把原图连过去当参考、用原图节点上选好的模型出图并直接开跑
+   * （外部模型时原图以像素传入，与节点生成的参考图通道同一条
+   * 路）；重绘只建好节点留给使用者写清怎么重绘再生成；提示词反
+   * 推把图送视觉模型、结果落成文本节点；宫格切图在浏览器里把原
+   * 图切块、逐块上传成节点。 */
+  const imageToolTarget = (source: NodeT): { x: number; y: number } => {
+    const tx = source.x + source.w + 60;
+    const stacked = nodes.filter(
+      (n) => Math.abs(n.x - tx) < 60 && n.y >= source.y - 8,
+    ).length;
+    return { x: tx, y: source.y + stacked * 36 };
+  };
+
+  const deriveImageNode = async (
+    source: NodeT,
+    opts: { suffix: string; prompt: string; generate: boolean },
+  ): Promise<void> => {
+    const s = parseSettings(source);
+    const settings: Record<string, string> = {
+      model: s["model"] ?? "Muse 图片",
+      aspect: s["aspect"] ?? "16:9",
+    };
+    if (s["extModel"]) settings["extModel"] = s["extModel"];
+    const at = imageToolTarget(source);
+    const res = await api.jjCreateNode({
+      projectId,
+      kind: "image",
+      x: at.x,
+      y: at.y,
+    });
+    const id = res.node.id;
+    const baseTitle = source.title.trim() || "图片";
+    await api.jjUpdateNode({
+      id,
+      title: `${baseTitle} · ${opts.suffix}`,
+      prompt: opts.prompt,
+      settingsJson: JSON.stringify(settings),
+    });
+    await api.jjCreateEdge({ projectId, fromNodeId: source.id, toNodeId: id });
+    if (opts.generate) {
+      const refImages: { dataBase64: string; mimeType: string }[] = [];
+      if (settings["model"] === "外部模型" && source.mediaUrl) {
+        try {
+          const r = await fetch(source.mediaUrl);
+          if (r.ok) {
+            const blob = await r.blob();
+            if (blob.type === "image/png" || blob.type === "image/jpeg") {
+              const dataBase64 = await blobToBase64(blob);
+              if (dataBase64.length <= 8_000_000)
+                refImages.push({ dataBase64, mimeType: blob.type });
+            }
+          }
+        } catch {
+          /* 取不到原图就纯文字生成，服务端会在节点上如实标注。 */
+        }
+      }
+      await api.jjGenerateImage({ nodeId: id, refImages });
+    }
+    setSelectedId(id);
+    invalidate();
+  };
+
+  const splitImageGrid = async (
+    source: NodeT,
+    rows: number,
+    cols: number,
+  ): Promise<void> => {
+    if (!source.mediaUrl) throw new Error("这张图读不到，没法切图");
+    const res = await fetch(source.mediaUrl);
+    if (!res.ok) throw new Error("这张图读不到，没法切图");
+    const blob = await res.blob();
+    const bmp = await createImageBitmap(blob);
+    try {
+      const tileW = Math.floor(bmp.width / cols);
+      const tileH = Math.floor(bmp.height / rows);
+      if (tileW < 8 || tileH < 8) throw new Error("图片太小，切不出宫格");
+      const nodeW = 300;
+      const nodeH = Math.min(
+        600,
+        Math.max(60, Math.round((nodeW * tileH) / tileW)),
+      );
+      const ox = source.x + source.w + 60;
+      const oy = source.y;
+      const baseTitle = source.title.trim() || "图片";
+      let lastId: number | null = null;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const canvas = document.createElement("canvas");
+          canvas.width = tileW;
+          canvas.height = tileH;
+          const g = canvas.getContext("2d");
+          if (!g) throw new Error("浏览器画布不可用，切不了图");
+          g.drawImage(
+            bmp,
+            c * tileW,
+            r * tileH,
+            tileW,
+            tileH,
+            0,
+            0,
+            tileW,
+            tileH,
+          );
+          /* 切片存 JPEG 不存 PNG：照片类内容 PNG 体积大好几倍，
+           * 逐块 base64 上传时容易把请求拖到确认超时（实测第 4 块
+           * 就栽在这上面）；JPEG 0.92 画质够用、体积小近一个量级。 */
+          const tile = await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob(resolve, "image/jpeg", 0.92),
+          );
+          if (!tile) throw new Error("切图失败");
+          const dataBase64 = await blobToBase64(tile);
+          const created = await api.jjCreateNode({
+            projectId,
+            kind: "image",
+            x: ox + c * (nodeW + 16),
+            y: oy + r * (nodeH + TITLE_H + 16),
+          });
+          const id = created.node.id;
+          await api.jjUpdateNode({
+            id,
+            title: `${baseTitle} · 宫格 ${r * cols + c + 1}`,
+            w: nodeW,
+            h: nodeH,
+          });
+          await api.jjUploadMedia({
+            nodeId: id,
+            dataBase64,
+            mimeType: "image/jpeg",
+            filename: `${baseTitle}-宫格${r * cols + c + 1}.jpg`,
+          });
+          await api.jjCreateEdge({
+            projectId,
+            fromNodeId: source.id,
+            toNodeId: id,
+          });
+          lastId = id;
+        }
+      }
+      if (lastId != null) setSelectedId(lastId);
+      invalidate();
+      setNotice(
+        `已把「${baseTitle}」切成 ${rows * cols} 块，排在原图右侧（每块都是一个图片节点）`,
+      );
+    } finally {
+      bmp.close();
+    }
+  };
+
+  const handleImageTool = async (
+    source: NodeT,
+    tool: ImageToolRequest,
+  ): Promise<void> => {
+    const baseTitle = source.title.trim() || "图片";
+    try {
+      if (tool.type === "hd") {
+        await deriveImageNode(source, {
+          suffix: "高清",
+          prompt:
+            "高清化这张参考图：画面内容、构图、主体、色彩与光影和原图完全一致，只提升清晰度、分辨率与细节表现，去除噪点、模糊与压缩痕迹，输出高清版本。",
+          generate: true,
+        });
+        setNotice("已在右侧新建「高清」节点并开始生成，原图不动");
+      } else if (tool.type === "expand") {
+        await deriveImageNode(source, {
+          suffix: "扩图",
+          prompt:
+            "扩图：以这张参考图为原图，把画面向四周自然延展扩展，补全画面之外的内容；原图的主体、风格、光影与透视保持一致，新旧画面衔接自然、看不出拼接痕迹。",
+          generate: true,
+        });
+        setNotice("已在右侧新建「扩图」节点并开始生成，原图不动");
+      } else if (tool.type === "cutout") {
+        await deriveImageNode(source, {
+          suffix: "抠图",
+          prompt:
+            "抠图：把这张参考图里的主体完整抠出来，彻底去除背景，输出只有主体、背景透明（PNG alpha）的图片；主体的内容、颜色、比例与细节和原图一致，边缘干净自然。",
+          generate: true,
+        });
+        setNotice("已在右侧新建「抠图」节点并开始生成，原图不动");
+      } else if (tool.type === "redraw") {
+        await deriveImageNode(source, {
+          suffix: "重绘",
+          prompt: "把这张参考图重新绘制一遍，保持构图与主体不变",
+          generate: false,
+        });
+        setNotice(
+          "已在右侧新建「重绘」节点并连好原图：在新节点的提示词里写清要怎么重绘，再点生成",
+        );
+      } else if (tool.type === "reverse") {
+        if (!source.mediaUrl) throw new Error("这张图读不到，没法反推");
+        const res = await fetch(source.mediaUrl);
+        if (!res.ok) throw new Error("这张图读不到，没法反推");
+        const blob = await res.blob();
+        const image = await imageForInference(blob);
+        const { prompt } = await api.jjDescribeImage({ image });
+        const at = imageToolTarget(source);
+        const created = await api.jjCreateNode({
+          projectId,
+          kind: "text",
+          x: at.x,
+          y: at.y,
+        });
+        await api.jjUpdateNode({
+          id: created.node.id,
+          title: `${baseTitle} · 反推提示词`,
+          prompt,
+          content: prompt,
+        });
+        await api.jjCreateEdge({
+          projectId,
+          fromNodeId: source.id,
+          toNodeId: created.node.id,
+        });
+        setSelectedId(created.node.id);
+        invalidate();
+        setNotice("反推好了：右侧文本节点里就是这张图的生成提示词");
+      } else if (tool.type === "grid") {
+        await splitImageGrid(source, tool.rows, tool.cols);
+      }
+    } catch (e) {
+      setNotice(
+        `操作失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+      invalidate();
+    }
+  };
+
+  /* 上传视频顶部工具条的动作本体（2026-11-24 使用者要求，与上传
+   * 图片那套同构）：高清 / 去字幕在原视频右侧新建视频节点、连好原
+   * 视频当参考、用原视频节点上选好的模型直接开跑生成，原视频不
+   * 动；提示词反推抽一帧画面送视觉模型、结果落成文本节点；片段截
+   * 取 / 画面裁剪把源视频字节送服务端 jjProcessVideo 用 ffmpeg 真
+   * 处理，产物落成右侧新节点。 */
+  const deriveVideoNode = async (
+    source: NodeT,
+    opts: { suffix: string; prompt: string; generate: boolean },
+  ): Promise<void> => {
+    const s = parseSettings(source);
+    const settings: Record<string, string> = {
+      model: s["model"] ?? "Muse Video",
+      aspect: s["aspect"] ?? "16:9",
+      duration: s["duration"] ?? "5s",
+    };
+    if (s["extModel"]) settings["extModel"] = s["extModel"];
+    const at = imageToolTarget(source);
+    const res = await api.jjCreateNode({
+      projectId,
+      kind: "video",
+      x: at.x,
+      y: at.y,
+    });
+    const id = res.node.id;
+    const baseTitle = source.title.trim() || "视频";
+    await api.jjUpdateNode({
+      id,
+      title: `${baseTitle} · ${opts.suffix}`,
+      prompt: opts.prompt,
+      settingsJson: JSON.stringify(settings),
+    });
+    await api.jjCreateEdge({ projectId, fromNodeId: source.id, toNodeId: id });
+    setSelectedId(id);
+    invalidate();
+    if (opts.generate) {
+      const gen = await api.jjGenerateVideo({ nodeId: id });
+      invalidate();
+      if (!gen.ok) setNotice(gen.note);
+    }
+  };
+
+  /* 从视频里抽一帧画面转成 JPEG Blob：反推用前 1/4 处（避开片头
+   * 黑场）；浮动工具条「截帧」传当前播放秒数、「尾帧续接」传
+   * "tail" 取尾帧（时长末尾前 0.12 秒，避开 seek 到正末尾取不到
+   * 画面的情况）。 */
+  const extractVideoFrame = async (
+    source: NodeT,
+    atOpt?: number | "tail",
+  ): Promise<Blob> => {
+    if (!source.mediaUrl) throw new Error("这段视频读不到，没法抽帧");
+    const url = await mediaObjectUrl(source.mediaUrl);
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = "auto";
+    v.src = url;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        v.onloadedmetadata = () => resolve();
+        v.onerror = () => reject(new Error("这段视频读不到，没法抽帧"));
+      });
+      const dur =
+        Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+      const at =
+        atOpt === "tail"
+          ? Math.max(0, dur - 0.12)
+          : typeof atOpt === "number"
+            ? Math.min(Math.max(0, atOpt), Math.max(0, dur - 0.05))
+            : dur > 0
+              ? Math.min(1, dur / 4)
+              : 0;
+      if (at > 0) {
+        await new Promise<void>((resolve, reject) => {
+          v.onseeked = () => resolve();
+          v.onerror = () => reject(new Error("这段视频读不到，没法抽帧"));
+          v.currentTime = at;
+        });
+      }
+      if (v.videoWidth <= 0 || v.videoHeight <= 0)
+        throw new Error("这段视频读不到画面，没法抽帧");
+      const scale = Math.min(
+        1,
+        2048 / Math.max(v.videoWidth, v.videoHeight),
+      );
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(v.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(v.videoHeight * scale));
+      const g = canvas.getContext("2d");
+      if (!g) throw new Error("浏览器画布不可用，没法反推");
+      g.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const out = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/jpeg", 0.9),
+      );
+      if (!out) throw new Error("抽帧失败");
+      return out;
+    } finally {
+      v.removeAttribute("src");
+      v.load();
+    }
+  };
+
+  const processVideoToNode = async (
+    source: NodeT,
+    tool:
+      | { type: "trim"; startSec: number; endSec: number }
+      | { type: "crop"; ratioW: number; ratioH: number; label: string },
+  ): Promise<void> => {
+    if (!source.mediaUrl) throw new Error("这段视频读不到，处理不了");
+    const res = await fetch(source.mediaUrl);
+    if (!res.ok) throw new Error("这段视频读不到，处理不了");
+    const blob = await res.blob();
+    if (blob.size > 25 * 1024 * 1024)
+      throw new Error("视频太大（超过 25MB），处理不了");
+    const at = imageToolTarget(source);
+    const created = await api.jjCreateNode({
+      projectId,
+      kind: "video",
+      x: at.x,
+      y: at.y,
+    });
+    const id = created.node.id;
+    const baseTitle = source.title.trim() || "视频";
+    await api.jjUpdateNode({
+      id,
+      title:
+        tool.type === "trim"
+          ? `${baseTitle} · 片段截取`
+          : `${baseTitle} · 画面裁剪 ${tool.label}`,
+      w: source.w,
+      h:
+        tool.type === "crop"
+          ? Math.min(
+              600,
+              Math.max(
+                60,
+                Math.round((source.w * tool.ratioH) / tool.ratioW),
+              ),
+            )
+          : source.h,
+    });
+    await api.jjCreateEdge({ projectId, fromNodeId: source.id, toNodeId: id });
+    setSelectedId(id);
+    invalidate();
+    const dataBase64 = await blobToBase64(blob);
+    const done = await api.jjProcessVideo({
+      sourceNodeId: source.id,
+      targetNodeId: id,
+      op: tool.type,
+      dataBase64,
+      ...(tool.type === "trim"
+        ? { startSec: tool.startSec, endSec: tool.endSec }
+        : { ratioW: tool.ratioW, ratioH: tool.ratioH }),
+    });
+    invalidate();
+    setNotice(done.note);
+  };
+
+  const handleVideoTool = async (
+    source: NodeT,
+    tool: VideoToolRequest,
+  ): Promise<void> => {
+    const baseTitle = source.title.trim() || "视频";
+    try {
+      if (tool.type === "hd") {
+        await deriveVideoNode(source, {
+          suffix: "高清",
+          prompt:
+            "高清化这段参考视频：画面内容、镜头运动、人物、构图、色彩与光影和原视频完全一致，只提升清晰度、分辨率与细节表现，去除噪点、模糊与压缩痕迹，输出高清版本。",
+          generate: true,
+        });
+        setNotice("已在右侧新建「高清」节点并开始生成，原视频不动");
+      } else if (tool.type === "desub") {
+        await deriveVideoNode(source, {
+          suffix: "去字幕",
+          prompt:
+            "把这段参考视频重新生成一遍：画面内容、镜头运动、人物、构图、色彩与原视频保持一致，但彻底去掉画面里的字幕、文字与水印，被文字遮住的画面自然补全，输出没有任何文字的干净画面。",
+          generate: true,
+        });
+        setNotice("已在右侧新建「去字幕」节点并开始生成，原视频不动");
+      } else if (tool.type === "reverse") {
+        const frame = await extractVideoFrame(source);
+        const image = await imageForInference(frame);
+        const { prompt } = await api.jjDescribeImage({ image });
+        const at = imageToolTarget(source);
+        const created = await api.jjCreateNode({
+          projectId,
+          kind: "text",
+          x: at.x,
+          y: at.y,
+        });
+        await api.jjUpdateNode({
+          id: created.node.id,
+          title: `${baseTitle} · 反推提示词`,
+          prompt,
+          content: prompt,
+        });
+        await api.jjCreateEdge({
+          projectId,
+          fromNodeId: source.id,
+          toNodeId: created.node.id,
+        });
+        setSelectedId(created.node.id);
+        invalidate();
+        setNotice(
+          "反推好了：右侧文本节点里就是这段视频（抽帧画面）的生成提示词",
+        );
+      } else if (tool.type === "trim" || tool.type === "crop") {
+        await processVideoToNode(source, tool);
+      }
+    } catch (e) {
+      setNotice(`操作失败：${e instanceof Error ? e.message : String(e)}`);
+      invalidate();
+    }
+  };
+
+  const toWorld = (clientX: number, clientY: number) => {
+    const rect = boardRef.current?.getBoundingClientRect() ?? null;
+    const v = viewRef.current;
+    const { x: bx, y: by } = boardXY(clientX, clientY, rect);
+    return { x: (bx - v.x) / v.k, y: (by - v.y) / v.k, bx, by };
+  };
+
+  const zoomAt = (bx: number, by: number, nextK: number) => {
+    const v = viewRef.current;
+    const k = Math.min(2.5, Math.max(0.25, nextK));
+    const wx = (bx - v.x) / v.k;
+    const wy = (by - v.y) / v.k;
+    setView({ k, x: bx - wx * k, y: by - wy * k });
+  };
+
+  /* wheel zoom (native listener so preventDefault works) */
+  useEffect(() => {
+    const el = boardRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const { x: bx, y: by } = boardXY(e.clientX, e.clientY, rect);
+      const v = viewRef.current;
+      zoomAt(bx, by, v.k * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /* Escape closes the expanded viewer */
+  useEffect(() => {
+    if (!expand) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExpand(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [expand]);
+
+  /* Escape also closes the floating canvas menus (create / node / connect);
+   * until now they could only be dismissed by tapping somewhere else. */
+  useEffect(() => {
+    if (!createMenu && !ctxMenu && !edgeCreateMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCreateMenu(null);
+        setCtxMenu(null);
+        setEdgeCreateMenu(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [createMenu, ctxMenu, edgeCreateMenu]);
+
+  /* window-level move/up for drags, pans and pinches */
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const g = gestureRef.current;
+      if (pointersRef.current.has(e.pointerId)) {
+        pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (!g) return;
+      if (g.type === "marquee") {
+        const rect = boardRef.current?.getBoundingClientRect() ?? null;
+        const { x: bx, y: by } = boardXY(e.clientX, e.clientY, rect);
+        setMarqueeRect({ x1: g.sx, y1: g.sy, x2: bx, y2: by });
+      } else if (g.type === "pan") {
+        const pd = boardDelta(e.clientX - g.startX, e.clientY - g.startY);
+        setView((v) => ({
+          ...v,
+          x: g.viewX + pd.x,
+          y: g.viewY + pd.y,
+        }));
+      } else if (g.type === "node") {
+        const w = toWorld(e.clientX, e.clientY);
+        const nx = w.x - g.dx;
+        const ny = w.y - g.dy;
+        // "Moved" must compare against the node's position when the drag
+        // started, not against 0: node coordinates are almost never 0, so
+        // the old check marked every plain click as a drag and fired a
+        // position save (plus a full refetch) on every node click.
+        if (Math.hypot(nx - g.ox, ny - g.oy) > 0.5) g.moved = true;
+        setLocalNodes((prev) =>
+          (prev ?? nodes).map((n) => (n.id === g.id ? { ...n, x: nx, y: ny } : n)),
+        );
+      } else if (g.type === "edge") {
+        // Draw the in-progress line imperatively: a setState per pointermove
+        // re-renders the whole canvas and the line visibly jerks (抽) behind
+        // the pointer, especially on touch devices.
+        const w = toWorld(e.clientX, e.clientY);
+        const from = (localNodes ?? nodes).find((n) => n.id === g.fromId);
+        const path = tempEdgeRef.current;
+        if (from && path) {
+          const start = g.side === "right" ? anchorOut(from) : anchorIn(from);
+          path.setAttribute("d", edgePath(start, { x: w.x, y: w.y }));
+        }
+      } else if (g.type === "pinch") {
+        const pts = [...pointersRef.current.values()];
+        if (pts.length >= 2 && pts[0] && pts[1]) {
+          const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+          const rect = boardRef.current?.getBoundingClientRect() ?? null;
+          const mid = boardXY(
+            (pts[0].x + pts[1].x) / 2,
+            (pts[0].y + pts[1].y) / 2,
+            rect,
+          );
+          const mx = mid.x;
+          const my = mid.y;
+          const k = Math.min(2.5, Math.max(0.25, g.k0 * (d / Math.max(1, g.d0))));
+          setView({ k, x: mx - g.wx * k, y: my - g.wy * k });
+        }
+      }
+    };
+    const onUp = (e: PointerEvent) => {
+      pointersRef.current.delete(e.pointerId);
+      const g = gestureRef.current;
+      if (!g) return;
+      if (g.type === "marquee") {
+        const rect = boardRef.current?.getBoundingClientRect() ?? null;
+        const { x: bx, y: by } = boardXY(e.clientX, e.clientY, rect);
+        const v = viewRef.current;
+        const wx1 = (Math.min(g.sx, bx) - v.x) / v.k;
+        const wx2 = (Math.max(g.sx, bx) - v.x) / v.k;
+        const wy1 = (Math.min(g.sy, by) - v.y) / v.k;
+        const wy2 = (Math.max(g.sy, by) - v.y) / v.k;
+        const picked = (localNodes ?? nodes)
+          .filter(
+            (n) =>
+              n.kind !== "stage3d" &&
+              n.x + n.w >= wx1 &&
+              n.x <= wx2 &&
+              n.y + n.h >= wy1 &&
+              n.y <= wy2,
+          )
+          .map((n) => n.id);
+        setBatchSelIds(picked);
+        setMarqueeRect(null);
+        if (picked.length > 0) {
+          setNotice(`已框选 ${picked.length} 个节点，可加入批量队列`);
+        }
+      } else if (g.type === "node") {
+        draggingRef.current = false;
+        if (g.moved) {
+          const n = (localNodes ?? nodes).find((it) => it.id === g.id);
+          if (n) updateNode.mutate({ id: n.id, x: n.x, y: n.y });
+        }
+      } else if (g.type === "edge") {
+        const el = document.elementFromPoint(e.clientX, e.clientY);
+        const nodeEl = el?.closest("[data-node-id]");
+        const targetId = nodeEl ? Number(nodeEl.getAttribute("data-node-id")) : NaN;
+        if (!Number.isNaN(targetId) && targetId !== g.fromId) {
+          if (g.side === "right") {
+            createEdge.mutate({ fromNodeId: g.fromId, toNodeId: targetId });
+          } else {
+            createEdge.mutate({ fromNodeId: targetId, toNodeId: g.fromId });
+          }
+          pendingConnectRef.current = null;
+        } else if (
+          Number.isNaN(targetId) &&
+          Math.hypot(e.clientX - g.sx, e.clientY - g.sy) > 8 &&
+          el != null &&
+          boardRef.current?.contains(el)
+        ) {
+          // dropped on empty canvas: offer to create a node here and connect it
+          const w = toWorld(e.clientX, e.clientY);
+          // The drag gesture is over and this menu takes its place; clear
+          // the click-to-connect state the port press armed, otherwise
+          // cancelling the menu leaves it armed and the next innocent node
+          // click completes a connection the user no longer expects.
+          pendingConnectRef.current = null;
+          setEdgeCreateMenu({
+            wx: w.x,
+            wy: w.y,
+            cx: e.clientX,
+            cy: e.clientY,
+            fromId: g.fromId,
+            side: g.side,
+          });
+        }
+        setEdgeDrag(null);
+      }
+      if (g.type !== "pinch" || pointersRef.current.size < 2) {
+        gestureRef.current = null;
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localNodes, nodes]);
+
+  const onBoardPointerDown = (e: React.PointerEvent) => {
+    if (e.target !== boardRef.current) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const pts = [...pointersRef.current.values()];
+    if (pts.length === 2 && pts[0] && pts[1]) {
+      const rect = boardRef.current?.getBoundingClientRect() ?? null;
+      const mid = boardXY(
+        (pts[0].x + pts[1].x) / 2,
+        (pts[0].y + pts[1].y) / 2,
+        rect,
+      );
+      const mx = mid.x;
+      const my = mid.y;
+      const v = viewRef.current;
+      gestureRef.current = {
+        type: "pinch",
+        d0: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+        k0: v.k,
+        cx: mx,
+        cy: my,
+        wx: (mx - v.x) / v.k,
+        wy: (my - v.y) / v.k,
+      };
+      return;
+    }
+    if (e.shiftKey || marqueeMode) {
+      const rect = boardRef.current?.getBoundingClientRect() ?? null;
+      const { x: bx, y: by } = boardXY(e.clientX, e.clientY, rect);
+      gestureRef.current = { type: "marquee", sx: bx, sy: by };
+      setMarqueeRect({ x1: bx, y1: by, x2: bx, y2: by });
+      return;
+    }
+    const v = viewRef.current;
+    gestureRef.current = {
+      type: "pan",
+      startX: e.clientX,
+      startY: e.clientY,
+      viewX: v.x,
+      viewY: v.y,
+    };
+    setSelectedId(null);
+    setSelectedEdgeId(null);
+    setEdgeScissors(null);
+    setCtxMenu(null);
+    setCreateMenu(null);
+    setEdgeCreateMenu(null);
+    pendingConnectRef.current = null;
+  };
+
+  const onBoardPointerUp = (e: React.PointerEvent) => {
+    if (e.target !== boardRef.current) return;
+    if (e.pointerType === "mouse") return;
+    const now = Date.now();
+    const last = lastTapRef.current;
+    if (last && now - last.t < 350 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 40) {
+      const w = toWorld(e.clientX, e.clientY);
+      setCreateMenu({ wx: w.x, wy: w.y, cx: e.clientX, cy: e.clientY });
+      lastTapRef.current = null;
+    } else {
+      lastTapRef.current = { t: now, x: e.clientX, y: e.clientY };
+    }
+  };
+
+  const createAtCenter = (kind: Kind) => {
+    const rect = boardRef.current?.getBoundingClientRect();
+    const w = toWorld(
+      (rect?.left ?? 0) + (rect?.width ?? 300) / 2,
+      (rect?.top ?? 0) + (rect?.height ?? 300) / 2,
+    );
+    createNode.mutate({ kind, x: w.x - 150, y: w.y - 100 });
+  };
+
+  const handleNodeClickConnect = (node: NodeT, e: React.MouseEvent) => {
+    // Clicks on controls inside the node (生成 / 删除 / 上传 / selects…)
+    // also bubble up to this wrapper; they must not complete a pending
+    // click-to-connect as a side effect.
+    if (
+      (e.target as HTMLElement).closest(
+        "button,textarea,input,select,a,video,audio,[data-nodrag]",
+      )
+    ) {
+      return;
+    }
+    const pending = pendingConnectRef.current;
+    if (pending != null && pending.id !== node.id) {
+      if (pending.side === "right") {
+        createEdge.mutate({ fromNodeId: pending.id, toNodeId: node.id });
+      } else {
+        createEdge.mutate({ fromNodeId: node.id, toNodeId: pending.id });
+      }
+      pendingConnectRef.current = null;
+    }
+  };
+
+  const uploadToNode = async (node: NodeT, file: File) => {
+    if (file.size > 25 * 1024 * 1024) {
+      setNotice(`「${file.name}」超过 25MB，暂时传不上来，请换小一点的文件`);
+      return;
+    }
+    const typeOk =
+      (node.kind === "image" && file.type.startsWith("image/")) ||
+      (node.kind === "video" && file.type.startsWith("video/")) ||
+      (node.kind === "audio" && file.type.startsWith("audio/"));
+    if (!typeOk) {
+      setNotice(
+        `「${file.name}」和${KIND_LABEL[node.kind]}节点的类型对不上，已跳过`,
+      );
+      return;
+    }
+    setUploadingId(node.id);
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      await api.jjUploadMedia({
+        nodeId: node.id,
+        dataBase64,
+        mimeType,
+        filename: file.name,
+      });
+      invalidate();
+    } catch (err) {
+      setNotice(
+        `上传失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setUploadingId(null);
+    }
+  };
+
+  const centerWorld = () => {
+    const rect = boardRef.current?.getBoundingClientRect();
+    return toWorld(
+      (rect?.left ?? 0) + (rect?.width ?? 300) / 2,
+      (rect?.top ?? 0) + (rect?.height ?? 300) / 2,
+    );
+  };
+
+  /** Upload files as brand-new nodes: image/video/audio become media nodes,
+   *  text files become text nodes with the file's text as their content. */
+  const uploadNewFiles = async (
+    files: File[],
+    at?: { x: number; y: number },
+  ) => {
+    setBoardUploading(true);
+    try {
+      let i = 0;
+      for (const file of files) {
+        const isImage = file.type.startsWith("image/");
+        const isVideo = file.type.startsWith("video/");
+        const isAudio = file.type.startsWith("audio/");
+        const isText =
+          file.type.startsWith("text/") || /\.(txt|md)$/i.test(file.name);
+        if (!isImage && !isVideo && !isAudio && !isText) {
+          setNotice(
+            `「${file.name}」不是图片、视频、音频或文本文件，已跳过`,
+          );
+          continue;
+        }
+        if (file.size > 25 * 1024 * 1024) {
+          setNotice(`「${file.name}」超过 25MB，暂时传不上来，请换小一点的文件`);
+          continue;
+        }
+        const base = at ?? centerWorld();
+        const kind: Kind = isImage
+          ? "image"
+          : isVideo
+            ? "video"
+            : isAudio
+              ? "audio"
+              : "text";
+        const res = await api.jjCreateNode({
+          projectId,
+          kind,
+          x: base.x - 150 + i * 36,
+          y: base.y - 16 + i * 36,
+        });
+        const stem = file.name.replace(/\.[^.]+$/, "").slice(0, 40).trim();
+        if (stem) await api.jjUpdateNode({ id: res.node.id, title: stem });
+        setSelectedId(res.node.id);
+        if (isText) {
+          const text = await file.text();
+          await api.jjUpdateNode({ id: res.node.id, content: text });
+        } else {
+          await uploadToNode(res.node, file);
+        }
+        invalidate();
+        i += 1;
+      }
+      if (i > 0) {
+        setNotice(
+          "已上传到画布，连线或在提示词里 @ 它，就能给其他节点当参考（生成时以文字说明传入，不是像素级参考；音频节点还能在节点里选配音模型、把文本生成成配音）",
+        );
+      }
+    } catch (err) {
+      setNotice(
+        `上传失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setBoardUploading(false);
+    }
+  };
+
+  useEffect(() => setConfirmDeleteSel(false), [selectedId]);
+
+  /* Delete / Backspace removes the selected node or edge (not while typing) */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest("input, textarea, select, [contenteditable]")) return;
+      if (selectedId != null) {
+        e.preventDefault();
+        deleteNode.mutate(selectedId);
+      } else if (selectedEdgeId != null) {
+        e.preventDefault();
+        deleteEdge.mutate(selectedEdgeId);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, selectedEdgeId]);
+
+  const fitView = () => {
+    if (nodes.length === 0) {
+      setView({ x: 40, y: 24, k: 1 });
+      return;
+    }
+    const rect = boardRef.current?.getBoundingClientRect();
+    const vw = rect?.width ?? 800;
+    const vh = rect?.height ?? 600;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of nodes) {
+      minX = Math.min(minX, n.x);
+      minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + n.w);
+      maxY = Math.max(maxY, n.y + TITLE_H + n.h + 120);
+    }
+    const bw = Math.max(1, maxX - minX);
+    const bh = Math.max(1, maxY - minY);
+    const k = Math.min(
+      1.2,
+      Math.max(0.2, Math.min((vw - 32) / bw, (vh - 32) / bh)),
+    );
+    setView({
+      k,
+      x: (vw - bw * k) / 2 - minX * k,
+      y: (vh - bh * k) / 2 - minY * k,
+    });
+  };
+
+  const selectedEdge = edges.find((e) => e.id === selectedEdgeId) ?? null;
+  const selectedNode =
+    selectedId != null ? (nodeById.get(selectedId) ?? null) : null;
+
+  /* ---- 第一批开源借鉴升级的画布接线（2026-12-31） ---- */
+  useEffect(() => {
+    const el = boardRef.current;
+    if (!el) return;
+    const update = () =>
+      setBoardSize({ w: el.clientWidth || 800, h: el.clientHeight || 600 });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  /* Ctrl/⌘+K 打开/关闭命令面板（画布内任意处，包括输入框里——
+   * 这是命令面板的通用约定；Esc 在面板内关闭）。 */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const centerOnWorld = (wx: number, wy: number) => {
+    const rect = boardRef.current?.getBoundingClientRect();
+    const bw = rect?.width ?? boardSize.w;
+    const bh = rect?.height ?? boardSize.h;
+    setView((v) => ({ ...v, x: bw / 2 - wx * v.k, y: bh / 2 - wy * v.k }));
+  };
+
+  /* 搜索/分镜表/体检定位：选中并把节点移到视图中央；缩放太小
+   * 时顺带放大到看得清的程度。 */
+  const jumpToNode = (n: NodeT) => {
+    setSelectedId(n.id);
+    setSelectedEdgeId(null);
+    setToolPanel(null);
+    const rect = boardRef.current?.getBoundingClientRect();
+    const bw = rect?.width ?? boardSize.w;
+    const bh = rect?.height ?? boardSize.h;
+    setView((v) => {
+      const k = v.k < 0.55 ? 0.8 : v.k;
+      return {
+        k,
+        x: bw / 2 - (n.x + n.w / 2) * k,
+        y: bh / 2 - (n.y + (TITLE_H + n.h) / 2) * k,
+      };
+    });
+  };
+
+  const paletteActions: PaletteAction[] = [
+    ...CREATE_KINDS.map((kind) => ({
+      label: `新建${KIND_LABEL[kind]}节点`,
+      hint: "在当前视图中央新建",
+      run: () => createAtCenter(kind),
+    })),
+    {
+      label: "全图适配",
+      hint: "把全部节点收进当前视图",
+      run: fitView,
+    },
+    {
+      label: "打开分镜表",
+      hint: "按连线顺序列表，可导出 CSV / Markdown",
+      run: () => setToolPanel("storyboard"),
+    },
+    {
+      label: "角色锁定包",
+      hint: "跨项目复用的角色外观锁，插入画布连线或 @ 引用",
+      run: () => setToolPanel("packs"),
+    },
+    {
+      label: "批量队列",
+      hint: "勾选节点批量生成，先预估费用，含付费先确认",
+      run: () => setToolPanel("queue"),
+    },
+    {
+      label: "生成前体检",
+      hint: "检查提示词、引用、参考图、台词与通道配置",
+      run: () => setToolPanel("preflight"),
+    },
+    {
+      label: minimapOpen ? "收起小地图" : "打开小地图",
+      hint: "画布角落的节点分布与视口框",
+      run: () => setMinimapOpen((v) => !v),
+    },
+    {
+      label: "重置视图",
+      hint: "回到 100% 缩放与默认位置",
+      run: () => setView({ x: 40, y: 24, k: 1 }),
+    },
+  ];
+
+  /* 视频截帧/尾帧落成图片节点：抽帧（当前播放帧或尾帧）→ 右侧
+   * 新建图片节点上传帧图 → 连线回原视频。返回新节点位置供
+   * 尾帧续接接着建视频节点。 */
+  const frameToImageNode = async (
+    source: NodeT,
+    mode: "current" | "tail",
+  ): Promise<{ id: number; x: number; y: number; w: number }> => {
+    let atOpt: number | "tail" = "tail";
+    if (mode === "current") {
+      const el = boardRef.current?.querySelector<HTMLVideoElement>(
+        `[data-node-id="${source.id}"] video`,
+      );
+      atOpt = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    }
+    const frame = await extractVideoFrame(source, atOpt);
+    const bmp = await createImageBitmap(frame);
+    const nodeW = 300;
+    const nodeH = Math.min(
+      600,
+      Math.max(60, Math.round((nodeW * bmp.height) / Math.max(1, bmp.width))),
+    );
+    bmp.close();
+    const at = imageToolTarget(source);
+    const baseTitle = source.title.trim() || "视频";
+    const created = await api.jjCreateNode({
+      projectId,
+      kind: "image",
+      x: at.x,
+      y: at.y,
+    });
+    const id = created.node.id;
+    await api.jjUpdateNode({
+      id,
+      title: `${baseTitle} · ${mode === "tail" ? "尾帧" : "截帧"}`,
+      w: nodeW,
+      h: nodeH,
+    });
+    await api.jjUploadMedia({
+      nodeId: id,
+      dataBase64: await blobToBase64(frame),
+      mimeType: "image/jpeg",
+      filename: `${baseTitle}-${mode === "tail" ? "尾帧" : "截帧"}.jpg`,
+    });
+    await api.jjCreateEdge({
+      projectId,
+      fromNodeId: source.id,
+      toNodeId: id,
+    });
+    return { id, x: at.x, y: at.y, w: nodeW };
+  };
+
+  /* 选中节点浮动工具条的动作：生成图片拆网格（复用上传图已有
+   * 的宫格切图本体）、视频截帧为图片节点、尾帧续接（尾帧图片
+   * 节点 + 已连线并预填续接提示词的图生视频节点）。 */
+  const handleFloatTool = async (
+    source: NodeT,
+    tool:
+      | { type: "grid"; rows: number; cols: number }
+      | { type: "frame" }
+      | { type: "tail" },
+  ): Promise<void> => {
+    if (floatBusy) return;
+    setFloatBusy(tool.type);
+    setGridMenuOpen(false);
+    const baseTitle = source.title.trim() || KIND_LABEL[source.kind];
+    try {
+      if (tool.type === "grid") {
+        await splitImageGrid(source, tool.rows, tool.cols);
+      } else if (tool.type === "frame") {
+        const img = await frameToImageNode(source, "current");
+        setSelectedId(img.id);
+        invalidate();
+        setNotice(
+          `已把「${baseTitle}」当前帧截成图片节点，排在原视频右侧并连好线`,
+        );
+      } else {
+        const img = await frameToImageNode(source, "tail");
+        const s = parseSettings(source);
+        const settings: Record<string, string> = {
+          model: s["model"] ?? "Muse Video",
+          aspect: s["aspect"] ?? "16:9",
+          duration: s["duration"] ?? "5s",
+        };
+        if (s["extModel"]) settings["extModel"] = s["extModel"];
+        const created = await api.jjCreateNode({
+          projectId,
+          kind: "video",
+          x: img.x + img.w + 60,
+          y: img.y,
+        });
+        const vid = created.node.id;
+        await api.jjUpdateNode({
+          id: vid,
+          title: `${baseTitle} · 续接`,
+          prompt:
+            "承接上一镜尾帧继续：以连进来的尾帧图片为这一镜的起始画面，人物、场景、光影与画风和上一镜完全一致，动作与镜头运动从尾帧自然延续，不要跳切、不要换装换景。续接内容：在这里写清接下来发生什么。",
+          settingsJson: JSON.stringify(settings),
+        });
+        await api.jjCreateEdge({
+          projectId,
+          fromNodeId: img.id,
+          toNodeId: vid,
+        });
+        await api.jjCreateEdge({
+          projectId,
+          fromNodeId: source.id,
+          toNodeId: vid,
+        });
+        setSelectedId(vid);
+        invalidate();
+        setNotice(
+          `尾帧续接建好了：尾帧图片节点和「${baseTitle} · 续接」视频节点已连线，补清续接内容后点生成即可`,
+        );
+      }
+    } catch (e) {
+      setNotice(`操作失败：${e instanceof Error ? e.message : String(e)}`);
+      invalidate();
+    } finally {
+      setFloatBusy("");
+    }
+  };
+
+  const storyRows = storyboardRows(nodes, edges);
+  const healthIssues = preflightIssues(
+    nodes,
+    edges,
+    extSettings.data?.channels,
+  );
+
+  /* Opening a node from a mention chip or a connected-node
+   * thumbnail (owner 2026-11-16): show THAT node's enlarged content
+   * in the centre of the CURRENT screen — the expanded viewer's
+   * media view, content only, NO prompt box — instead of jumping
+   * the canvas to the node. The canvas, the selection and the panel
+   * being typed in stay exactly as they were; closing the viewer
+   * returns to them untouched (a PromptBox draft flushes on
+   * unmount, so switching the expanded prompt editor to this view
+   * never loses typed text). */
+  const previewNodeById = (id: number) => {
+    if (!nodeById.has(id)) return;
+    setExpand({ kind: "media", nodeId: id });
+  };
+
+  /* The × on a connected-node thumbnail above a prompt box: delete
+   * ONLY the edge between the two nodes — both nodes stay. */
+  const disconnectBetween = (aId: number, bId: number) => {
+    const e = edges.find(
+      (x) =>
+        (x.fromNodeId === aId && x.toNodeId === bId) ||
+        (x.fromNodeId === bId && x.toNodeId === aId),
+    );
+    if (e) deleteEdge.mutate(e.id);
+  };
+
+  /* Depth of field exists ONLY while a connection line is being
+   * pulled (owner 2026-11-17, same rule as the owner's own canvas,
+   * superseding the 2026-11-16 click-focus depth): for the duration
+   * of the pull every node except the pull source falls back dimmed
+   * and slightly blurred; clicking a node or a line dims nothing,
+   * and the moment the line lands everything is normal again. */
+  const nodeFocusDimmed = (n: NodeT): boolean => {
+    if (!edgeDrag) return false;
+    return n.id !== edgeDrag.fromId;
+  };
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col overscroll-none">
+      {/* Board upload input: ALWAYS mounted, deliberately outside the
+          collapsible toolbar below. It used to live inside the
+          toolbar's {toolbarOpen && ...} block while the toolbar starts
+          collapsed, so the input was not in the DOM at all,
+          boardFileRef.current was null, and the create menu's
+          「上传文件」 entry (and any other caller) clicked thin air —
+          the menu closed and nothing happened (user report
+          2026-11-24: 「这个上传文件，点了没有用」, screenshot shows the
+          toolbar collapsed). Keeping the input mounted at board level
+          makes every upload entry point work regardless of the
+          toolbar's open state. */}
+      <input
+        ref={boardFileRef}
+        type="file"
+        accept="image/*,video/*,audio/*,.txt,.md,text/plain"
+        multiple
+        className="hidden"
+        aria-label="选择要上传的文件（图片、视频、音频或文本）"
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          if (files.length > 0) {
+            const pos = pendingUploadPosRef.current;
+            pendingUploadPosRef.current = null;
+            void uploadNewFiles(files, pos ?? undefined);
+          }
+        }}
+      />
+      {/* canvas toolbar */}
+      {/* The arrow tab is fused to the left wall in BOTH states
+          (owner 2026-11-16: 「箭头收起要靠着墙」 / 「不要有缝隙」):
+          the wrap stays at left-0 open or closed and the tab keeps
+          its left rounding and left border off, so the tab's left
+          edge is the screen's left edge with zero seam — opening
+          the toolbar never lifts the tab off the wall. */}
+      <div
+        className="absolute left-0 top-14 z-40 flex items-start gap-1.5 sm:top-3"
+      >
+        <button
+          type="button"
+          aria-label={toolbarOpen ? "收起画布工具栏：只留一个箭头" : "展开画布工具栏"}
+          aria-expanded={toolbarOpen}
+          onClick={() => setToolbarOpen((v) => !v)}
+          className="flex h-7 w-6 shrink-0 items-center justify-center rounded-l-none rounded-r-[var(--radius)] border border-l-0 border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow"
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {toolbarOpen ? (
+              <path d="m14 6-6 6 6 6" />
+            ) : (
+              <path d="m10 6 6 6-6 6" />
+            )}
+          </svg>
+        </button>
+        {toolbarOpen && (
+          <div className="flex flex-wrap items-center gap-1.5 pr-3">
+        <span className="mr-1 hidden text-xs text-[var(--dim)] sm:inline">
+          新建：
+        </span>
+        {CREATE_KINDS.map((kind) => (
+          <button
+            key={kind}
+            type="button"
+            aria-label={`新建${KIND_LABEL[kind]}节点`}
+            onClick={() => createAtCenter(kind)}
+            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)]"
+          >
+            + {KIND_LABEL[kind]}
+          </button>
+        ))}
+        <span className="mx-1 hidden h-5 w-px bg-[var(--border)] sm:block" />
+        <button
+          type="button"
+          aria-label="上传文件作为节点（图片、视频、音频或文本）"
+          disabled={boardUploading}
+          onClick={() => {
+            pendingUploadPosRef.current = null;
+            boardFileRef.current?.click();
+          }}
+          className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-text)] disabled:opacity-40"
+        >
+          {boardUploading ? "上传中…" : "⬆ 上传主体"}
+        </button>
+        <span className="mx-1 hidden h-5 w-px bg-[var(--border)] sm:block" />
+        <button
+          type="button"
+          aria-label="缩小画布"
+          onClick={() => {
+            const rect = boardRef.current?.getBoundingClientRect();
+            zoomAt((rect?.width ?? 0) / 2, (rect?.height ?? 0) / 2, viewRef.current.k / 1.2);
+          }}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text)]"
+        >
+          −
+        </button>
+        <span className="min-w-10 text-center text-xs text-[var(--dim)]">
+          {Math.round(view.k * 100)}%
+        </span>
+        <button
+          type="button"
+          aria-label="放大画布"
+          onClick={() => {
+            const rect = boardRef.current?.getBoundingClientRect();
+            zoomAt((rect?.width ?? 0) / 2, (rect?.height ?? 0) / 2, viewRef.current.k * 1.2);
+          }}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text)]"
+        >
+          +
+        </button>
+        <button
+          type="button"
+          aria-label="重置视图"
+          onClick={() => setView({ x: 40, y: 24, k: 1 })}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+        >
+          重置视图
+        </button>
+        <button
+          type="button"
+          aria-label="适应画布显示全部节点"
+          onClick={fitView}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+        >
+          适应画布
+        </button>
+        <button
+          type="button"
+          aria-label="打开命令面板搜索节点（快捷键 Ctrl 或 Cmd 加 K）"
+          onClick={() => setPaletteOpen(true)}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+        >
+          ⌕ 搜索
+        </button>
+        <button
+          type="button"
+          aria-label="打开分镜表：按连线顺序列表并可导出"
+          onClick={() => setToolPanel("storyboard")}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+        >
+          分镜表
+        </button>
+        <button
+          type="button"
+          aria-label="生成前体检：检查提示词、引用、参考图、台词与通道配置"
+          onClick={() => setToolPanel("preflight")}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+        >
+          体检
+        </button>
+        {selectedNode ? (
+          <>
+            <button
+              type="button"
+              aria-label={`复制节点 ${nodeLabel(selectedNode)}`}
+              disabled={duplicateNode.isPending}
+              onClick={() => duplicateNode.mutate(selectedNode.id)}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+            >
+              复制节点
+            </button>
+            {confirmDeleteSel ? (
+              <button
+                type="button"
+                aria-label="确认删除选中的节点"
+                onClick={() => deleteNode.mutate(selectedNode.id)}
+                className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-text)]"
+              >
+                确认删除
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-label="删除选中的节点"
+                onClick={() => setConfirmDeleteSel(true)}
+                className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+              >
+                删除节点
+              </button>
+            )}
+          </>
+        ) : null}
+        {selectedEdge ? (
+          <button
+            type="button"
+            aria-label="删除选中的连线"
+            onClick={() => deleteEdge.mutate(selectedEdge.id)}
+            className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-text)]"
+          >
+            删除连线
+          </button>
+        ) : null}
+        {/* 3D 导演台：点一下在当前视图正中新建一个导演台节点。节点打开的是完整导演台（DirectorDeskApp，功能完整不精简）。九尾不带技能库入口。 */}
+        <button
+          type="button"
+          aria-label="3D 导演台：在画布正中新建一个导演台节点"
+          onClick={() => {
+            const rect = boardRef.current?.getBoundingClientRect();
+            const v = viewRef.current;
+            const cx = rect ? (rect.width / 2 - v.x) / v.k : 0;
+            const cy = rect ? (rect.height / 2 - v.y) / v.k : 0;
+            createNode.mutate({ kind: "stage3d", x: cx - 190, y: cy - 160 });
+          }}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)]"
+        >
+          3D 导演台
+        </button>
+          </div>
+        )}
+      </div>
+
+      {notice || genNotice ? (
+        <div className="absolute left-1/2 top-28 z-40 w-max max-w-[92vw] -translate-x-1/2 sm:top-14 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)] shadow">
+          {notice || genNotice?.text}
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => {
+              setNotice("");
+              setGenNotice(null);
+              genNoticeSawRef.current = false;
+            }}
+            className="ml-2 text-[var(--dim)]"
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
+
+      {/* 第一批开源借鉴升级的常驻入口（2026-12-31）：左下角三键
+          不依赖折叠工具栏，手机上也点得到；小地图在右下角可
+          折叠，收起后留一个小键重新打开。都不遮顶部工具栏。 */}
+      <div className="absolute bottom-3 left-3 z-40 flex max-w-[calc(100vw-170px)] flex-wrap gap-1.5">
+        <button
+          type="button"
+          aria-label="打开命令面板搜索节点（快捷键 Ctrl 或 Cmd 加 K）"
+          onClick={() => setPaletteOpen(true)}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          ⌕ 搜索
+        </button>
+        <button
+          type="button"
+          aria-label="打开分镜表：按连线顺序列表并可导出"
+          onClick={() => setToolPanel("storyboard")}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          分镜表
+        </button>
+        <button
+          type="button"
+          aria-label={
+            healthIssues.length > 0
+              ? `生成前体检：发现 ${healthIssues.length} 条问题或提醒，点开查看`
+              : "生成前体检：检查提示词、引用、参考图、台词与通道配置"
+          }
+          onClick={() => setToolPanel("preflight")}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          体检
+          {healthIssues.length > 0 ? (
+            <span className="ml-1 rounded-full bg-red-500/25 px-1.5 py-0.5 text-[10px] text-red-200">
+              {healthIssues.length}
+            </span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          aria-label="打开角色锁定包库：跨项目复用的角色外观锁"
+          onClick={() => setToolPanel("packs")}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          角色包
+        </button>
+        <button
+          type="button"
+          aria-label="打开批量生成队列：勾选节点批量生成并预估费用"
+          onClick={() => setToolPanel("queue")}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          队列
+          {(batchTasksQuery.data?.tasks ?? []).some(
+            (t) => t.status === "queued" || t.status === "running",
+          ) ? (
+            <span className="ml-1 rounded-full bg-[var(--accent)]/30 px-1.5 py-0.5 text-[10px] text-[var(--text)]">
+              {
+                (batchTasksQuery.data?.tasks ?? []).filter(
+                  (t) => t.status === "queued" || t.status === "running",
+                ).length
+              }
+            </span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          aria-label={
+            marqueeMode
+              ? "关闭框选模式（当前在画布上拖动是框选节点）"
+              : "打开框选模式：在画布上拖动框选节点加入批量队列，桌面也可按住 Shift 拖动"
+          }
+          aria-pressed={marqueeMode}
+          onClick={() => setMarqueeMode((v) => !v)}
+          className={`rounded-[var(--radius)] border px-3 py-2 text-xs font-medium shadow ${
+            marqueeMode
+              ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-text)]"
+              : "border-[var(--border)] bg-[var(--surface)]/95 text-[var(--text)]"
+          }`}
+        >
+          框选
+        </button>
+      </div>
+      {batchSelIds.length > 0 ? (
+        <div className="absolute bottom-16 left-3 z-40 flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)] shadow-xl">
+          <span>已框选 {batchSelIds.length} 个节点</span>
+          <button
+            type="button"
+            aria-label="把框选的节点预估并加入批量队列"
+            onClick={() => void startBatch(batchSelIds)}
+            className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 font-semibold text-[var(--accent-text)]"
+          >
+            加入批量队列
+          </button>
+          <button
+            type="button"
+            aria-label="清除框选"
+            onClick={() => setBatchSelIds([])}
+            className="rounded-[var(--radius)] border border-[var(--border)] px-2 py-1.5 text-[var(--dim)]"
+          >
+            清除
+          </button>
+        </div>
+      ) : null}
+      {marqueeRect ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute z-30 border border-[var(--accent)] bg-[var(--accent)]/15"
+          style={{
+            left: Math.min(marqueeRect.x1, marqueeRect.x2),
+            top: Math.min(marqueeRect.y1, marqueeRect.y2),
+            width: Math.abs(marqueeRect.x2 - marqueeRect.x1),
+            height: Math.abs(marqueeRect.y2 - marqueeRect.y1),
+          }}
+        />
+      ) : null}
+      {minimapOpen ? (
+        <CanvasMinimap
+          nodes={nodes}
+          view={view}
+          boardW={boardSize.w}
+          boardH={boardSize.h}
+          selectedId={selectedId}
+          onCenterWorld={centerOnWorld}
+          onFit={fitView}
+          onClose={() => setMinimapOpen(false)}
+        />
+      ) : (
+        <button
+          type="button"
+          aria-label="打开小地图"
+          onClick={() => setMinimapOpen(true)}
+          className="absolute bottom-3 right-3 z-40 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          小地图
+        </button>
+      )}
+
+      {/* 选中节点浮动工具条（借鉴 xyflow NodeToolbar 设计）：
+          生成图片（上传图已有宫格切图，不重复）出现「拆网格」；
+          视频节点出现「截帧为图片节点」「尾帧续接」。浮在节点
+          上方屏幕坐标处，不随缩放变形，手机可点。 */}
+      {selectedNode &&
+      ((selectedNode.kind === "image" && selectedNode.mediaUrl) ||
+        (selectedNode.kind === "video" && selectedNode.mediaUrl) ||
+        (selectedNode.kind === "audio" && selectedNode.mediaUrl) ||
+        selectedNode.takeCount > 0) ? (
+        <div
+          className="absolute z-40 -translate-x-1/2"
+          style={{
+            left: Math.min(
+              Math.max(
+                view.x + (selectedNode.x + selectedNode.w / 2) * view.k,
+                110,
+              ),
+              Math.max(110, boardSize.w - 110),
+            ),
+            top: Math.max(8, view.y + selectedNode.y * view.k - 46),
+          }}
+        >
+          <div className="flex flex-col items-center">
+          {(selectedNode.kind === "image" && !selectedNode.fromUpload) ||
+          selectedNode.kind === "video" ? (
+          <div className="flex items-center gap-0.5 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 shadow-xl">
+            {selectedNode.kind === "image" ? (
+              <span className="relative">
+                <button
+                  type="button"
+                  aria-label="拆网格：把这张图切成宫格小图，每块建成一个图片节点排在右侧并连线回原图"
+                  aria-expanded={gridMenuOpen}
+                  disabled={!!floatBusy}
+                  onClick={() => setGridMenuOpen((v) => !v)}
+                  className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+                >
+                  {floatBusy === "grid" ? "拆网格中…" : "拆网格"} ▾
+                </button>
+                {gridMenuOpen ? (
+                  <span
+                    role="menu"
+                    aria-label="选择拆网格规格"
+                    className="absolute left-1/2 top-full z-40 mt-2 block -translate-x-1/2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-xl"
+                  >
+                    {[2, 3].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        role="menuitem"
+                        aria-label={`拆成 ${n} 乘 ${n} 网格，共 ${n * n} 个图片节点`}
+                        onClick={() =>
+                          void handleFloatTool(selectedNode, {
+                            type: "grid",
+                            rows: n,
+                            cols: n,
+                          })
+                        }
+                        className="block w-full rounded px-3 py-1.5 text-left text-[13px] text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                      >
+                        {n}×{n}（{n * n} 块）
+                      </button>
+                    ))}
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  aria-label="截帧为图片节点：取这段视频当前播放帧，建成图片节点排在右侧并连线"
+                  disabled={!!floatBusy}
+                  onClick={() =>
+                    void handleFloatTool(selectedNode, { type: "frame" })
+                  }
+                  className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+                >
+                  {floatBusy === "frame" ? "截帧中…" : "截帧为图片节点"}
+                </button>
+                <span className="h-4 w-px bg-[var(--border)]" aria-hidden="true" />
+                <button
+                  type="button"
+                  aria-label="尾帧续接：取尾帧建成图片节点，再自动建一个已连线并预填续接提示词的图生视频节点"
+                  disabled={!!floatBusy}
+                  onClick={() =>
+                    void handleFloatTool(selectedNode, { type: "tail" })
+                  }
+                  className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+                >
+                  {floatBusy === "tail" ? "续接建构中…" : "尾帧续接"}
+                </button>
+              </>
+            )}
+          </div>
+          ) : null}
+          <TakeStrip node={selectedNode} onChanged={invalidate} />
+          </div>
+        </div>
+      ) : null}
+
+      {paletteOpen ? (
+        <CommandPalette
+          nodes={nodes}
+          actions={paletteActions}
+          onPickNode={jumpToNode}
+          onClose={() => setPaletteOpen(false)}
+        />
+      ) : null}
+      {toolPanel === "storyboard" ? (
+        <StoryboardPanel
+          rows={storyRows}
+          projectName={data?.project.name ?? ""}
+          onPick={jumpToNode}
+          onClose={() => setToolPanel(null)}
+          onEnqueue={(ids) => {
+            setToolPanel(null);
+            void startBatch(ids);
+          }}
+        />
+      ) : null}
+      {toolPanel === "preflight" ? (
+        <PreflightPanel
+          issues={healthIssues}
+          nodeCount={nodes.length}
+          onPick={(nodeId) => {
+            const n = nodeById.get(nodeId);
+            if (n) jumpToNode(n);
+          }}
+          onClose={() => setToolPanel(null)}
+        />
+      ) : null}
+      {toolPanel === "packs" ? (
+        <CharacterPackPanel
+          nodes={nodes}
+          onInsert={(pack) => void insertPackNode(pack)}
+          onClose={() => setToolPanel(null)}
+        />
+      ) : null}
+      {toolPanel === "queue" ? (
+        <BatchQueuePanel
+          projectId={projectId}
+          nodes={nodes}
+          concurrency={batchConcurrency}
+          onConcurrency={setBatchConcurrency}
+          onStartBatch={startBatch}
+          onJump={(n) => {
+            setToolPanel(null);
+            jumpToNode(n);
+          }}
+          onClose={() => setToolPanel(null)}
+        />
+      ) : null}
+      {pendingEstimate ? (
+        <BatchEstimateConfirm
+          estimate={pendingEstimate.estimate}
+          onCancel={() => setPendingEstimate(null)}
+          onConfirm={() => {
+            const ids = pendingEstimate.ids;
+            setPendingEstimate(null);
+            void api
+              .jjEnqueueBatch({ projectId, nodeIds: ids })
+              .then((res) => {
+                setNotice(
+                  `已加入批量队列 ${res.enqueued} 个任务，预计 ¥${res.totalYuan.toFixed(2)}，按并发 ${batchConcurrency} 开跑`,
+                );
+                setBatchSelIds([]);
+                void batchTasksQuery.refetch();
+              })
+              .catch((e: unknown) =>
+                setNotice(
+                  `批量入队失败：${e instanceof Error ? e.message : String(e)}`,
+                ),
+              );
+          }}
+        />
+      ) : null}
+
+      {/* board */}
+      <div
+        ref={boardRef}
+        role="application"
+        aria-label="无限画布"
+        className="canvas-dots relative min-h-0 flex-1 touch-none select-none overflow-hidden overscroll-none"
+        style={{
+          backgroundPosition: `${view.x}px ${view.y}px`,
+          backgroundSize: `${22 * view.k}px ${22 * view.k}px`,
+        }}
+        onPointerDown={onBoardPointerDown}
+        onPointerUp={onBoardPointerUp}
+        onDoubleClick={(e) => {
+          if (e.target !== boardRef.current) return;
+          const w = toWorld(e.clientX, e.clientY);
+          setCreateMenu({ wx: w.x, wy: w.y, cx: e.clientX, cy: e.clientY });
+        }}
+        onContextMenu={(e) => {
+          if (e.target === boardRef.current) e.preventDefault();
+        }}
+      >
+        {project.isPending ? (
+          <p className="absolute inset-0 grid place-items-center text-sm text-[var(--dim)]">
+            加载画布中…
+          </p>
+        ) : project.isError ? (
+          <p className="absolute inset-0 grid place-items-center text-sm text-[var(--text)]">
+            画布加载失败，请返回项目列表重试
+          </p>
+        ) : nodes.length === 0 ? (
+          <p className="pointer-events-none absolute inset-0 grid place-items-center px-6 text-center text-sm leading-6 text-[var(--dim)]">
+            双击画布创建第一个节点，或点左上角「上传主体」传图片、视频、音频或文本进来
+            <br />
+            拖动平移 · 双指或滚轮缩放 · 长按节点打开菜单
+          </p>
+        ) : null}
+
+        <div
+          className="absolute left-0 top-0 size-0"
+          style={{
+            transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`,
+            transformOrigin: "0 0",
+          }}
+        >
+        {/* Edge layer — back inside the scaled world layer, under
+            the nodes, exactly as 九尾 had it before (owner
+            2026-11-17 correction: 「九尾改回原来那样，不要动九尾」).
+            The board-level SVG move and the thin pale-grey lines
+            were for the owner's own (dark) canvas only: lifted out
+            here, the layer sat over the board and node dragging
+            broke, and pale lines vanish on 九尾's light ground —
+            九尾's lines are black lines. Do not re-apply either
+            main-canvas line change here.
+            2026-11-24 更新：画布底色已与首页同步为深色岩板，黑线在
+            深底上看不见，使用者点名把连线改成白色（选中态仍为红）。 */}
+        <svg
+          className="absolute left-0 top-0"
+          style={{
+            width: 1,
+            height: 1,
+            overflow: "visible",
+            pointerEvents: "none",
+          }}
+          aria-hidden
+        >
+            {edges.map((edge) => {
+              const from = nodeById.get(edge.fromNodeId);
+              const to = nodeById.get(edge.toNodeId);
+              if (!from || !to) return null;
+              const d = edgePath(anchorOut(from), anchorIn(to));
+              const active = edge.id === selectedEdgeId;
+              /* Depth of field only while a line is being pulled
+               * (owner 2026-11-17): the lines already touching the
+               * pull source stand out at full strength and every
+               * other line recedes — only for the duration of the
+               * pull. Clicking a node or a line dims nothing. */
+              const touchesFocus =
+                edgeDrag != null &&
+                (edge.fromNodeId === edgeDrag.fromId ||
+                  edge.toNodeId === edgeDrag.fromId);
+              const anyFocus = edgeDrag != null;
+              return (
+                <g key={edge.id}>
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={14}
+                    style={{ pointerEvents: "stroke", cursor: "pointer" }}
+                    aria-label={`连线，单击变红选中并出现剪刀，点剪刀删除；双击直接删除这条线`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      /* Second press on the same line within 350ms =
+                       * double-click: cut the line directly (owner
+                       * 2026-11-16) — never the new-node list, which
+                       * only ever opens from empty canvas. */
+                      const lastTap = edgeTapRef.current;
+                      if (
+                        lastTap &&
+                        lastTap.id === edge.id &&
+                        Date.now() - lastTap.t < 350 &&
+                        Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 48
+                      ) {
+                        edgeTapRef.current = null;
+                        setEdgeScissors(null);
+                        deleteEdge.mutate(edge.id);
+                        return;
+                      }
+                      edgeTapRef.current = {
+                        id: edge.id,
+                        t: Date.now(),
+                        x: e.clientX,
+                        y: e.clientY,
+                      };
+                      setSelectedEdgeId(edge.id);
+                      setSelectedId(null);
+                      /* The scissors badge plants at the click point
+                       * and follows the pointer along the line. */
+                      cancelEdgeScissorsHide();
+                      const w = toWorld(e.clientX, e.clientY);
+                      setEdgeScissors({ id: edge.id, wx: w.x, wy: w.y });
+                    }}
+                    onPointerMove={(e) => {
+                      if (selectedEdgeId !== edge.id) return;
+                      if (e.buttons !== 0) return;
+                      cancelEdgeScissorsHide();
+                      const w = toWorld(e.clientX, e.clientY);
+                      setEdgeScissors((prev) =>
+                        prev &&
+                        prev.id === edge.id &&
+                        Math.hypot(prev.wx - w.x, prev.wy - w.y) < 3
+                          ? prev
+                          : { id: edge.id, wx: w.x, wy: w.y },
+                      );
+                    }}
+                    onPointerLeave={() => {
+                      cancelEdgeScissorsHide();
+                      edgeScissorsHideRef.current = window.setTimeout(
+                        () => setEdgeScissors(null),
+                        200,
+                      );
+                    }}
+                  />
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={active ? "#ef4444" : "#ffffff"}
+                    strokeWidth={active ? 2.4 : 1.6}
+                    opacity={
+                      active || touchesFocus
+                        ? 1
+                        : anyFocus
+                          ? 0.18
+                          : 0.85
+                    }
+                    style={{ pointerEvents: "none" }}
+                  />
+                </g>
+              );
+            })}
+            {pendingVisible.map((p, i) => {
+              const from = nodeById.get(p.fromNodeId);
+              const to = nodeById.get(p.toNodeId);
+              if (!from || !to) return null;
+              return (
+                <path
+                  key={`pending-${p.fromNodeId}-${p.toNodeId}-${i}`}
+                  d={edgePath(anchorOut(from), anchorIn(to))}
+                  fill="none"
+                  stroke="#ffffff"
+                  strokeWidth={1.6}
+                  opacity={0.5}
+                  style={{ pointerEvents: "none" }}
+                />
+              );
+            })}
+            {edgeDrag
+              ? (() => {
+                  const from = nodeById.get(edgeDrag.fromId);
+                  if (!from) return null;
+                  const start =
+                    edgeDrag.side === "right"
+                      ? anchorOut(from)
+                      : anchorIn(from);
+                  return (
+                    <path
+                      ref={tempEdgeRef}
+                      d={edgePath(start, { x: edgeDrag.wx, y: edgeDrag.wy })}
+                      fill="none"
+                      stroke="#ffffff"
+                      strokeWidth={1.8}
+                      opacity={0.9}
+                      style={{ pointerEvents: "none" }}
+                    />
+                  );
+                })()
+              : null}
+        </svg>
+
+          {/* Scissors badge for the clicked (red) line — a white
+              circle with red scissors at the click point, exactly
+              like the owner's own canvas; clicking it cuts the line. */}
+          {edgeScissors && selectedEdgeId === edgeScissors.id
+            ? (() => {
+                const scEdge = edges.find((e) => e.id === edgeScissors.id);
+                if (!scEdge) return null;
+                return (
+                  <button
+                    key={`scissors-${scEdge.id}`}
+                    type="button"
+                    aria-label="剪断这条连线"
+                    title="剪断这条连线"
+                    className="absolute z-20 grid size-[30px] place-items-center rounded-full border border-red-300 bg-white text-red-500 shadow-md hover:bg-red-500 hover:text-white"
+                    style={{
+                      left: edgeScissors.wx,
+                      top: edgeScissors.wy,
+                      transform: "translate(-50%, -50%)",
+                    }}
+                    onPointerEnter={cancelEdgeScissorsHide}
+                    onPointerLeave={() => setEdgeScissors(null)}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      deleteEdge.mutate(scEdge.id);
+                    }}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="6" cy="6" r="3" />
+                      <path d="M8.12 8.12 12 12" />
+                      <path d="M20 4 8.12 15.88" />
+                      <circle cx="6" cy="18" r="3" />
+                      <path d="M14.8 14.8 20 20" />
+                    </svg>
+                  </button>
+                );
+              })()
+            : null}
+
+          {nodes.map((node) => (
+            <div
+              key={node.id}
+              onClick={(e) => handleNodeClickConnect(node, e)}
+              style={{
+                opacity: nodeFocusDimmed(node) ? 0.4 : undefined,
+                filter: nodeFocusDimmed(node)
+                  ? "blur(1px) brightness(0.85)"
+                  : undefined,
+                transition: "opacity 150ms ease, filter 150ms ease",
+              }}
+            >
+              <NodeCard
+                node={node}
+                others={nodes.filter(
+                  (n) =>
+                    n.id !== node.id &&
+                    edges.some(
+                      (e) =>
+                        (e.fromNodeId === node.id && e.toNodeId === n.id) ||
+                        (e.fromNodeId === n.id && e.toNodeId === node.id),
+                    ),
+                )}
+                allOthers={nodes.filter((n) => n.id !== node.id)}
+                onDisconnectNode={(otherId) =>
+                  disconnectBetween(node.id, otherId)
+                }
+                onOpenNode={previewNodeById}
+                selected={selectedId === node.id}
+                uploading={uploadingId === node.id}
+                genPending={
+                  generate.isPending && generate.variables?.id === node.id
+                }
+                onSelect={() => {
+                  setSelectedId(node.id);
+                  setSelectedEdgeId(null);
+                }}
+                onDragStart={(e) => {
+                  const w = toWorld(e.clientX, e.clientY);
+                  draggingRef.current = true;
+                  gestureRef.current = {
+                    type: "node",
+                    id: node.id,
+                    dx: w.x - node.x,
+                    dy: w.y - node.y,
+                    ox: node.x,
+                    oy: node.y,
+                    moved: false,
+                  };
+                }}
+                onLongPress={(cx, cy) => {
+                  // The long-press opened the context menu: cancel any
+                  // node-drag gesture the same press started, and snap the
+                  // node back to its saved position, so it does not keep
+                  // following the pointer underneath the open menu.
+                  gestureRef.current = null;
+                  draggingRef.current = false;
+                  setLocalNodes(null);
+                  setConfirmCtxDelete(false);
+                  setCtxMenu({ nodeId: node.id, cx, cy });
+                }}
+                onPortDown={(e, side) => {
+                  const w = toWorld(e.clientX, e.clientY);
+                  pendingConnectRef.current = { id: node.id, side };
+                  /* Starting a pull ends any clicked-line state
+                   * (owner 2026-11-17): the red line and its scissors
+                   * belong to a finished click, not to the drag that
+                   * is starting now. */
+                  setSelectedEdgeId(null);
+                  setEdgeScissors(null);
+                  gestureRef.current = {
+                    type: "edge",
+                    fromId: node.id,
+                    side,
+                    sx: e.clientX,
+                    sy: e.clientY,
+                  };
+                  setEdgeDrag({
+                    fromId: node.id,
+                    side,
+                    wx: w.x,
+                    wy: w.y,
+                  });
+                }}
+                onExpandPrompt={() =>
+                  setExpand({ kind: "prompt", nodeId: node.id })
+                }
+                onExpandMedia={() =>
+                  setExpand({ kind: "media", nodeId: node.id })
+                }
+                onSavePrompt={(prompt) => updateNode.mutate({ id: node.id, prompt })}
+                onSaveTitle={(title) => updateNode.mutate({ id: node.id, title })}
+                onSaveContent={(content) =>
+                  updateNode.mutate({ id: node.id, content })
+                }
+                onSaveSettings={(s) =>
+                  updateNode.mutate({
+                    id: node.id,
+                    settingsJson: JSON.stringify(s),
+                  })
+                }
+                onMention={(fromNodeId) =>
+                  createEdge.mutate({ fromNodeId, toNodeId: node.id })
+                }
+                onUpload={(file) => void uploadToNode(node, file)}
+                onGenerate={() => generate.mutate(node)}
+                onImageTool={(tool) => handleImageTool(node, tool)}
+                onVideoTool={(tool) => handleVideoTool(node, tool)}
+                onDelete={() => deleteNode.mutate(node.id)}
+                onDeleteDeskExport={(kind, index) => {
+                  void (async () => {
+                    try {
+                      await api.jjDeleteDeskExport({
+                        nodeId: node.id,
+                        kind,
+                        ...(index != null ? { index } : {}),
+                      });
+                      invalidate();
+                    } catch (err) {
+                      setNotice(
+                        `删除导演台导出失败：${err instanceof Error ? err.message : String(err)}`,
+                      );
+                    }
+                  })();
+                }}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* expanded viewer: prompt editor / media preview */}
+      {expand
+        ? (() => {
+            const n = nodeById.get(expand.nodeId);
+            if (!n) return null;
+            if (n.kind === "stage3d" && expand.kind === "media") {
+              /* 打开导演台 (owner 2026-11-18): the FULL director's
+                 desk (DirectorDeskApp — the original test-space desk
+                 with the complete stage / mannequins / cameras /
+                 timeline, nothing trimmed), full-screen above the
+                 canvas, exactly like the main canvas's desk nodes.
+                 Its scenes are scoped to this node alone via
+                 JJ_DESK_OWNER_BASE + node id. Closing returns to the
+                 node; the canvas underneath never unmounts. One
+                 deliberate difference from the main canvas's desk:
+                 roamEnabled={false} — 九尾's desk carries no 漫游
+                 (owner 2026-11-18); the main canvas's 白模 keeps it. */
+              const ownerAssetId = JJ_DESK_OWNER_BASE + n.id;
+              return createPortal(
+                <div
+                  className="fixed inset-0 z-[200] overflow-y-auto bg-[var(--bg)]"
+                  role="dialog"
+                  aria-modal="true"
+                  data-desk-host="true"
+                  aria-label="3D 导演台：在里面摆舞台、人物、机位、灯光和镜头，关掉回到导演台节点"
+                >
+                  <Suspense
+                    fallback={
+                      <div className="flex min-h-full items-center justify-center p-6 text-center text-sm text-[var(--dim)]">
+                        正在打开 3D 导演台…第一次打开要多加载一会儿，稍等。
+                      </div>
+                    }
+                  >
+                    <DirectorDeskApp
+                      onExit={() => {
+                        void queryClient.invalidateQueries({
+                          queryKey: ["scene", ownerAssetId],
+                        });
+                        setExpand(null);
+                      }}
+                      nodeAssetId={ownerAssetId}
+                      jinjieProjectId={n.projectId}
+                      exitLabel="返回九尾"
+                      roamEnabled={false}
+                    />
+                  </Suspense>
+                </div>,
+                document.body,
+              );
+            }
+            /* The right-click download menu for this view's media
+             * (see mediaDlMenu state): rendered by the image and
+             * video branches below when it targets this node. */
+            const dlMenuEl =
+              mediaDlMenu && mediaDlMenu.nodeId === n.id ? (
+                <div
+                  className="fixed inset-0 z-[60]"
+                  onClick={() => setMediaDlMenu(null)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setMediaDlMenu(null);
+                  }}
+                >
+                  <div
+                    className="absolute min-w-36 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-xl"
+                    style={{
+                      left: Math.min(mediaDlMenu.x, window.innerWidth - 170),
+                      top: Math.min(mediaDlMenu.y, window.innerHeight - 64),
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      aria-label={
+                        n.kind === "image"
+                          ? "下载这张图片"
+                          : n.kind === "video"
+                            ? "下载这个视频"
+                            : n.kind === "audio"
+                              ? "下载这段音频"
+                              : "下载这段文本"
+                      }
+                      className="flex w-full items-center gap-2 rounded-[var(--radius)] px-3 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                      onClick={() => {
+                        setMediaDlMenu(null);
+                        const base = safeFileBase(
+                          n.title,
+                          `${KIND_LABEL[n.kind]}节点-${n.id}`,
+                        );
+                        /* Text nodes have no media file: their
+                         * content saves as a .txt (owner
+                         * 2026-11-16: right-click download in the
+                         * enlarged view covers all four kinds). */
+                        if (n.kind === "text") {
+                          const blob = new Blob([n.content], {
+                            type: "text/plain;charset=utf-8",
+                          });
+                          const obj = URL.createObjectURL(blob);
+                          triggerDownload(obj, `${base}.txt`);
+                          window.setTimeout(
+                            () => URL.revokeObjectURL(obj),
+                            60_000,
+                          );
+                          return;
+                        }
+                        const url = n.mediaUrl;
+                        if (!url) return;
+                        void (async () => {
+                          try {
+                            const res = await fetch(url);
+                            if (!res.ok)
+                              throw new Error(`HTTP ${res.status}`);
+                            const blob = await res.blob();
+                            const obj = URL.createObjectURL(blob);
+                            triggerDownload(
+                              obj,
+                              `${base}.${extFromMime(n.mimeType ?? blob.type, n.kind)}`,
+                            );
+                            window.setTimeout(
+                              () => URL.revokeObjectURL(obj),
+                              60_000,
+                            );
+                          } catch {
+                            triggerDownload(
+                              url,
+                              `${base}.${extFromMime(n.mimeType, n.kind)}`,
+                            );
+                          }
+                        })();
+                      }}
+                    >
+                      ⬇{" "}
+                      {n.kind === "image"
+                        ? "下载图片"
+                        : n.kind === "video"
+                          ? "下载视频"
+                          : n.kind === "audio"
+                            ? "下载音频"
+                            : "下载文本"}
+                    </button>
+                  </div>
+                </div>
+              ) : null;
+            return (
+              <div
+                className="fixed inset-0 z-50 grid place-items-center bg-black/50 px-3 py-4"
+                onClick={() => setExpand(null)}
+              >
+                <div
+                  role="dialog"
+                  aria-label={
+                    expand.kind === "prompt" ? "放大编辑提示词" : "放大查看"
+                  }
+                  className="flex max-h-[92dvh] w-full max-w-3xl flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-xl"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <p className="min-w-0 truncate text-sm font-medium text-[var(--text)]">
+                      {expand.kind === "prompt" ? "提示词 · " : ""}
+                      {nodeLabel(n)}
+                    </p>
+                    {/* Prompt editing keeps ONLY the 「完成」 button
+                        below (owner 2026-11-16: the enlarged panel
+                        keeps one button — 完成 — no separate
+                        close/收起 button next to it; both canvases).
+                        Media preview has no 完成， so it keeps 关闭. */}
+                    {expand.kind !== "prompt" ? (
+                      <span className="flex shrink-0 items-center gap-2">
+                        {/* A visible 下载 button in the enlarged
+                            view (owner 2026-11-19: on the phone
+                            there is no right-click, so the old
+                            right-click-only download read as
+                            「没反应」; this button always answers
+                            with a result line under the header). */}
+                        {(n.kind === "text" || n.mediaUrl) && (
+                          <button
+                            type="button"
+                            aria-label={
+                              n.kind === "image"
+                                ? "下载这张图片"
+                                : n.kind === "video"
+                                  ? "下载这个视频"
+                                  : n.kind === "audio"
+                                    ? "下载这段音频"
+                                    : "下载这段文本"
+                            }
+                            onClick={() => {
+                              const base = safeFileBase(
+                                n.title,
+                                `${KIND_LABEL[n.kind]}节点-${n.id}`,
+                              );
+                              if (n.kind === "text") {
+                                const blob = new Blob([n.content], {
+                                  type: "text/plain;charset=utf-8",
+                                });
+                                const obj = URL.createObjectURL(blob);
+                                triggerDownload(obj, `${base}.txt`);
+                                window.setTimeout(
+                                  () => URL.revokeObjectURL(obj),
+                                  60_000,
+                                );
+                                setExpandDlNote("已开始下载文本文件。");
+                                return;
+                              }
+                              if (!n.mediaUrl) return;
+                              setExpandDlNote("正在准备原文件…");
+                              void (async () => {
+                                try {
+                                  const res = await saveMediaFile(
+                                    n.mediaUrl as string,
+                                    base,
+                                    n.kind === "video"
+                                      ? "video"
+                                      : n.kind === "audio"
+                                        ? "audio"
+                                        : "image",
+                                  );
+                                  setExpandDlNote(res.note);
+                                } catch {
+                                  setExpandDlNote("下载失败，请再点一次。");
+                                }
+                              })();
+                            }}
+                            className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                          >
+                            ⬇ 下载
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="关闭放大查看"
+                          onClick={() => setExpand(null)}
+                          className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                        >
+                          关闭
+                        </button>
+                      </span>
+                    ) : null}
+                  </div>
+                  {expand.kind === "media" && expandDlNote ? (
+                    <p
+                      role="status"
+                      className="mb-2 text-xs leading-5 text-[var(--dim)]"
+                    >
+                      {expandDlNote}
+                    </p>
+                  ) : null}
+                  {expand.kind === "prompt" ? (
+                    <>
+                      <div className="min-h-0 overflow-y-auto">
+                        <PromptBox
+                          node={n}
+                          others={nodes.filter(
+                            (o) =>
+                              o.id !== n.id &&
+                              edges.some(
+                                (e) =>
+                                  (e.fromNodeId === n.id &&
+                                    e.toNodeId === o.id) ||
+                                  (e.fromNodeId === o.id &&
+                                    e.toNodeId === n.id),
+                              ),
+                          )}
+                          allOthers={nodes.filter((o) => o.id !== n.id)}
+                          large
+                          onSave={(prompt) =>
+                            updateNode.mutate({ id: n.id, prompt })
+                          }
+                          onMention={(fromNodeId) =>
+                            createEdge.mutate({ fromNodeId, toNodeId: n.id })
+                          }
+                          onDisconnect={(otherId) =>
+                            disconnectBetween(n.id, otherId)
+                          }
+                          onOpenNode={previewNodeById}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="完成编辑提示词"
+                        onClick={() => setExpand(null)}
+                        className="mt-3 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent-text)]"
+                      >
+                        完成
+                      </button>
+                    </>
+                  ) : n.kind === "image" && n.mediaUrl ? (
+                    <>
+                      {/* Zoomable like the main canvas (owner
+                          2026-11-19: 节点里面的图片也要能放大缩小 —
+                          pinch on the phone, wheel / buttons on
+                          desktop, drag to pan). */}
+                      <div className="min-h-0 w-full flex-1">
+                        <ZoomableMediaImage
+                          url={n.mediaUrl}
+                          alt={n.title || "图片节点内容"}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setMediaDlMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              nodeId: n.id,
+                            });
+                          }}
+                        />
+                      </div>
+                      {dlMenuEl}
+                    </>
+                  ) : n.kind === "video" && n.mediaUrl ? (
+                    <div className="relative flex min-h-0 w-full flex-1 flex-col">
+                      <MediaVideo
+                        url={n.mediaUrl}
+                        controls
+                        controlsList="nofullscreen"
+                        autoPlay
+                        playsInline
+                        className="min-h-0 w-full flex-1 object-contain"
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setMediaDlMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            nodeId: n.id,
+                          });
+                        }}
+                      />
+                      <JjVideoFsButton
+                        src={n.mediaUrl}
+                        label={`${nodeMentionName(n)}：全屏播放`}
+                      />
+                      {dlMenuEl}
+                    </div>
+                  ) : n.kind === "audio" && n.mediaUrl ? (
+                    <div
+                      className="grid min-h-0 flex-1 place-items-center px-4"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMediaDlMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          nodeId: n.id,
+                        });
+                      }}
+                    >
+                      <MediaAudio
+                        url={n.mediaUrl}
+                        controls
+                        autoPlay
+                        className="w-full max-w-md"
+                      />
+                      {dlMenuEl}
+                    </div>
+                  ) : (
+                    <div
+                      className="min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap rounded-[var(--radius)] bg-[var(--surface-alt)] px-4 py-3 text-base leading-7 text-[var(--text)]"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMediaDlMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          nodeId: n.id,
+                        });
+                      }}
+                    >
+                      {n.content}
+                      {dlMenuEl}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()
+        : null}
+
+      {/* create-node menu (double click / double tap) */}
+      {createMenu ? (
+        <div
+          className="fixed z-50 w-40 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-lg"
+          style={{
+            left: Math.min(createMenu.cx, window.innerWidth - 176),
+            top: Math.min(createMenu.cy, window.innerHeight - 250),
+          }}
+          role="menu"
+          aria-label="新建节点"
+        >
+          <p className="px-2 py-1 text-[11px] text-[var(--dim)]">新建节点</p>
+          {CREATE_KINDS.map((kind) => (
+            <button
+              key={kind}
+              type="button"
+              aria-label={`在此新建${KIND_LABEL[kind]}节点`}
+              onClick={() => {
+                createNode.mutate({
+                  kind,
+                  /* Desk nodes are wider (380) — centre them on
+                     the double-click point like the others. */
+                  x: createMenu.wx - (kind === "stage3d" ? 190 : 150),
+                  y: createMenu.wy - 16,
+                });
+                setCreateMenu(null);
+              }}
+              className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+            >
+              {KIND_LABEL[kind]}节点
+            </button>
+          ))}
+          <button
+            type="button"
+            aria-label="上传文件到这里（图片、视频、音频或文本）"
+            onClick={() => {
+              pendingUploadPosRef.current = {
+                x: createMenu.wx - 150,
+                y: createMenu.wy - 16,
+              };
+              setCreateMenu(null);
+              boardFileRef.current?.click();
+            }}
+            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+          >
+            上传文件
+          </button>
+          <button
+            type="button"
+            aria-label="关闭新建菜单"
+            onClick={() => setCreateMenu(null)}
+            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            取消
+          </button>
+        </div>
+      ) : null}
+
+      {/* add-node menu (connection line dropped on empty canvas) */}
+      {edgeCreateMenu ? (
+        <div
+          className="fixed z-50 w-44 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-lg"
+          style={{
+            left: Math.min(edgeCreateMenu.cx, window.innerWidth - 192),
+            top: Math.min(edgeCreateMenu.cy, window.innerHeight - 210),
+          }}
+          role="menu"
+          aria-label="添加并连接节点"
+        >
+          <p className="px-2 py-1 text-[11px] text-[var(--dim)]">
+            在此添加节点并连线
+          </p>
+          {CREATE_KINDS.map((kind) => (
+            <button
+              key={kind}
+              type="button"
+              aria-label={`在此新建${KIND_LABEL[kind]}节点并连线`}
+              disabled={createConnectedNode.isPending}
+              onClick={() =>
+                createConnectedNode.mutate({
+                  kind,
+                  x: edgeCreateMenu.wx - (kind === "stage3d" ? 190 : 150),
+                  y: edgeCreateMenu.wy - 16,
+                  fromId: edgeCreateMenu.fromId,
+                  side: edgeCreateMenu.side,
+                })
+              }
+              className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)] disabled:opacity-40"
+            >
+              {KIND_LABEL[kind]}节点
+            </button>
+          ))}
+          <button
+            type="button"
+            aria-label="关闭添加节点菜单"
+            onClick={() => setEdgeCreateMenu(null)}
+            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            取消
+          </button>
+        </div>
+      ) : null}
+
+      {/* node context menu (long-press / right-click) */}
+      {ctxMenu ? (
+        <div
+          className="fixed z-50 w-44 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-lg"
+          style={{
+            left: Math.min(ctxMenu.cx, window.innerWidth - 192),
+            top: Math.min(ctxMenu.cy, window.innerHeight - 170),
+          }}
+          role="menu"
+          aria-label="节点菜单"
+        >
+          <p className="truncate px-2 py-1 text-[11px] text-[var(--dim)]">
+            {(() => {
+              const n = nodeById.get(ctxMenu.nodeId);
+              return n ? nodeLabel(n) : "节点";
+            })()}
+          </p>
+          {confirmCtxDelete ? (
+            <>
+              <button
+                type="button"
+                aria-label="确认删除这个节点"
+                onClick={() => deleteNode.mutate(ctxMenu.nodeId)}
+                className="block w-full rounded bg-[var(--accent)] px-2 py-2 text-left text-sm font-medium text-[var(--accent-text)]"
+              >
+                确认删除
+              </button>
+              <button
+                type="button"
+                aria-label="取消删除节点"
+                onClick={() => setConfirmCtxDelete(false)}
+                className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+              >
+                再想想
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              aria-label="删除这个节点"
+              onClick={() => setConfirmCtxDelete(true)}
+              className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+            >
+              删除节点
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="关闭节点菜单"
+            onClick={() => setCtxMenu(null)}
+            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+          >
+            取消
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* ------------------------------- chat panel ----------------------------- */
+
+/* Chat attachments + voice helpers for the chat panel (owner
+ * 2026-11-16: 对话能上传文件、语音输入、打电话 — 与主画布同款能力，
+ * 但记录只存在九尾里，三边记忆不互通）. */
+type JjChatAtt = {
+  blobKey: string;
+  name: string;
+  mime: string;
+  size: number;
+  url?: string | null;
+  inline?: { dataBase64: string; mimeType: string };
+};
+
+type JjSpeechRecog = {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult:
+    | ((e: {
+        results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>;
+      }) => void)
+    | null;
+  onend: (() => void) | null;
+  onerror: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+function jjSpeechRecognitionCtor(): (new () => JjSpeechRecog) | null {
+  const w = window as unknown as {
+    SpeechRecognition?: new () => JjSpeechRecog;
+    webkitSpeechRecognition?: new () => JjSpeechRecog;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+function JjChatAttView({ atts }: { atts: JjChatAtt[] }) {
+  if (atts.length === 0) return null;
+  return (
+    <span className="mt-1.5 block space-y-1.5">
+      {atts.map((a) => {
+        if (a.mime.startsWith("image/") && a.url) {
+          return (
+            <a key={a.blobKey} href={a.url} target="_blank" rel="noreferrer" className="block">
+              <MediaImg
+                url={a.url}
+                alt={a.name}
+                className="max-h-44 w-full rounded-md object-cover"
+              />
+            </a>
+          );
+        }
+        if (a.mime.startsWith("audio/") && a.url) {
+          return (
+            <MediaAudio
+              key={a.blobKey}
+              controls
+              url={a.url}
+              aria-label={`语音或音频文件：${a.name}`}
+              className="block w-full"
+            />
+          );
+        }
+        if (a.mime.startsWith("audio/")) {
+          return (
+            <audio
+              key={a.blobKey}
+              controls
+              src={undefined}
+              aria-label={`语音或音频文件：${a.name}`}
+              className="block w-full"
+            />
+          );
+        }
+        if (a.mime.startsWith("video/") && a.url) {
+          return (
+            <MediaVideo
+              key={a.blobKey}
+              controls
+              url={a.url}
+              aria-label={`视频文件：${a.name}`}
+              className="block max-h-48 w-full rounded-md"
+            />
+          );
+        }
+        return (
+          <a
+            key={a.blobKey}
+            href={a.url ?? undefined}
+            target="_blank"
+            rel="noreferrer"
+            className="block truncate rounded-md bg-black/10 px-2 py-1.5 text-xs underline-offset-2 hover:underline"
+          >
+            📄 {a.name}（{Math.max(1, Math.round(a.size / 1024))}KB）点开查看
+          </a>
+        );
+      })}
+    </span>
+  );
+}
+
+/* 对话区上下拉伸把手（2026-11-24 使用者要求）：消息显示框与输入框
+   都能自己上下拉伸调整高度。实现上只存一个数——输入框高度（px，
+   null = 默认行数高度）；显示框是 flex-1 自动吃掉剩余空间，所以：
+   拉显示框的下边缘 = 显示框变高、输入框等量变矮；拉输入框的上边缘
+   = 输入框直接变高、显示框等量变矮。摸起来都是在拉自己抓的那个框。
+   把手是一条细横条（中间一截抓握线），pointer 事件拖动（触摸可用，
+   touch-none 防拖动时页面跟着滚），键盘 ↑↓ 也能调，双击恢复默认。
+   首页九尾Agent 与画布对话面板共用。 */
+function ChatResizeHandle({
+  edge,
+  label,
+  onStretch,
+  onReset,
+}: {
+  /* edge="bottom"：把手贴在被拉框的下边缘，向下拖 = 变高；
+     edge="top"：贴在上边缘，向上拖 = 变高。onStretch 的正数恒为
+     「被拉的框变高了多少 px」，方向换算在这里做完。 */
+  edge: "top" | "bottom";
+  label: string;
+  onStretch: (deltaPx: number) => void;
+  onReset: () => void;
+}) {
+  const lastYRef = useRef<number | null>(null);
+  const sign = edge === "bottom" ? 1 : -1;
+  return (
+    <div
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label={label}
+      title={label}
+      tabIndex={0}
+      className="group flex h-3.5 shrink-0 cursor-row-resize touch-none select-none items-center justify-center outline-none"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        lastYRef.current = e.clientY;
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        if (lastYRef.current == null) return;
+        const dy = e.clientY - lastYRef.current;
+        lastYRef.current = e.clientY;
+        if (dy !== 0) onStretch(sign * dy);
+      }}
+      onPointerUp={(e) => {
+        lastYRef.current = null;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          /* 捕获已不在了，忽略 */
+        }
+      }}
+      onPointerCancel={() => {
+        lastYRef.current = null;
+      }}
+      onDoubleClick={onReset}
+      onKeyDown={(e) => {
+        const growKey = edge === "bottom" ? "ArrowDown" : "ArrowUp";
+        const shrinkKey = edge === "bottom" ? "ArrowUp" : "ArrowDown";
+        if (e.key === growKey) {
+          e.preventDefault();
+          onStretch(12);
+        } else if (e.key === shrinkKey) {
+          e.preventDefault();
+          onStretch(-12);
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          onReset();
+        }
+      }}
+    >
+      <span className="h-1 w-10 rounded-full bg-[var(--border)] transition-colors group-hover:bg-[var(--accent)] group-focus-visible:bg-[var(--accent)]" />
+    </div>
+  );
+}
+
+function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
+  const queryClient = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  /* 对话模型：画布 Muse = 空间内置的对话回复，直接在调用里回答；
+   * 自己的 Muse = 由部署方的助手异步回填；外部模型 = 使用者自己
+   * 填的 OpenAI 兼容接口（在首页「外部模型」里设置）。外部选项按
+   * 勾选清单逐个列出，state 里存选项的 value（"external:<模型名>"），
+   * 发送时拆回 model="external" + extModel。默认画布 Muse。 */
+  const [chatModel, setChatModel] = useState<string>("canvas");
+  /* 外部通道在下拉里逐个显示勾选清单里的模型名（见 useExtModelChoices）。 */
+  const extChoices = useExtModelChoices();
+  /* 九尾空间指令库 · 本轮技能勾选：null = 还没手动改过，跟随默认
+   * （2026-11-24 使用者拍板：默认全不勾，需要哪条再勾哪条）；语音
+   * 消息与电话路径在闭包里发送，用 ref 镜像一份保证读到最新勾选。
+   * 发送时 skillIds 恒为数组（空数组 = 本轮不用任何技能），不能省
+   * 略——服务端省略 skillIds 时按「全部启用中」处理。 */
+  const [skillSel, setSkillSelState] = useState<number[] | null>(null);
+  const skillSelRef = useRef<number[] | null>(null);
+  const setSkillSel = (ids: number[]) => {
+    skillSelRef.current = ids;
+    setSkillSelState(ids);
+  };
+  /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：勾选框和 @ 补全
+     只用名字。缓存键与管理页的全文版分开，避免空正文串进编辑表单。 */
+  const skillsQ = useQuery({
+    queryKey: ["jj-skills", "lite"],
+    queryFn: () => api.jjListSkills({}),
+    enabled: open,
+  });
+  const currentSkillIds = () => skillSelRef.current ?? [];
+  /* 输入框 @ 调用技能：与首页对话区同一套；选中只写进正文，不勾
+     上面的框，发送时靠正文扫描对这一条消息生效。 */
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const mention = useSkillMention({
+    skills: skillsQ.data?.skills,
+    draft,
+    setDraft,
+    inputRef: chatInputRef,
+  });
+  const [temp, setTemp] = useState<
+    { role: "user" | "assistant"; text: string; atts?: JjChatAtt[] }[]
+  >([]);
+  const [chatError, setChatError] = useState("");
+  /* 对话附件 / 语音 / 电话 (owner 2026-11-16; 2026-11-18 与主画布
+   * 同步改：语音输入点按开关、文件夹按键删掉、粘贴图片/视频）: same
+   * capabilities as the main canvas's chat — upload on pick or paste,
+   * click-to-toggle voice input, and a hands-free voice call — with
+   * this panel's own records. */
+  const [pendingAtts, setPendingAtts] = useState<JjChatAtt[]>([]);
+  const [uploading, setUploading] = useState(0);
+  const [chatNote, setChatNote] = useState("");
+  const [listening, setListening] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [call, setCall] = useState<null | {
+    status: "listening" | "waiting" | "speaking";
+    seconds: number;
+    heard: string;
+  }>(null);
+  const [callBaseline, setCallBaseline] = useState<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const recogRef = useRef<JjSpeechRecog | null>(null);
+  /* Same double-start guard as the main canvas's chat: set the moment
+   * voice input starts, cleared on stop / end / error. */
+  const voiceActiveRef = useRef(false);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const callActiveRef = useRef(false);
+  const callPhaseRef = useRef<"listening" | "waiting" | "speaking">("listening");
+  const draftBaseRef = useRef("");
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  /* 显示框 / 输入框上下拉伸（见 ChatResizeHandle）：inputH 是输入框
+     高度 px，null = 默认 rows 高度；ref 镜像一份供拖动时连续读最新值。 */
+  const [inputH, setInputH] = useState<number | null>(null);
+  const inputHRef = useRef<number | null>(null);
+  const applyInputH = (h: number | null) => {
+    inputHRef.current = h;
+    setInputH(h);
+  };
+  const stretchInput = (delta: number) => {
+    const base = inputHRef.current ?? chatInputRef.current?.clientHeight ?? 64;
+    applyInputH(Math.min(320, Math.max(44, Math.round(base + delta))));
+  };
+  const chat = useQuery({
+    queryKey: ["jj-chat", "canvas"],
+    queryFn: () => api.jjChatList({ scope: "canvas" }),
+    enabled: open,
+    /* While a 「自己的 Muse」 reply is still pending, keep polling
+     * so it appears the moment it is written back. SPEED (owner
+     * 2026-11-19): 500ms, down from 3.5s — the same interval as the
+     * main canvas's chat panels. */
+    refetchInterval: (query) =>
+      query.state.data?.messages.some((m) => m.state === "pending")
+        ? 500
+        : false,
+  });
+  const send = useMutation({
+    mutationFn: (payload: {
+      text: string;
+      atts: JjChatAtt[];
+      inline: { dataBase64: string; mimeType: string }[];
+      skillIds: number[];
+    }) =>
+      api.jjChatSend({
+        text: payload.text,
+        model:
+          chatModel === "own"
+            ? "own"
+            : chatModel === "canvas"
+              ? "canvas"
+              : "external",
+        extModel: extChatPickedName(chatModel) || undefined,
+        scope: "canvas",
+        attachments: payload.atts.map((a) => ({
+          blobKey: a.blobKey,
+          name: a.name,
+          mime: a.mime,
+          size: a.size,
+        })),
+        inlineImages: payload.inline,
+        skillIds: payload.skillIds,
+      }),
+    onSuccess: () => {
+      setTemp([]);
+      setPendingAtts([]);
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    },
+    // The optimistic bubble is dropped either way (the refetch shows what
+    // the server actually stored), but a failed send must not be silent:
+    // keep an error line under the conversation until the next send.
+    onError: (e) => {
+      setTemp([]);
+      setChatError(
+        `发送失败：${e instanceof Error ? e.message : String(e)}。如果这条消息没有出现在记录里，请重新发送。`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    },
+  });
+
+  const messages = [
+    ...(chat.data?.messages ?? []).map((m) => ({
+      id: `db-${m.id}`,
+      role: m.role,
+      text:
+        m.state === "pending"
+          ? m.text.trim()
+            ? m.text
+            : "正在回复…"
+          : m.text,
+      atts: m.attachments as JjChatAtt[],
+    })),
+    ...temp.map((m, i) => ({
+      id: `tmp-${i}`,
+      role: m.role,
+      text: m.text,
+      atts: m.atts ?? [],
+    })),
+  ];
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, open]);
+
+  const submit = () => {
+    const text = draft.trim();
+    if (send.isPending) return;
+    if (!text && pendingAtts.length === 0) return;
+    setDraft("");
+    setChatError("");
+    setTemp([{ role: "user", text, atts: pendingAtts }]);
+    mention.close();
+    send.mutate({
+      text,
+      atts: pendingAtts,
+      /* 勾选的技能 + 正文里 @ 到的技能名，取并集作为本轮生效技能。 */
+      skillIds: Array.from(
+        new Set([
+          ...currentSkillIds(),
+          ...skillIdsMentionedIn(text, skillsQ.data?.skills),
+        ]),
+      ),
+      inline:
+        chatModel !== "own"
+          ? pendingAtts
+              .filter((a) => a.inline)
+              .slice(0, 2)
+              .map((a) => a.inline as { dataBase64: string; mimeType: string })
+          : [],
+    });
+  };
+  const uploadFiles = async (files: File[]) => {
+    const list = files.slice(0, 20);
+    if (files.length > list.length)
+      setChatNote(`一次最多加 20 个文件，其余 ${files.length - list.length} 个没加。`);
+    for (const file of list) {
+      if (file.size > 25 * 1024 * 1024) {
+        setChatNote(`「${file.name}」超过 25MB，没能上传。`);
+        continue;
+      }
+      setUploading((n) => n + 1);
+      try {
+        const { dataBase64, mimeType } = await fileToBase64(file);
+        const r = await api.jjUploadChatAttachment({
+          fileName: file.name,
+          mimeType: mimeType || file.type || "",
+          dataBase64,
+        });
+        const isViewable =
+          (file.type === "image/jpeg" || file.type === "image/png") &&
+          dataBase64.length <= 8_000_000;
+        setPendingAtts((prev) => [
+          ...prev,
+          {
+            ...r,
+            inline: isViewable
+              ? { dataBase64, mimeType: file.type }
+              : undefined,
+          },
+        ]);
+      } catch (e) {
+        setChatNote(
+          `「${file.name}」上传失败：${e instanceof Error ? e.message : String(e)}`,
+        );
+      } finally {
+        setUploading((n) => n - 1);
+      }
+    }
+  };
+  /* ---- voice input: click to start, click again to stop ---- */
+  const stopListening = () => {
+    voiceActiveRef.current = false;
+    try {
+      recogRef.current?.stop();
+    } catch {
+      /* already stopped */
+    }
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+    setListening(false);
+  };
+  const startListening = () => {
+    if (voiceActiveRef.current) return;
+    voiceActiveRef.current = true;
+    setChatNote("");
+    const SR = jjSpeechRecognitionCtor();
+    if (SR) {
+      const recog = new SR();
+      recog.lang = "zh-CN";
+      recog.interimResults = true;
+      recog.continuous = true;
+      draftBaseRef.current = draft;
+      recog.onresult = (e) => {
+        let s = "";
+        for (let i = 0; i < e.results.length; i++) {
+          const res = e.results[i];
+          if (res) s += res[0]?.transcript ?? "";
+        }
+        setDraft(draftBaseRef.current + s);
+      };
+      recog.onend = () => {
+        voiceActiveRef.current = false;
+        setListening(false);
+      };
+      recog.onerror = () => {
+        voiceActiveRef.current = false;
+        setListening(false);
+      };
+      recogRef.current = recog;
+      try {
+        recog.start();
+        setListening(true);
+      } catch {
+        voiceActiveRef.current = false;
+        setListening(false);
+      }
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      voiceActiveRef.current = false;
+      setChatNote("这个浏览器不支持语音识别，也没法录音，只能打字了。");
+      return;
+    }
+    navigator.mediaDevices
+      .getUserMedia({ audio: true })
+      .then((stream) => {
+        const rec = new MediaRecorder(stream);
+        const chunks: Blob[] = [];
+        rec.ondataavailable = (e) => {
+          if (e.data.size > 0) chunks.push(e.data);
+        };
+        rec.onstop = () => {
+          stream.getTracks().forEach((t) => t.stop());
+          setRecording(false);
+          const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
+          if (blob.size === 0) return;
+          const file = new File([blob], "语音消息.webm", { type: blob.type });
+          void (async () => {
+            setUploading((n) => n + 1);
+            try {
+              const { dataBase64, mimeType } = await fileToBase64(file);
+              const r = await api.jjUploadChatAttachment({
+                fileName: file.name,
+                mimeType,
+                dataBase64,
+              });
+              setTemp([{ role: "user", text: "", atts: [{ ...r }] }]);
+              send.mutate({
+                text: "",
+                atts: [{ ...r }],
+                inline: [],
+                skillIds: currentSkillIds(),
+              });
+            } catch (e) {
+              setChatNote(
+                `语音发送失败：${e instanceof Error ? e.message : String(e)}`,
+              );
+            } finally {
+              setUploading((n) => n - 1);
+            }
+          })();
+        };
+        recorderRef.current = rec;
+        rec.start();
+        setRecording(true);
+        setListening(true);
+      })
+      .catch(() => {
+        voiceActiveRef.current = false;
+        setChatNote("麦克风没能打开（可能被浏览器拒绝了），语音输入用不了。");
+      });
+  };
+  /* ---- phone call: listen → send → speak reply → listen again ---- */
+  const speakThenListen = (text: string) => {
+    if (!callActiveRef.current) return;
+    const synth = window.speechSynthesis;
+    if (!synth) {
+      callPhaseRef.current = "listening";
+      setCall((c) => (c ? { ...c, status: "listening" } : c));
+      startCallListening();
+      return;
+    }
+    callPhaseRef.current = "speaking";
+    setCall((c) => (c ? { ...c, status: "speaking" } : c));
+    synth.cancel();
+    const spoken =
+      text.length > 600 ? `${text.slice(0, 600)}……后面的内容在对话记录里看。` : text;
+    const u = new SpeechSynthesisUtterance(spoken);
+    u.lang = "zh-CN";
+    u.onend = () => {
+      if (!callActiveRef.current) return;
+      callPhaseRef.current = "listening";
+      setCall((c) => (c ? { ...c, status: "listening" } : c));
+      startCallListening();
+    };
+    u.onerror = u.onend;
+    synth.speak(u);
+  };
+  const startCallListening = () => {
+    const SR = jjSpeechRecognitionCtor();
+    if (!SR || !callActiveRef.current) return;
+    const recog = new SR();
+    recog.lang = "zh-CN";
+    recog.interimResults = false;
+    recog.continuous = false;
+    recog.onresult = (e) => {
+      const res = e.results[0];
+      const text = (res?.[0]?.transcript ?? "").trim();
+      if (!text || !callActiveRef.current) return;
+      callPhaseRef.current = "waiting";
+      setCall((c) => (c ? { ...c, status: "waiting", heard: text } : c));
+      void (async () => {
+        try {
+          const baseline = Math.max(
+            0,
+            ...(chat.data?.messages ?? []).map((m) => m.id),
+          );
+          const r = await send.mutateAsync({
+            text,
+            atts: [],
+            inline: [],
+            skillIds: currentSkillIds(),
+          });
+          if (!callActiveRef.current) return;
+          if (r.reply) {
+            speakThenListen(r.reply);
+          } else {
+            setCallBaseline(baseline);
+          }
+        } catch {
+          callPhaseRef.current = "listening";
+          setCall((c) => (c ? { ...c, status: "listening" } : c));
+          startCallListening();
+        }
+      })();
+    };
+    recog.onend = () => {
+      if (callActiveRef.current && callPhaseRef.current === "listening") {
+        startCallListening();
+      }
+    };
+    recog.onerror = () => undefined;
+    recogRef.current = recog;
+    try {
+      recog.start();
+    } catch {
+      /* a previous recognizer is still winding down; the onend loop retries */
+    }
+  };
+  const startCall = () => {
+    if (!jjSpeechRecognitionCtor()) {
+      setChatNote(
+        "这个浏览器没有语音识别，打不了电话（电话要靠它听你说话）。可以试试点「语音输入」录语音消息，或者直接打字。",
+      );
+      return;
+    }
+    setChatNote("");
+    callActiveRef.current = true;
+    callPhaseRef.current = "listening";
+    setCallBaseline(null);
+    setCall({ status: "listening", seconds: 0, heard: "" });
+    startCallListening();
+  };
+  const endCall = () => {
+    callActiveRef.current = false;
+    setCall(null);
+    setCallBaseline(null);
+    try {
+      recogRef.current?.stop();
+    } catch {
+      /* already stopped */
+    }
+    window.speechSynthesis?.cancel();
+  };
+  useEffect(() => {
+    if (!call) return;
+    const t = setInterval(
+      () => setCall((c) => (c ? { ...c, seconds: c.seconds + 1 } : c)),
+      1000,
+    );
+    return () => clearInterval(t);
+  }, [call !== null]);
+  useEffect(() => {
+    if (!call || call.status !== "waiting" || callBaseline == null) return;
+    const m = (chat.data?.messages ?? []).find(
+      (x) => x.id > callBaseline && x.role === "assistant" && x.state === "done",
+    );
+    if (m && m.text.trim()) {
+      setCallBaseline(null);
+      speakThenListen(m.text);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat.data, call?.status, callBaseline]);
+  useEffect(
+    () => () => {
+      callActiveRef.current = false;
+      try {
+        recogRef.current?.stop();
+      } catch {
+        /* noop */
+      }
+      window.speechSynthesis?.cancel();
+    },
+    [],
+  );
+
+  return (
+    <>
+      {/* 横屏按键（作者 2026-11-18）：摆在对话按键左边、同一排，
+          在旋转框里跟随竖屏横屏，和主画布同款摆法。 */}
+      <div className="fixed bottom-5 right-4 z-50 flex items-center gap-2">
+        {rotateControl}
+        <button
+          type="button"
+          aria-label="和 Muse 对话"
+          onClick={() => setOpen((v) => !v)}
+          className="rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-medium text-[var(--accent-text)] shadow-lg"
+        >
+          和 Muse 对话
+        </button>
+      </div>
+      {open ? (
+        <div className="fixed bottom-0 right-0 z-50 flex h-[min(560px,78dvh)] w-[min(400px,100vw)] flex-col border border-[var(--border)] bg-[var(--surface)] shadow-xl sm:bottom-20 sm:right-4 sm:rounded-[var(--radius)]">
+          <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
+            <span className="text-sm font-medium text-[var(--text)]">
+              和 Muse 对话
+            </span>
+            <button
+              type="button"
+              aria-label="关闭对话"
+              onClick={() => setOpen(false)}
+              className="px-2 text-[var(--dim)]"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-2">
+            <label
+              htmlFor="jj-chat-model-select"
+              className="shrink-0 text-xs text-[var(--dim)]"
+            >
+              对话模型
+            </label>
+            <select
+              id="jj-chat-model-select"
+              aria-label="选择对话模型：画布 Muse、自己的 Muse，或你在外部模型设置里勾选的第三方模型"
+              value={chatModel}
+              onChange={(e) => setChatModel(e.target.value)}
+              className="min-w-0 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 text-sm text-[var(--text)] outline-none"
+            >
+              <option value="canvas">画布 Muse</option>
+              <option value="own">自己的 Muse</option>
+              {extChoices.chat.options.length > 0 ? (
+                extChoices.chat.options.map((name) => (
+                  <option key={name} value={extChatOptionValue(name)}>
+                    {name}
+                  </option>
+                ))
+              ) : (
+                <option value="external">{extOptionLabel("")}</option>
+              )}
+            </select>
+          </div>
+          {chatModel.startsWith("external") ? (
+            <p className="border-b border-[var(--border)] px-4 py-1.5 text-xs leading-4 text-[var(--dim)]">
+              {extOptionLabel(extChatPickedName(chatModel) || extChoices.chat.primary)} 走你自己填的接口：地址、Key 在首页「外部模型」里设置，模型在那里的列表里勾选（可多选，勾中的都在这个下拉里）；没填好时发送会直接回复缺什么。
+            </p>
+          ) : null}
+          <div className="border-b border-[var(--border)] px-4 py-2">
+            <SkillPicker
+              skills={skillsQ.data?.skills}
+              loading={skillsQ.isPending}
+              selected={skillSel}
+              onChange={setSkillSel}
+            />
+          </div>
+          <p className="border-b border-[var(--border)] px-4 py-1.5 text-xs leading-4 text-[var(--dim)]">
+            对话记录只保存在本空间里，刷新、重新进来都还在。
+          </p>
+          <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-none px-4 py-3">
+            {chat.isPending ? (
+              <p className="text-sm text-[var(--dim)]">加载中…</p>
+            ) : messages.length === 0 ? (
+              <p className="text-sm leading-6 text-[var(--dim)]">
+                可以问我分镜、提示词、画面构思——想到什么就直接说。
+              </p>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {messages.map((m) => (
+                  <div
+                    key={m.id}
+                    className={m.role === "user" ? "text-right" : "text-left"}
+                  >
+                    <span
+                      className={`inline-block max-w-[85%] rounded-[var(--radius)] px-3 py-2 text-left text-sm leading-6 ${
+                        m.role === "user"
+                          ? "bg-[var(--accent)] text-[var(--accent-text)]"
+                          : "bg-[var(--surface-alt)] text-[var(--text)]"
+                      }`}
+                    >
+                      {m.text ? (
+                        <span className="whitespace-pre-wrap">{m.text}</span>
+                      ) : null}
+                      <JjChatAttView atts={m.atts} />
+                    </span>
+                  </div>
+                ))}
+                {send.isPending ? (
+                  <p className="text-xs text-[var(--dim)]">Muse 正在回复…</p>
+                ) : null}
+              </div>
+            )}
+          </div>
+          <ChatResizeHandle
+            edge="bottom"
+            label="上下拖动调整消息显示框高度，双击恢复默认"
+            onStretch={(d) => stretchInput(-d)}
+            onReset={() => applyInputH(null)}
+          />
+          {chatError ? (
+            <p className="border-t border-[var(--border)] px-4 py-2 text-xs leading-5 text-[var(--text)]">
+              {chatError}
+            </p>
+          ) : null}
+          {pendingAtts.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 border-t border-[var(--border)] px-3 pt-2.5">
+              {pendingAtts.map((a) => (
+                <span
+                  key={a.blobKey}
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] py-1 pl-2.5 pr-1.5 text-xs text-[var(--text)]"
+                >
+                  <span className="max-w-44 truncate">
+                    {a.name}（{Math.max(1, Math.round(a.size / 1024))}KB）
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`移除附件 ${a.name}`}
+                    className="rounded-full px-1 text-[var(--dim)] hover:text-[var(--text)]"
+                    onClick={() =>
+                      setPendingAtts((prev) =>
+                        prev.filter((x) => x.blobKey !== a.blobKey),
+                      )
+                    }
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {(uploading > 0 || chatNote) && (
+            <p className="px-3 pt-1.5 text-xs leading-4 text-[var(--dim)]" role="status">
+              {uploading > 0 ? `正在上传文件（${uploading} 个）… ` : ""}
+              {chatNote}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-1.5 px-3 pt-2.5">
+            <button
+              type="button"
+              aria-label="上传文件到对话：图片、视频、音频、文档、压缩包都可以"
+              onClick={() => fileInputRef.current?.click()}
+              className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+            >
+              📎 上传文件
+            </button>
+            <button
+              type="button"
+              aria-label={
+                listening
+                  ? "结束语音输入"
+                  : "语音输入：点一下开始，再点一下结束"
+              }
+              aria-pressed={listening}
+              onClick={() => {
+                if (listening) stopListening();
+                else startListening();
+              }}
+              className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+            >
+              {listening
+                ? recording
+                  ? "🔴 录音中，点一下发送"
+                  : "🔴 正在听，点一下结束"
+                : "🎤 语音输入"}
+            </button>
+            <button
+              type="button"
+              aria-label="打电话：和 Muse 语音通话，说话、等回复、听朗读，全程免手"
+              onClick={startCall}
+              className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]"
+            >
+              📞 电话
+            </button>
+          </div>
+          <ChatResizeHandle
+            edge="top"
+            label="上下拖动调整输入框高度，双击恢复默认"
+            onStretch={stretchInput}
+            onReset={() => applyInputH(null)}
+          />
+          <form
+            className="flex items-end gap-2 border-t border-[var(--border)] p-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              submit();
+            }}
+          >
+            <div className="relative min-w-0 flex-1">
+              {mention.menu}
+              <textarea
+                {...FIELDS.jjChatSend.text}
+                ref={chatInputRef}
+                aria-label="给 Muse 的消息"
+                value={draft}
+                rows={2}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  mention.sync(e.target);
+                }}
+                onSelect={(e) => mention.sync(e.currentTarget)}
+                onKeyDown={(e) => {
+                  if (mention.onKeyDown(e)) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    submit();
+                  }
+                }}
+              onPaste={(e) => {
+                /* 粘贴图片 / 视频 (owner 2026-11-18): 与主画布同款，
+                 * 剪贴板里的图片、视频直接变成待发附件。 */
+                const files = Array.from(e.clipboardData.files).filter(
+                  (f) =>
+                    f.type.startsWith("image/") ||
+                    f.type.startsWith("video/"),
+                );
+                if (files.length > 0) {
+                  e.preventDefault();
+                  void uploadFiles(files);
+                }
+              }}
+              placeholder="输入消息，Enter 发送（@ 加相关的字可调用技能）"
+              style={inputH != null ? { height: inputH } : undefined}
+              className="block w-full resize-none rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--text)]"
+              />
+            </div>
+            <button
+              type="submit"
+              aria-label="发送消息"
+              disabled={
+                send.isPending ||
+                (draft.trim() === "" && pendingAtts.length === 0)
+              }
+              className="grid size-10 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-lg leading-none text-[var(--accent-text)] disabled:opacity-40"
+            >
+              ↑
+            </button>
+          </form>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            aria-hidden="true"
+            tabIndex={-1}
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []);
+              e.target.value = "";
+              if (files.length > 0) void uploadFiles(files);
+            }}
+          />
+          {call ? (
+            <div
+              className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[var(--surface)] p-6 text-center"
+              role="dialog"
+              aria-label="正在与 Muse 通话"
+            >
+              <p className="text-base font-medium text-[var(--text)]">
+                📞 与 Muse 通话中
+              </p>
+              <p className="text-3xl tabular-nums text-[var(--text)]">
+                {String(Math.floor(call.seconds / 60)).padStart(2, "0")}:
+                {String(call.seconds % 60).padStart(2, "0")}
+              </p>
+              <p className="text-sm text-[var(--dim)]">
+                {call.status === "listening"
+                  ? "正在听你说，直接开口就行"
+                  : call.status === "waiting"
+                    ? "已经发过去了，正在等回复…"
+                    : "正在朗读回复…"}
+              </p>
+              {call.heard ? (
+                <p className="max-w-full truncate text-xs text-[var(--dim)]">
+                  你刚说：{call.heard}
+                </p>
+              ) : null}
+              <button
+                type="button"
+                className="mt-2 rounded-full bg-red-500/85 px-6 py-2.5 text-sm font-semibold text-white"
+                aria-label="挂断电话"
+                onClick={endCall}
+              >
+                挂断
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/* --------------------- 门户首页（九尾） ----------------------
+   2026-11-24 按使用者要求改版：进入空间先看到门户——顶部标题区
+   「九尾 / 作者：九尾」，中间是「九尾Agent」对话区
+   （走 jjChatList / jjChatSend 的 scope=portal，与画布内对话
+   scope=canvas 是两份独立记录、互不串——2026-11-24 使用者要求
+   分家，此前共用一份导致画布里聊的内容出现在首页），下方
+   三张卡：九尾画布（进入原九尾画布）、九尾空间（九尾Agent 的
+   指令库，只在空间内部用）、九尾数据（制作统计与历史记录）。门户用根主题（深色赛博
+   风），不进 .jj-scope；画布本体保持黑白印刷风原样。 */
+
+function fmtDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+/* 九尾空间指令库 · 输入框 @ 调用技能（2026-11-24 使用者要求）：
+   在对话输入框里打 @ 再接着打技能相关的字（名称 / 分类 / 简介里
+   的任意片段，如 @写实、@分镜），输入框上方弹出匹配的启用中技能，
+   点选或 ↑↓＋Enter 选中后：@片段 换成 @技能名留在正文里，仅此而已
+   ——不碰上面的「本轮技能」勾选框（使用者拍板：@ 是临时调用，用了
+   之后勾选框保持原样、不被勾上）。发送时扫一遍正文里完整的 @技能名
+   （手打全名、粘贴进来的也算），与勾选框取并集作为这一条消息的生效
+   技能；消息发完 @ 就随正文一起没了，下一条想用得再 @ 一次。停用
+   的技能不会被 @ 唤出。首页对话区与画布对话面板共用这一套。 */
+type SkillMention = { start: number; query: string };
+
+function findSkillMention(text: string, caret: number): SkillMention | null {
+  const upto = text.slice(0, caret);
+  const at = upto.lastIndexOf("@");
+  if (at < 0) return null;
+  const query = upto.slice(at + 1);
+  /* 片段里带空白或另一个 @ 就不是在找技能（比如邮箱、随手打的 @）。 */
+  if (query.length > 30 || /[\s@]/.test(query)) return null;
+  /* @ 必须在句首或空白之后，词中间的 @ 不触发。 */
+  const before = at === 0 ? "" : (upto[at - 1] ?? "");
+  if (before && !/\s/.test(before)) return null;
+  return { start: at, query };
+}
+
+function matchSkillsForMention(
+  skills: SkillItem[] | undefined,
+  query: string,
+): SkillItem[] {
+  const enabled = (skills ?? []).filter((s) => s.enabled);
+  const q = query.trim().toLowerCase();
+  if (!q) return enabled.slice(0, 8);
+  return enabled
+    .filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q),
+    )
+    .slice(0, 8);
+}
+
+/* 正文里出现的完整 @技能名 → 技能 id（发送时与勾选取并集）。 */
+function skillIdsMentionedIn(
+  text: string,
+  skills: SkillItem[] | undefined,
+): number[] {
+  if (!text.includes("@")) return [];
+  return (skills ?? [])
+    .filter((s) => s.enabled && text.includes(`@${s.name}`))
+    .map((s) => s.id);
+}
+
+function useSkillMention(opts: {
+  skills: SkillItem[] | undefined;
+  draft: string;
+  setDraft: (v: string) => void;
+  inputRef: { current: HTMLTextAreaElement | null };
+}) {
+  const [mention, setMention] = useState<SkillMention | null>(null);
+  const [active, setActive] = useState(0);
+  const { skills, draft, setDraft, inputRef } = opts;
+  /* 草稿被别处改动（发送清空、语音填入）后，旧的 @ 位置可能已经
+     对不上正文——对不上就当菜单已关，免得选中时改错字。 */
+  const valid =
+    mention !== null &&
+    draft.slice(mention.start, mention.start + 1 + mention.query.length) ===
+      `@${mention.query}`;
+  const matches =
+    valid && mention ? matchSkillsForMention(skills, mention.query) : [];
+  const open = valid && matches.length > 0;
+
+  const sync = (el: HTMLTextAreaElement) => {
+    setMention(
+      findSkillMention(el.value, el.selectionStart ?? el.value.length),
+    );
+    setActive(0);
+  };
+
+  /* 选中只把 @技能名 写进正文，不动「本轮技能」勾选状态：生效靠
+     发送时对正文的 @技能名 扫描，只对这一条消息管用。 */
+  const pick = (skill: SkillItem) => {
+    if (!mention) return;
+    const insert = `@${skill.name} `;
+    const next =
+      draft.slice(0, mention.start) +
+      insert +
+      draft.slice(mention.start + 1 + mention.query.length);
+    setDraft(next);
+    setMention(null);
+    const caret = mention.start + insert.length;
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(caret, caret);
+      }
+    });
+  };
+
+  /* 返回 true = 按键已被菜单消费，调用方不要再当作发送处理。 */
+  const onKeyDown = (e: { key: string; preventDefault: () => void }): boolean => {
+    if (!open) return false;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActive((a) => (a + 1) % matches.length);
+      return true;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActive((a) => (a - 1 + matches.length) % matches.length);
+      return true;
+    }
+    if (e.key === "Enter" || e.key === "Tab") {
+      const s = matches[Math.min(active, matches.length - 1)];
+      if (!s) return false;
+      e.preventDefault();
+      pick(s);
+      return true;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setMention(null);
+      return true;
+    }
+    return false;
+  };
+
+  const menu = open ? (
+    <div className="absolute inset-x-0 bottom-full z-30 mb-1 max-h-60 overflow-y-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] shadow-xl">
+      <p className="px-3 pb-1 pt-2 text-[11px] leading-4 text-[var(--dim)]">
+        调用技能：点选，或 ↑↓ 选择后按 Enter——只对这一条消息生效，不勾选上面的框
+      </p>
+      <ul role="listbox" aria-label="可调用的技能">
+        {matches.map((s, i) => (
+          <li key={s.id}>
+            <button
+              type="button"
+              role="option"
+              aria-selected={i === active}
+              aria-label={`调用技能 ${s.name}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                pick(s);
+              }}
+              onMouseEnter={() => setActive(i)}
+              className={`flex w-full items-baseline gap-2 px-3 py-2 text-left text-sm ${
+                i === active ? "bg-[var(--surface-alt)]" : ""
+              }`}
+            >
+              <span className="shrink-0 font-medium text-[var(--text)]">
+                {s.name}
+              </span>
+              {s.category ? (
+                <span className="shrink-0 text-xs text-[var(--accent)]">
+                  {s.category}
+                </span>
+              ) : null}
+              {s.description ? (
+                <span className="min-w-0 truncate text-xs text-[var(--dim)]">
+                  {s.description}
+                </span>
+              ) : null}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  ) : null;
+
+  return { menu, sync, onKeyDown, close: () => setMention(null) };
+}
+
+/* 九尾空间指令库 · 本轮技能勾选（2026-11-24）：只列启用中的技能，
+   默认全不勾（使用者拍板：需要哪条再勾哪条），勾上才在本轮生效；
+   停用的技能不出现在这里。首页对话区与画布对话面板共用。
+   selected=null 表示还没手动改过，跟随默认（空）。
+   显隐开关（2026-11-24 使用者要求）：技能区带一个「显示技能 /
+   隐藏技能」按钮，打开显示勾选列表、关闭整排收起只留按钮行，
+   腾地方给消息区；收起不清空已勾选，按钮行上仍标注已选条数。 */
+function SkillPicker({
+  skills,
+  loading,
+  selected,
+  onChange,
+  compact = false,
+}: {
+  skills: SkillItem[] | undefined;
+  loading: boolean;
+  selected: number[] | null;
+  onChange: (ids: number[]) => void;
+  /* 紧凑版（2026-11-24 首页布局调整）：字号与间距收小一档，
+     只首页对话区用，画布对话面板保持原样。 */
+  compact?: boolean;
+}) {
+  const [open, setOpen] = useState(true);
+  if (loading) return null;
+  const enabledSkills = (skills ?? []).filter((s) => s.enabled);
+  if (enabledSkills.length === 0) {
+    return (
+      <p
+        className={
+          compact
+            ? "text-[11px] leading-4 text-[var(--dim)]"
+            : "text-xs leading-5 text-[var(--dim)]"
+        }
+      >
+        还没有启用的技能指令——去「九尾空间」存一条并启用，回到对话勾上它就会按它来。
+      </p>
+    );
+  }
+  const effective = selected ?? [];
+  return (
+    <div className={compact ? "flex flex-col gap-1" : "flex flex-col gap-1.5"}>
+      <div className="flex items-center gap-2">
+        <span
+          className={
+            compact
+              ? "shrink-0 text-[11px] text-[var(--dim)]"
+              : "shrink-0 text-xs text-[var(--dim)]"
+          }
+        >
+          本轮技能
+        </span>
+        {effective.length > 0 ? (
+          <span
+            className={
+              compact
+                ? "shrink-0 text-[11px] text-[var(--dim)]"
+                : "shrink-0 text-xs text-[var(--dim)]"
+            }
+          >
+            已选 {effective.length} 条
+          </span>
+        ) : null}
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={open ? "隐藏技能" : "显示技能"}
+          onClick={() => setOpen((v) => !v)}
+          className={
+            compact
+              ? "ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[11px] text-[var(--text)]"
+              : "ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 text-xs text-[var(--text)]"
+          }
+        >
+          {open ? "隐藏技能" : "显示技能"}
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+        </button>
+      </div>
+      {open ? (
+        <div
+          className={
+            compact
+              ? "flex flex-wrap items-center gap-x-2 gap-y-1"
+              : "flex flex-wrap items-center gap-x-3 gap-y-1.5"
+          }
+        >
+          {enabledSkills.map((s) => {
+            const on = effective.includes(s.id);
+            return (
+              <label
+                key={s.id}
+                className={
+                  compact
+                    ? "flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text)]"
+                    : "flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text)]"
+                }
+              >
+                <input
+                  type="checkbox"
+                  aria-label={`本轮使用技能 ${s.name}`}
+                  checked={on}
+                  onChange={(e) =>
+                    onChange(
+                      e.target.checked
+                        ? [...effective, s.id]
+                        : effective.filter((x) => x !== s.id),
+                    )
+                  }
+                  className={compact ? "size-3 shrink-0" : "size-3.5 shrink-0"}
+                />
+                {s.name}
+              </label>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function PortalChat() {
+  const queryClient = useQueryClient();
+  const [draft, setDraft] = useState("");
+  /* 外部选项按勾选清单逐个列出，state 里存选项的 value
+   * （"external:<模型名>"），发送时拆回 model="external" + extModel。 */
+  const [chatModel, setChatModel] = useState<string>("canvas");
+  /* 外部通道在下拉里逐个显示勾选清单里的模型名（见 useExtModelChoices）。 */
+  const extChoices = useExtModelChoices();
+  /* 本轮技能勾选（同画布对话面板）：null = 默认全不勾，需要哪条
+   * 再勾哪条；发送时恒传数组，空数组 = 本轮不用任何技能。 */
+  const [skillSel, setSkillSelState] = useState<number[] | null>(null);
+  const skillSelRef = useRef<number[] | null>(null);
+  const setSkillSel = (ids: number[]) => {
+    skillSelRef.current = ids;
+    setSkillSelState(ids);
+  };
+  /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：首页勾选框和
+     @ 补全只用名字，21 条正文约 50 万字不再随首页一起拉。 */
+  const skillsQ = useQuery({
+    queryKey: ["jj-skills", "lite"],
+    queryFn: () => api.jjListSkills({}),
+  });
+  const currentSkillIds = () => skillSelRef.current ?? [];
+  /* 输入框 @ 调用技能：选中只写进正文，不勾上面的框，发送时靠
+     正文扫描对这一条消息生效。 */
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const mention = useSkillMention({
+    skills: skillsQ.data?.skills,
+    draft,
+    setDraft,
+    inputRef: chatInputRef,
+  });
+  const [temp, setTemp] = useState<{ role: "user"; text: string }[]>([]);
+  const [chatError, setChatError] = useState("");
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  /* 显示框 / 输入框上下拉伸（见 ChatResizeHandle）：inputH 是输入框
+     高度 px，null = 默认 rows 高度；ref 镜像一份供拖动时连续读最新值。 */
+  const [inputH, setInputH] = useState<number | null>(null);
+  const inputHRef = useRef<number | null>(null);
+  const applyInputH = (h: number | null) => {
+    inputHRef.current = h;
+    setInputH(h);
+  };
+  const stretchInput = (delta: number) => {
+    const base = inputHRef.current ?? chatInputRef.current?.clientHeight ?? 140;
+    applyInputH(Math.min(560, Math.max(48, Math.round(base + delta))));
+  };
+  const chat = useQuery({
+    queryKey: ["jj-chat", "portal"],
+    queryFn: () => api.jjChatList({ scope: "portal" }),
+    /* 首页的 pending 是九尾Agent 的整段制作任务（分钟级），1s 轮询
+       足够及时，也比 500ms 少一半服务端压力（2026-12-30 加载失败
+       排查时调的；画布内对话的 500ms 是作者定的速度偏好，不动）。 */
+    refetchInterval: (query) =>
+      query.state.data?.messages.some((m) => m.state === "pending")
+        ? 1000
+        : false,
+  });
+  const send = useMutation({
+    mutationFn: (payload: { text: string; skillIds: number[] }) =>
+      api.jjChatSend({
+        text: payload.text,
+        model:
+          chatModel === "own"
+            ? "own"
+            : chatModel === "canvas"
+              ? "canvas"
+              : "external",
+        extModel: extChatPickedName(chatModel) || undefined,
+        scope: "portal",
+        attachments: [],
+        inlineImages: [],
+        skillIds: payload.skillIds,
+      }),
+    onSuccess: () => {
+      setTemp([]);
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    },
+    onError: (e) => {
+      setTemp([]);
+      setChatError(
+        `发送失败：${e instanceof Error ? e.message : String(e)}。如果这条消息没有出现在记录里，请重新发送。`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    },
+  });
+  const messages = [
+    ...(chat.data?.messages ?? []).map((m) => ({
+      id: `db-${m.id}`,
+      role: m.role,
+      text:
+        m.state === "pending"
+          ? m.text.trim()
+            ? m.text
+            : "正在回复…"
+          : m.text,
+      atts: m.attachments as JjChatAtt[],
+    })),
+    ...temp.map((m, i) => ({
+      id: `tmp-${i}`,
+      role: "user" as const,
+      text: m.text,
+      atts: [] as JjChatAtt[],
+    })),
+  ];
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length]);
+  const submit = () => {
+    const text = draft.trim();
+    if (!text || send.isPending) return;
+    setDraft("");
+    setChatError("");
+    setTemp([{ role: "user", text }]);
+    mention.close();
+    /* 勾选的技能 + 正文里 @ 到的技能名，取并集作为本轮生效技能。 */
+    const ids = Array.from(
+      new Set([
+        ...currentSkillIds(),
+        ...skillIdsMentionedIn(text, skillsQ.data?.skills),
+      ]),
+    );
+    send.mutate({ text, skillIds: ids });
+  };
+  return (
+    <section
+      aria-label="九尾Agent对话区"
+      className="flex min-h-[26rem] flex-1 flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] lg:min-h-0"
+    >
+      <div className="flex justify-center px-4 pt-4">
+        <span className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-5 py-1.5 text-sm font-semibold tracking-wide text-[var(--text)]">
+          九尾Agent
+        </span>
+      </div>
+      <div
+        ref={scrollRef}
+        className="mt-3 min-h-0 flex-1 overflow-y-auto overscroll-contain border-t border-[var(--border)] px-4 py-3"
+      >
+        {chat.isPending ? (
+          <p className="text-sm text-[var(--dim)]">加载中…</p>
+        ) : messages.length === 0 ? (
+          <p className="text-sm leading-6 text-[var(--dim)]">
+            可以问我分镜、提示词、画面构思——想到什么就直接说。
+          </p>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {messages.map((m) => (
+              <div
+                key={m.id}
+                className={m.role === "user" ? "text-right" : "text-left"}
+              >
+                <span
+                  className={`inline-block max-w-[85%] rounded-[var(--radius)] px-3 py-2 text-left text-sm leading-6 ${
+                    m.role === "user"
+                      ? "bg-[var(--accent)] text-[#10222a]"
+                      : "bg-[var(--surface-alt)] text-[var(--text)]"
+                  }`}
+                >
+                  {m.text ? (
+                    <span className="whitespace-pre-wrap">{m.text}</span>
+                  ) : null}
+                  <JjChatAttView atts={m.atts} />
+                </span>
+              </div>
+            ))}
+            {send.isPending ? (
+              <p className="text-xs text-[var(--dim)]">九尾Agent 正在回复…</p>
+            ) : null}
+          </div>
+        )}
+      </div>
+      <ChatResizeHandle
+        edge="bottom"
+        label="上下拖动调整消息显示框高度，双击恢复默认"
+        onStretch={(d) => stretchInput(-d)}
+        onReset={() => applyInputH(null)}
+      />
+      {chatError ? (
+        <p className="border-t border-[var(--border)] px-4 py-2 text-xs leading-5 text-[var(--text)]">
+          {chatError}
+        </p>
+      ) : null}
+      {/* 首页布局调整（2026-11-24 使用者标注图）：技能勾选区收紧
+          （紧凑版＋上下留白减半），腾出的高度归消息区与输入框。 */}
+      <div className="border-t border-[var(--border)] px-4 py-1">
+        <SkillPicker
+          skills={skillsQ.data?.skills}
+          loading={skillsQ.isPending}
+          selected={skillSel}
+          onChange={setSkillSel}
+          compact
+        />
+      </div>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <ChatResizeHandle
+          edge="top"
+          label="上下拖动调整输入框高度，双击恢复默认"
+          onStretch={stretchInput}
+          onReset={() => applyInputH(null)}
+        />
+        <div className="relative">
+          {mention.menu}
+          <textarea
+            {...FIELDS.jjChatSend.text}
+            ref={chatInputRef}
+            aria-label="给九尾Agent的消息"
+            value={draft}
+            rows={5}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              mention.sync(e.target);
+            }}
+            onSelect={(e) => mention.sync(e.currentTarget)}
+            onKeyDown={(e) => {
+              if (mention.onKeyDown(e)) return;
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="和九尾Agent说话…（输入 @ 加相关的字，可调用技能）"
+            style={inputH != null ? { height: inputH } : undefined}
+            className="block w-full resize-none border-t border-[var(--border)] bg-transparent px-4 py-3 text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
+          />
+        </div>
+        {/* 首页布局调整（2026-11-24 使用者标注图）：原先选了外部模型时
+            输入框下方有一整段接口说明文字，按使用者要求首页不再显示，
+            腾出的高度归输入框与消息区；接口没填好时发送仍会如实回复
+            缺什么，设置入口在下方「外部模型」卡里。画布对话面板里的
+            同款说明未动。 */}
+        <div className="flex items-center justify-between gap-2 px-3 pb-3">
+          <select
+            aria-label="选择对话模型：画布 Muse、自己的 Muse，或你在外部模型设置里勾选的第三方模型"
+            value={chatModel}
+            onChange={(e) => setChatModel(e.target.value)}
+            className="min-w-0 max-w-[55%] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 text-sm text-[var(--text)] outline-none"
+          >
+            <option value="canvas">Muse（画布 Muse）</option>
+            <option value="own">Muse（自己的 Muse）</option>
+            {extChoices.chat.options.length > 0 ? (
+              extChoices.chat.options.map((name) => (
+                <option key={name} value={extChatOptionValue(name)}>
+                  {name}
+                </option>
+              ))
+            ) : (
+              <option value="external">{extOptionLabel("")}</option>
+            )}
+          </select>
+          <button
+            type="submit"
+            aria-label="发送消息"
+            disabled={send.isPending || draft.trim() === ""}
+            className="rounded-[var(--radius)] bg-[var(--accent)] px-5 py-2 text-sm font-semibold disabled:opacity-40"
+          >
+            发送
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+}
+
+function PortalHome({
+  onEnter,
+}: {
+  onEnter: (view: "canvas" | "skills" | "data" | "api") => void;
+}) {
+
+  const cards = [
+    {
+      view: "canvas" as const,
+      title: "九尾画布",
+      sub: "无限画布加3D导演台",
+      label: "进入九尾画布：无限画布加3D导演台",
+    },
+    {
+      view: "skills" as const,
+      title: "九尾空间",
+      sub: "九尾Agent 的指令库，只在本空间内用",
+      label: "进入九尾空间：九尾Agent 的指令库，只在本空间内用",
+    },
+    {
+      view: "data" as const,
+      title: "九尾数据",
+      sub: "制作数据与历史记录",
+      label: "进入九尾数据：制作数据与历史记录",
+    },
+    {
+      view: "api" as const,
+      title: "外部模型",
+      sub: "OpenAI 兼容接口：对话、生图、生视频、配音都能用",
+      label: "进入外部模型设置：填 OpenAI 兼容接口的地址、Key 和模型名",
+    },
+  ];
+  return (
+    <div className="flex min-h-dvh flex-col bg-[var(--bg)] text-[var(--text)] lg:h-dvh lg:overflow-hidden">
+      <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col px-4 pb-8 pt-10 pt-safe sm:px-6">
+        <header className="pb-6 pt-8 text-center">
+          <h1
+            className="text-4xl font-black leading-[1.25] tracking-wide text-[var(--accent)] sm:text-5xl md:text-6xl"
+            style={{ textShadow: "0 0 26px rgba(94, 169, 184, 0.45)" }}
+          >
+            九尾
+          </h1>
+          <p className="mt-3 text-sm text-[var(--dim)]">作者：九尾</p>
+        </header>
+        <PortalChat />
+        <nav
+          aria-label="功能入口"
+          className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-4"
+        >
+          {cards.map((c) => (
+            <button
+              key={c.view}
+              type="button"
+              aria-label={c.label}
+              onClick={() => onEnter(c.view)}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-5 text-center transition-colors hover:border-[var(--accent)]"
+            >
+              <span className="block text-lg font-semibold text-[var(--text)]">
+                {c.title}
+              </span>
+              <span className="mt-1 block whitespace-normal break-words text-sm leading-5 text-[var(--dim)]">
+                {c.sub}
+              </span>
+            </button>
+          ))}
+        </nav>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------ 九尾空间 ------------------------------ */
+
+type SkillItem = ApiResponse<typeof api, "jjListSkills">["skills"][number];
+
+/* skill .md 导入（2026-11-24）：正文上限与 jjCreateSkill /
+   jjUpdateSkill 的 content 上限一致，超限在界面上明确拦住，
+   不静默截断。 */
+const SKILL_MD_CONTENT_LIMIT = 100000;
+
+function stripSkillScalar(v: string): string {
+  let s = v.trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function parseSkillMarkdown(
+  raw: string,
+  fileName: string,
+): {
+  name: string;
+  nameSource: "frontmatter" | "heading" | "filename" | "";
+  category: string;
+  description: string;
+  content: string;
+} {
+  const text = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const lines = text.split("\n");
+  const fm = new Map<string, string>();
+  let body = text;
+  if ((lines[0] ?? "").trim() === "---") {
+    let close = -1;
+    for (let i = 1; i < lines.length; i++) {
+      const t = (lines[i] ?? "").trim();
+      if (t === "---" || t === "...") {
+        close = i;
+        break;
+      }
+    }
+    if (close > 0) {
+      for (const line of lines.slice(1, close)) {
+        const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+        if (m && m[1] && m[2] !== undefined) {
+          fm.set(m[1].toLowerCase(), stripSkillScalar(m[2]));
+        }
+      }
+      body = lines.slice(close + 1).join("\n");
+    }
+  }
+  let name = fm.get("name") ?? "";
+  let nameSource: "frontmatter" | "heading" | "filename" | "" = name
+    ? "frontmatter"
+    : "";
+  if (!name) {
+    for (const line of body.split("\n")) {
+      const m = /^#\s+(.+)$/.exec(line.trim());
+      if (m && m[1]) {
+        name = m[1].trim();
+        nameSource = "heading";
+        break;
+      }
+    }
+  }
+  if (!name) {
+    const base = fileName.replace(/\.(md|markdown|txt)$/i, "").trim();
+    if (base) {
+      name = base;
+      nameSource = "filename";
+    }
+  }
+  let description = fm.get("description") ?? "";
+  if (!description) {
+    for (const line of body.split("\n")) {
+      const t = line.trim();
+      if (!t || t.startsWith("#") || t.startsWith("```") || t === "---") {
+        continue;
+      }
+      description = t
+        .replace(/^[-*+]\s+/, "")
+        .replace(/\*\*(.+?)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim();
+      break;
+    }
+  }
+  return {
+    name,
+    nameSource,
+    category: fm.get("category") ?? "",
+    description,
+    content: text,
+  };
+}
+
+function SkillsPage({ onBack }: { onBack: () => void }) {
+  const queryClient = useQueryClient();
+  /* 管理页要查看/编辑/启停，正文必须齐全，所以单独拉全文版；缓存键
+     与首页的轻量版分开，增删改后的 ["jj-skills"] 前缀失效两边都刷。 */
+  const skills = useQuery({
+    queryKey: ["jj-skills", "full"],
+    queryFn: () => api.jjListSkills({ includeContent: true }),
+  });
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [name, setName] = useState("");
+  const [category, setCategory] = useState("");
+  const [description, setDescription] = useState("");
+  const [content, setContent] = useState("");
+  const [formError, setFormError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const skillFileRef = useRef<HTMLInputElement | null>(null);
+  const [importedFileName, setImportedFileName] = useState("");
+  const [importNote, setImportNote] = useState("");
+  const [importError, setImportError] = useState("");
+
+  const resetForm = () => {
+    setEditingId(null);
+    setName("");
+    setCategory("");
+    setDescription("");
+    setContent("");
+    setFormError("");
+    setImportedFileName("");
+    setImportNote("");
+    setImportError("");
+  };
+  const openEdit = (s: SkillItem) => {
+    setEditingId(s.id);
+    setName(s.name);
+    setCategory(s.category);
+    setDescription(s.description);
+    setContent(s.content);
+    setFormError("");
+    setImportedFileName("");
+    setImportNote("");
+    setImportError("");
+    setFormOpen(true);
+  };
+  const handleSkillFile = async (file: File | null) => {
+    if (!file) return;
+    setFormError("");
+    setImportNote("");
+    setImportError("");
+    if (!/\.(md|markdown|txt)$/i.test(file.name)) {
+      setImportedFileName(file.name);
+      setImportError(
+        `「${file.name}」不是 .md 文件，请选 skill 的 .md 文件再试。`,
+      );
+      return;
+    }
+    let raw = "";
+    try {
+      raw = await file.text();
+    } catch {
+      setImportedFileName(file.name);
+      setImportError("这个文件没读出来，请重新选一次。");
+      return;
+    }
+    if (!raw.trim()) {
+      setImportedFileName(file.name);
+      setImportError(`「${file.name}」是空文件，没有内容可导入。`);
+      return;
+    }
+    if (raw.length > SKILL_MD_CONTENT_LIMIT) {
+      setImportedFileName(file.name);
+      setImportError(
+        `「${file.name}」有 ${raw.length} 字，超过正文上限 ${SKILL_MD_CONTENT_LIMIT} 字，存不下全文。这次没有导入，避免存进去的是残缺内容——先把文件拆小或删减后再上传。`,
+      );
+      return;
+    }
+    const parsed = parseSkillMarkdown(raw, file.name);
+    setContent(parsed.content);
+    const filled: string[] = ["正文"];
+    if (parsed.name && (editingId == null || parsed.nameSource !== "filename")) {
+      setName(parsed.name.slice(0, 80));
+      filled.push("名称");
+    }
+    if (parsed.description) {
+      setDescription(parsed.description.slice(0, 300));
+      filled.push("简介");
+    }
+    if (parsed.category) {
+      setCategory(parsed.category.slice(0, 30));
+      filled.push("分类");
+    }
+    setImportedFileName(file.name);
+    setImportNote(
+      `已导入「${file.name}」，${filled.join("、")}都填好了，检查一下再点保存。`,
+    );
+    setFormOpen(true);
+  };
+  const save = useMutation({
+    mutationFn: async () => {
+      const payload = {
+        name: name.trim(),
+        category: category.trim(),
+        description: description.trim(),
+        content,
+      };
+      return editingId != null
+        ? await api.jjUpdateSkill({ id: editingId, ...payload })
+        : await api.jjCreateSkill(payload);
+    },
+    onSuccess: () => {
+      resetForm();
+      setFormOpen(false);
+      setNotice(
+        editingId != null
+          ? "已保存修改。"
+          : "技能已存入并默认启用；对话默认不带技能，在「本轮技能」里勾上它才会生效。",
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jj-skills"] });
+    },
+    onError: (e) =>
+      setFormError(
+        `保存失败：${e instanceof Error ? e.message : String(e)}。内容还在表单里，再点一次试试。`,
+      ),
+  });
+  const toggleEnabled = useMutation({
+    mutationFn: (s: SkillItem) =>
+      api.jjUpdateSkill({
+        id: s.id,
+        name: s.name,
+        category: s.category,
+        description: s.description,
+        content: s.content,
+        enabled: !s.enabled,
+      }),
+    onSuccess: (_r, s) => {
+      setNotice(
+        s.enabled
+          ? `「${s.name}」已停用，九尾Agent 不再用它。`
+          : `「${s.name}」已启用，对话时在「本轮技能」里勾上它才会生效。`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jj-skills"] });
+    },
+    onError: (e) =>
+      setNotice(
+        `切换失败：${e instanceof Error ? e.message : String(e)}。请再点一次试试。`,
+      ),
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.jjDeleteSkill({ id }),
+    onSuccess: () => {
+      setConfirmDeleteId(null);
+      setNotice("已删除。");
+      void queryClient.invalidateQueries({ queryKey: ["jj-skills"] });
+    },
+    onError: (e) =>
+      setNotice(
+        `删除失败：${e instanceof Error ? e.message : String(e)}。请再点一次试试。`,
+      ),
+  });
+  const submitForm = () => {
+    if (!name.trim()) {
+      setFormError("先给技能起个名字。");
+      return;
+    }
+    setFormError("");
+    save.mutate();
+  };
+  const inputCls =
+    "w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]";
+  return (
+    <div className="min-h-dvh bg-[var(--bg)] text-[var(--text)]">
+      <input
+        ref={skillFileRef}
+        type="file"
+        accept=".md,.markdown,.txt,text/markdown,text/plain"
+        aria-label="上传 skill 的 .md 文件"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0] ?? null;
+          void handleSkillFile(f);
+          e.target.value = "";
+        }}
+      />
+      <div className="mx-auto w-full max-w-4xl px-4 pb-10 pt-6 pt-safe sm:px-6">
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="text-2xl font-bold">九尾空间</h1>
+            <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+              这里是九尾Agent 的指令库，只在本空间内部用：启用的技能会列进对话的
+              「本轮技能」，勾上哪条才成为那一轮的指令，默认都不勾；出了这个空间
+              不算数，也不会装到别处。停用的只存不用。
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-label="新增技能"
+              onClick={() => {
+                resetForm();
+                setFormOpen((v) => !v);
+              }}
+              className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold"
+            >
+              新增技能
+            </button>
+            <button
+              type="button"
+              aria-label="上传 skill 的 .md 文件导入技能"
+              onClick={() => {
+                resetForm();
+                setFormOpen(true);
+                skillFileRef.current?.click();
+              }}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]"
+            >
+              上传 .md 文件
+            </button>
+            <button
+              type="button"
+              aria-label="返回首页"
+              onClick={onBack}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]"
+            >
+              返回首页
+            </button>
+          </div>
+        </header>
+        {notice ? (
+          <p className="mt-3 text-sm text-[var(--dim)]" role="status">
+            {notice}
+          </p>
+        ) : null}
+        {formOpen ? (
+          <form
+            className="mt-4 flex flex-col gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              submitForm();
+            }}
+          >
+            <p className="text-sm font-semibold">
+              {editingId != null ? "编辑技能" : "新增技能"}
+            </p>
+            <div className="rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  aria-label="选择 skill 的 .md 文件"
+                  onClick={() => skillFileRef.current?.click()}
+                  className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-medium text-[var(--text)]"
+                >
+                  上传 .md 文件
+                </button>
+                <span className="text-xs leading-5 text-[var(--dim)]">
+                  {importedFileName
+                    ? `已选文件：${importedFileName}`
+                    : "有现成的 skill 文件就点这里选，不用复制粘贴"}
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs leading-5 text-[var(--dim)]">
+                文件全文会填进下面的正文框；文件开头写了名称、简介的话，会顺手填好对应的框。检查无误后点「保存」才算存入。
+              </p>
+              {importNote ? (
+                <p role="status" className="mt-1.5 text-xs leading-5 text-[var(--text)]">
+                  {importNote}
+                </p>
+              ) : null}
+              {importError ? (
+                <p role="alert" className="mt-1.5 text-xs leading-5 font-medium text-[var(--text)]">
+                  {importError}
+                </p>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-xs text-[var(--dim)]">
+                名称（必填）
+                <input
+                  {...FIELDS.jjCreateSkill.name}
+                  aria-label="技能名称"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="如：写实视频提示词模板"
+                  className={inputCls}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-[var(--dim)]">
+                分类
+                <input
+                  {...FIELDS.jjCreateSkill.category}
+                  aria-label="技能分类"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                  placeholder="如：分镜 / 提示词 / 配音"
+                  className={inputCls}
+                />
+              </label>
+            </div>
+            <label className="flex flex-col gap-1 text-xs text-[var(--dim)]">
+              简介
+              <input
+                {...FIELDS.jjCreateSkill.description}
+                aria-label="技能简介"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="一句话说清这个技能干什么"
+                className={inputCls}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-[var(--dim)]">
+              正文（九尾Agent 要遵循的指令全文：提示词 / 流程 / 模板）
+              <textarea
+                {...FIELDS.jjCreateSkill.content}
+                aria-label="技能正文"
+                value={content}
+                onChange={(e) => setContent(e.target.value)}
+                rows={8}
+                placeholder="把技能的完整内容粘贴或写在这里，或用上方按钮上传 .md 文件"
+                className={`${inputCls} resize-y leading-6`}
+              />
+            </label>
+            {formError ? (
+              <p className="text-xs leading-5 text-[var(--text)]">{formError}</p>
+            ) : null}
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                aria-label="保存技能"
+                disabled={save.isPending}
+                className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold disabled:opacity-40"
+              >
+                {save.isPending ? "保存中…" : "保存"}
+              </button>
+              <button
+                type="button"
+                aria-label="取消编辑"
+                onClick={() => {
+                  resetForm();
+                  setFormOpen(false);
+                }}
+                className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm text-[var(--text)]"
+              >
+                取消
+              </button>
+            </div>
+          </form>
+        ) : null}
+        <div className="mt-5 flex flex-col gap-3">
+          {skills.isPending ? (
+            <p className="text-sm text-[var(--dim)]">加载中…</p>
+          ) : skills.isError ? (
+            <p className="text-sm text-[var(--dim)]">
+              加载失败。
+              <button
+                type="button"
+                aria-label="重新加载技能列表"
+                onClick={() => void skills.refetch()}
+                className="ml-2 underline"
+              >
+                重试
+              </button>
+            </p>
+          ) : (skills.data?.skills.length ?? 0) === 0 ? (
+            <p className="rounded-[var(--radius)] border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm leading-6 text-[var(--dim)]">
+              指令库还是空的。点上方「新增技能」手写，或点「上传 .md
+              文件」选一个现成的 skill 文件导入，存进来并启用；对话时在
+              「本轮技能」里勾上哪条，九尾Agent 就按哪条来。
+            </p>
+          ) : (
+            skills.data?.skills.map((s) => (
+              <article
+                key={s.id}
+                className={`rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 ${s.enabled ? "" : "opacity-60"}`}
+              >
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <h2 className="text-base font-semibold">{s.name}</h2>
+                  {s.category ? (
+                    <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
+                      {s.category}
+                    </span>
+                  ) : null}
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-xs font-medium ${
+                      s.enabled
+                        ? "bg-[var(--accent)] text-[#10222a]"
+                        : "border border-[var(--border)] text-[var(--dim)]"
+                    }`}
+                  >
+                    {s.enabled ? "已启用 · 对话生效" : "已停用"}
+                  </span>
+                  <span className="text-xs text-[var(--dim)]">
+                    更新于 {fmtDateTime(s.updatedAt)}
+                  </span>
+                </div>
+                {s.description ? (
+                  <p className="mt-1.5 text-sm leading-6 text-[var(--dim)]">
+                    {s.description}
+                  </p>
+                ) : null}
+                {expandedId === s.id ? (
+                  <pre className="mt-3 max-h-80 overflow-y-auto whitespace-pre-wrap rounded-[var(--radius)] bg-[var(--bg)] p-3 text-sm leading-6 text-[var(--text)]">
+                    {s.content || "（正文为空）"}
+                  </pre>
+                ) : null}
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    aria-label={
+                      s.enabled
+                        ? `停用技能 ${s.name}：九尾Agent 不再使用它`
+                        : `启用技能 ${s.name}：九尾Agent 对话时使用它`
+                    }
+                    disabled={toggleEnabled.isPending}
+                    onClick={() => toggleEnabled.mutate(s)}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--text)] disabled:opacity-40"
+                  >
+                    {s.enabled ? "停用" : "启用"}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={
+                      expandedId === s.id
+                        ? `收起技能 ${s.name} 的正文`
+                        : `查看技能 ${s.name} 的正文`
+                    }
+                    onClick={() =>
+                      setExpandedId((v) => (v === s.id ? null : s.id))
+                    }
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                  >
+                    {expandedId === s.id ? "收起正文" : "查看正文"}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`编辑技能 ${s.name}`}
+                    onClick={() => openEdit(s)}
+                    className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                  >
+                    编辑
+                  </button>
+                  {confirmDeleteId === s.id ? (
+                    <>
+                      <button
+                        type="button"
+                        aria-label={`确认删除技能 ${s.name}`}
+                        disabled={remove.isPending}
+                        onClick={() => remove.mutate(s.id)}
+                        className="rounded-[var(--radius)] bg-red-500/85 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="取消删除"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`删除技能 ${s.name}`}
+                      onClick={() => setConfirmDeleteId(s.id)}
+                      className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--dim)]"
+                    >
+                      删除
+                    </button>
+                  )}
+                </div>
+              </article>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------ 九尾数据 ------------------------------ */
+
+const NODE_STATUS_LABEL: Record<string, string> = {
+  idle: "待生成",
+  generating: "生成中",
+  done: "已完成",
+  error: "失败",
+};
+
+/* ---------------------------- 外部模型设置 ---------------------------- */
+
+type ExtChannelInfo =
+  ApiResponse<typeof api, "jjGetApiSettings">["channels"][number];
+
+const EXT_CHANNEL_META: Record<
+  ExtChannelInfo["channel"],
+  { title: string; desc: string; modelPlaceholder: string }
+> = {
+  chat: {
+    title: "对话",
+    desc: "九尾Agent 与画布对话的模型下拉里点你勾选的某个模型名时走这条：POST {接口地址}/chat/completions，技能（勾选 / @ 调用）照常注入。勾选清单里的每个模型都是下拉里的一个选项，随时切换。",
+    modelPlaceholder: "例如 gpt-5，或服务商控制台里的模型 ID",
+  },
+  image: {
+    title: "生图",
+    desc: "画布图片节点的模型选你勾选的某个模型名时走这条：没连参考图走 POST /images/generations；连了参考图走 POST /images/edits，参考图以像素传入。个别模型不收这两个端点（如 tt-image 系列），生成时会自动改走 POST /media/generate 异步通道出图，参考图同样以像素传入。勾选清单里的每个模型都是节点下拉里的一个选项，随时切换。",
+    modelPlaceholder: "例如 gpt-image-1，或服务商的生图模型 ID",
+  },
+  video: {
+    title: "生视频",
+    desc: "画布视频节点的模型选你勾选的某个模型名时走这条。接口地址填硅基流动（https://api.siliconflow.cn/v1）时走它官方的异步接口：POST /video/submit 提交、POST /video/status 轮询，时长按节点设置（5–15 秒）、分辨率 768p、画幅跟节点走，连着的图片参考以像素传入当首帧 / 尾帧。其他地址走 lk888 这类网关的 /media/generate 异步媒体通道，参数按模型自己的参数表拼。视频参考需要公网直链、传不了像素；提交失败的原因会如实写在节点上。勾选清单里的每个模型都是节点下拉里的一个选项，随时切换。",
+    modelPlaceholder: "例如 minimax-h3，或服务商的视频模型 ID",
+  },
+  voice: {
+    title: "配音",
+    desc: "画布音频节点点生成时走这条：把节点里写的文本念出来，落成可播放、可下载的音频。lk888 的语音模型（doubao-tts-2.0、gem-3.8-tts、speech-2.8）走 /media/generate 异步通道，参数按模型自己的参数表拼（音色用节点里填的 voice_id，没填时必填的模型自动取音色列表里的第一个、可选的走模型默认音色）；普通 OpenAI 兼容接口走 POST /audio/speech。勾选清单里的每个模型都是节点下拉里的一个选项，随时切换。",
+    modelPlaceholder: "例如 doubao-tts-2.0，或服务商的语音模型 ID",
+  },
+};
+
+function ExtChannelForm({ info }: { info: ExtChannelInfo }) {
+  const queryClient = useQueryClient();
+  const meta = EXT_CHANNEL_META[info.channel];
+  const [baseUrl, setBaseUrl] = useState(info.baseUrl);
+  /* 服务端地址变了（从别的通道复制过来）就同步进输入框，免得显示
+     的还是旧地址、一点保存又把复制结果冲掉。 */
+  useEffect(() => {
+    setBaseUrl(info.baseUrl);
+  }, [info.baseUrl]);
+  const [model, setModel] = useState(info.model);
+  const [apiKey, setApiKey] = useState("");
+  const [error, setError] = useState("");
+  const [savedNote, setSavedNote] = useState("");
+  const [testNote, setTestNote] = useState("");
+  const [modelList, setModelList] = useState<string[] | null>(null);
+  const [modelFilter, setModelFilter] = useState("");
+  const [modelsNote, setModelsNote] = useState("");
+  /* 勾选清单（多选，2026-11-24 使用者要求）：勾中的模型逐个出现在
+   * 外面的模型下拉里供随时切换。初始值 = 已存清单，并把单个模型名
+   * 也算进来——它是清单上线前就在用的那个，自动勾上保证它继续
+   * 出现在下拉里，不会因为这次改版突然消失。 */
+  const [checkedModels, setCheckedModels] = useState<string[]>(() => {
+    const init = [...info.models];
+    const p = info.model.trim();
+    if (p && !init.includes(p)) init.unshift(p);
+    return init;
+  });
+  const toggleCheckedModel = (m: string, on: boolean) =>
+    setCheckedModels((prev) =>
+      on
+        ? prev.includes(m)
+          ? prev
+          : [...prev, m]
+        : prev.filter((x) => x !== m),
+    );
+  const configured = Boolean(
+    info.baseUrl && (info.model || info.models.length > 0) && info.hasKey,
+  );
+  const save = useMutation({
+    mutationFn: async (clearKey: boolean) =>
+      await api.jjSaveApiSettings({
+        channel: info.channel,
+        baseUrl: baseUrl.trim(),
+        model: model.trim(),
+        models: checkedModels,
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        clearKey,
+      }),
+    onSuccess: (_res, clearKey) => {
+      setApiKey("");
+      setError("");
+      setSavedNote(
+        clearKey ? "已保存，Key 已清除。" : "已保存。",
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jj-api-settings"] });
+    },
+    onError: (e) => {
+      setSavedNote("");
+      setError(e instanceof Error ? e.message : String(e));
+    },
+  });
+  const test = useMutation({
+    mutationFn: () => api.jjTestApiConnection({ channel: info.channel }),
+    onSuccess: (res) => setTestNote(res.note),
+    onError: (e) =>
+      setTestNote(
+        `测试没跑通：${e instanceof Error ? e.message : String(e)}`,
+      ),
+  });
+  const loadModels = useMutation({
+    mutationFn: () => api.jjListApiModels({ channel: info.channel }),
+    onSuccess: (res) => {
+      setModelsNote(res.note);
+      setModelList(res.ok ? res.models : null);
+      setModelFilter("");
+    },
+    onError: (e) => {
+      setModelList(null);
+      setModelsNote(
+        `模型没加载出来：${e instanceof Error ? e.message : String(e)}`,
+      );
+    },
+  });
+  /* 把本通道已保存的地址 + Key 复制到其他通道（2026-12-31）：勾选
+     目标通道后点按钮，服务端直接复制，Key 不回传页面、不显示；
+     目标通道原有的模型名与勾选清单保留。复制用的是已保存的值，
+     改了地址 / Key 还没保存时先保存再复制。 */
+  const [copyTargets, setCopyTargets] = useState<
+    ExtChannelInfo["channel"][]
+  >([]);
+  const [copyNote, setCopyNote] = useState("");
+  const copyChannel = useMutation({
+    mutationFn: () =>
+      api.jjCopyApiChannel({ from: info.channel, to: copyTargets }),
+    onSuccess: (res) => {
+      setCopyNote(
+        `已把${meta.title}通道的地址和 Key 复制到：${res.copiedTo
+          .map((c) => EXT_CHANNEL_META[c].title)
+          .join("、")}。这几条通道原有的模型名和勾选清单没动；去对应通道点「加载模型」勾模型就能用。`,
+      );
+      setCopyTargets([]);
+      void queryClient.invalidateQueries({ queryKey: ["jj-api-settings"] });
+    },
+    onError: (e) =>
+      setCopyNote(
+        `复制没成功：${e instanceof Error ? e.message : String(e)}`,
+      ),
+  });
+  const filteredModels = modelList
+    ? modelList.filter((m) =>
+        m.toLowerCase().includes(modelFilter.trim().toLowerCase()),
+      )
+    : [];
+  const inputCls =
+    "w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]";
+  return (
+    <section
+      aria-label={`${meta.title}通道设置`}
+      className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base font-semibold text-[var(--text)]">
+          {meta.title}
+        </h2>
+        <span
+          className={`rounded-full border px-2.5 py-0.5 text-xs ${
+            configured
+              ? "border-[var(--accent)] text-[var(--text)]"
+              : "border-[var(--border)] text-[var(--dim)]"
+          }`}
+        >
+          {configured ? "已配置" : "未配置"}
+        </span>
+      </div>
+      <p className="mt-1 text-xs leading-5 text-[var(--dim)]">{meta.desc}</p>
+      <div className="mt-3 flex flex-col gap-3">
+        <label className="block">
+          <span className="mb-1 block text-xs text-[var(--dim)]">
+            接口地址（Base URL）
+          </span>
+          <input
+            {...FIELDS.jjSaveApiSettings.baseUrl}
+            aria-label={`${meta.title}通道接口地址`}
+            value={baseUrl}
+            onChange={(e) => {
+              setBaseUrl(e.target.value);
+              // 地址变了，之前加载的模型列表是旧接口的，清掉免得选错。
+              setModelList(null);
+              setModelsNote("");
+            }}
+            placeholder="例如 https://api.lk888.ai/v1 或 https://api.openai.com/v1"
+            className={inputCls}
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-xs text-[var(--dim)]">API Key</span>
+          <input
+            {...FIELDS.jjSaveApiSettings.apiKey}
+            type="password"
+            autoComplete="off"
+            aria-label={`${meta.title}通道 API Key`}
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={
+              info.hasKey
+                ? `已保存一把 Key（末 4 位 ${info.keyHint}），留空 = 不改`
+                : "粘贴这条通道用的 Key"
+            }
+            className={inputCls}
+          />
+        </label>
+        <div>
+          <label className="block">
+            <span className="mb-1 block text-xs text-[var(--dim)]">模型名</span>
+            <input
+              {...FIELDS.jjSaveApiSettings.model}
+              aria-label={`${meta.title}通道模型名`}
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              placeholder={meta.modelPlaceholder}
+              className={inputCls}
+            />
+          </label>
+          {checkedModels.length > 0 ? (
+            <div className="mt-2">
+              <span className="text-xs text-[var(--dim)]">
+                已勾选（保存后逐个出现在外面的模型下拉里，点一下就能切换）：
+              </span>
+              <div className="mt-1 flex flex-wrap gap-1.5">
+                {checkedModels.map((m) => (
+                  <span
+                    key={m}
+                    className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--text)]"
+                  >
+                    <span className="break-all">{m}</span>
+                    <button
+                      type="button"
+                      aria-label={`取消勾选模型 ${m}`}
+                      onClick={() => toggleCheckedModel(m, false)}
+                      className="shrink-0 px-0.5 text-[var(--dim)]"
+                    >
+                      ✕
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+              还没勾选任何模型：点下面「加载模型」拉回列表后勾几个常用的；或者直接在上面输入框填一个当默认。
+            </p>
+          )}
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label={`加载${meta.title}通道的模型列表`}
+              disabled={loadModels.isPending}
+              onClick={() => loadModels.mutate()}
+              className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+            >
+              {loadModels.isPending ? "加载中…" : "加载模型"}
+            </button>
+            <span className="text-xs text-[var(--dim)]">
+              地址和 Key 保存后点这里拉回模型列表：在列表里勾选几个常用的（可多选）再保存，勾中的会逐个出现在外面的模型下拉里，随时点一下就能切换；点模型名那一行是把它填进上面的输入框当单个默认（同时也会勾上）。列表里没有的也可以直接手填。
+            </span>
+          </div>
+          {modelsNote ? (
+            <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+              {modelsNote}
+            </p>
+          ) : null}
+          {modelList ? (
+            <div className="mt-2 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)]">
+              <div className="border-b border-[var(--border)] px-3 py-2">
+                <input
+                  aria-label={`筛选${meta.title}通道模型`}
+                  value={modelFilter}
+                  onChange={(e) => setModelFilter(e.target.value)}
+                  placeholder={`筛选模型（共 ${modelList.length} 个）`}
+                  className="w-full bg-transparent text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
+                />
+              </div>
+              <ul className="max-h-56 overflow-y-auto py-1">
+                {filteredModels.map((m) => {
+                  const selected = m === model;
+                  const checked = checkedModels.includes(m);
+                  return (
+                    <li key={m}>
+                      <div
+                        className={`flex w-full items-center gap-2 px-3 py-2 text-sm ${
+                          selected ? "bg-[var(--surface)]" : ""
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`勾选模型 ${m} 到快捷切换清单`}
+                          checked={checked}
+                          onChange={(e) =>
+                            toggleCheckedModel(m, e.target.checked)
+                          }
+                          className="size-4 shrink-0"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`把模型 ${m} 填进模型名输入框`}
+                          aria-pressed={selected}
+                          onClick={() => {
+                            setModel(m);
+                            toggleCheckedModel(m, true);
+                          }}
+                          className={`flex min-w-0 flex-1 items-center gap-2 text-left ${
+                            selected
+                              ? "font-semibold text-[var(--text)]"
+                              : "text-[var(--dim)]"
+                          }`}
+                        >
+                          <span aria-hidden="true" className="w-4 shrink-0 text-center">
+                            {selected ? "✓" : ""}
+                          </span>
+                          <span className="break-all">{m}</span>
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+                {filteredModels.length === 0 ? (
+                  <li className="px-3 py-2 text-xs text-[var(--dim)]">
+                    没有名字里带「{modelFilter}」的模型。
+                  </li>
+                ) : null}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+      </div>
+      {error ? (
+        <p className="mt-2 text-xs leading-5 text-[var(--text)]">{error}</p>
+      ) : null}
+      {savedNote ? (
+        <p className="mt-2 text-xs leading-5 text-[var(--dim)]">{savedNote}</p>
+      ) : null}
+      {testNote ? (
+        <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+          测试结果：{testNote}
+        </p>
+      ) : null}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-label={`保存${meta.title}通道设置`}
+          disabled={save.isPending}
+          onClick={() => save.mutate(false)}
+          className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold disabled:opacity-40"
+        >
+          保存设置
+        </button>
+        <button
+          type="button"
+          aria-label={`测试${meta.title}通道连接`}
+          disabled={test.isPending}
+          onClick={() => test.mutate()}
+          className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm text-[var(--text)] disabled:opacity-40"
+        >
+          {test.isPending ? "测试中…" : "测试连接"}
+        </button>
+        {info.hasKey ? (
+          <button
+            type="button"
+            aria-label={`清除${meta.title}通道的 Key`}
+            disabled={save.isPending}
+            onClick={() => save.mutate(true)}
+            className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm text-[var(--dim)] disabled:opacity-40"
+          >
+            清除 Key
+          </button>
+        ) : null}
+        <span className="text-xs text-[var(--dim)]">
+          测试连接和加载模型都用已保存的设置：改了地址或 Key 先保存，再点。
+        </span>
+      </div>
+      <div className="mt-3 border-t border-[var(--border)] pt-3">
+        <span className="text-xs text-[var(--dim)]">
+          一把 Key 接多条通道：把{meta.title}通道已保存的地址和 Key
+          复制到下面勾选的通道（服务端直接复制，Key
+          不显示；目标通道原有的模型名和勾选清单保留）。改了地址或 Key
+          还没保存时，先保存再复制。
+        </span>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {(
+            Object.keys(EXT_CHANNEL_META) as ExtChannelInfo["channel"][]
+          )
+            .filter((c) => c !== info.channel)
+            .map((c) => (
+              <label
+                key={c}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)]"
+              >
+                <input
+                  type="checkbox"
+                  aria-label={`把${meta.title}通道的地址和 Key 复制到${EXT_CHANNEL_META[c].title}通道`}
+                  checked={copyTargets.includes(c)}
+                  onChange={(e) =>
+                    setCopyTargets((prev) =>
+                      e.target.checked
+                        ? [...prev, c]
+                        : prev.filter((x) => x !== c),
+                    )
+                  }
+                  className="size-4 shrink-0"
+                />
+                {EXT_CHANNEL_META[c].title}
+              </label>
+            ))}
+          <button
+            type="button"
+            aria-label={`复制${meta.title}通道的地址和 Key 到所选通道`}
+            disabled={copyChannel.isPending || copyTargets.length === 0}
+            onClick={() => copyChannel.mutate()}
+            className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] disabled:opacity-40"
+          >
+            {copyChannel.isPending ? "复制中…" : "复制地址和 Key 到所选通道"}
+          </button>
+        </div>
+        {copyNote ? (
+          <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+            {copyNote}
+          </p>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function ApiSettingsPage({ onBack }: { onBack: () => void }) {
+  const settings = useQuery({
+    queryKey: ["jj-api-settings"],
+    queryFn: () => api.jjGetApiSettings({}),
+  });
+  return (
+    <div className="min-h-dvh bg-[var(--bg)] text-[var(--text)]">
+      <div className="mx-auto w-full max-w-4xl px-4 pb-10 pt-6 pt-safe sm:px-6">
+        <header className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h1 className="text-2xl font-bold">外部模型</h1>
+            <p className="mt-1 max-w-2xl text-sm leading-6 text-[var(--dim)]">
+              接 OpenAI 兼容接口：四条通道各填各的接口地址、API Key
+              和模型名——地址和 Key 保存后点「加载模型」，把接口返回的模型列表拉回来，在列表里勾选几个常用的（可多选）再保存，勾中的会逐个出现在对话与节点的模型下拉里，在外面点一下就能切换，不用手打、也不用回设置页。对话、生图、生视频、配音填好就能用（生视频、配音走异步通道；生视频地址填硅基流动时自动走它官方的 /video/submit 接口）。一把 Key 接多条通道时，在已保存的那条下面勾选目标通道一键复制地址和 Key，不用逐条粘贴。Key
+              只存在空间服务端、只用来发你自己的请求，建议用一把额度受限的
+              Key，别把 Key 发在聊天里。
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="返回首页"
+            onClick={onBack}
+            className="shrink-0 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]"
+          >
+            返回首页
+          </button>
+        </header>
+        {settings.isPending ? (
+          <p className="mt-6 text-sm text-[var(--dim)]">加载中…</p>
+        ) : settings.isError || !settings.data ? (
+          <div className="mt-6">
+            <p className="text-sm text-[var(--dim)]">
+              设置没加载出来，可能是网络卡了一下。
+            </p>
+            <button
+              type="button"
+              aria-label="重新加载外部模型设置"
+              onClick={() => void settings.refetch()}
+              className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]"
+            >
+              重新加载
+            </button>
+          </div>
+        ) : (
+          <div className="mt-6 flex flex-col gap-4">
+            {settings.data.channels.map((c) => (
+              <ExtChannelForm key={c.channel} info={c} />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function DataPage({ onBack }: { onBack: () => void }) {
+  const stats = useQuery({
+    queryKey: ["jj-stats"],
+    queryFn: () => api.jjStats({}),
+  });
+  const batchStats = useQuery({
+    queryKey: ["jj-batch-stats"],
+    queryFn: () => api.jjBatchStats({}),
+  });
+  const d = stats.data;
+  const tiles = d
+    ? [
+        { label: "项目总数", value: d.projectCount },
+        { label: "节点总数", value: d.nodeCount },
+        { label: "连线总数", value: d.edgeCount },
+        { label: "已完成生成", value: d.generatedCount },
+        {
+          label: "累计生成耗时",
+          value:
+            d.totalGenSeconds >= 60
+              ? `${Math.floor(d.totalGenSeconds / 60)} 分 ${Math.round(d.totalGenSeconds % 60)} 秒`
+              : `${d.totalGenSeconds} 秒`,
+        },
+        { label: "对话消息", value: d.chatMessageCount },
+        { label: "导演台场景", value: d.sceneCount },
+        { label: "技能收藏", value: d.skillCount },
+        { label: "回收站项目", value: d.deletedProjectCount },
+      ]
+    : [];
+  const kindCount = (rows: { kind: string; count: number }[], kind: string) =>
+    rows.find((r) => r.kind === kind)?.count ?? 0;
+  return (
+    <div className="min-h-dvh bg-[var(--bg)] text-[var(--text)]">
+      <div className="mx-auto w-full max-w-4xl px-4 pb-10 pt-6 pt-safe sm:px-6">
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="text-2xl font-bold">九尾数据</h1>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              制作数据统计与历史记录，来自画布里的真实项目、节点和对话。
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              aria-label="刷新数据"
+              onClick={() => void stats.refetch()}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]"
+            >
+              刷新
+            </button>
+            <button
+              type="button"
+              aria-label="返回首页"
+              onClick={onBack}
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--text)]"
+            >
+              返回首页
+            </button>
+          </div>
+        </header>
+        {stats.isPending ? (
+          <p className="mt-6 text-sm text-[var(--dim)]">加载中…</p>
+        ) : stats.isError || !d ? (
+          <p className="mt-6 text-sm text-[var(--dim)]">
+            加载失败。
+            <button
+              type="button"
+              aria-label="重新加载统计数据"
+              onClick={() => void stats.refetch()}
+              className="ml-2 underline"
+            >
+              重试
+            </button>
+          </p>
+        ) : (
+          <>
+            <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
+              {tiles.map((t) => (
+                <div
+                  key={t.label}
+                  className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-4"
+                >
+                  <p className="text-2xl font-bold tabular-nums">{t.value}</p>
+                  <p className="mt-1 text-xs text-[var(--dim)]">{t.label}</p>
+                </div>
+              ))}
+            </div>
+            <section aria-label="按类型分布" className="mt-6">
+              <h2 className="text-base font-semibold">按类型分布</h2>
+              <div className="mt-3 overflow-hidden rounded-[var(--radius)] border border-[var(--border)]">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="bg-[var(--surface)] text-left text-xs text-[var(--dim)]">
+                      <th className="px-3 py-2 font-medium">类型</th>
+                      <th className="px-3 py-2 font-medium">节点数</th>
+                      <th className="px-3 py-2 font-medium">已完成生成</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(Object.keys(KIND_LABEL) as Kind[]).map((k) => (
+                      <tr
+                        key={k}
+                        className="border-t border-[var(--border)] bg-[var(--surface)]"
+                      >
+                        <td className="px-3 py-2">{KIND_LABEL[k]}</td>
+                        <td className="px-3 py-2 tabular-nums">
+                          {kindCount(d.nodesByKind, k)}
+                        </td>
+                        <td className="px-3 py-2 tabular-nums">
+                          {kindCount(d.generatedByKind, k)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+            <section aria-label="批量队列历史" className="mt-6">
+              <h2 className="text-base font-semibold">批量队列历史</h2>
+              {batchStats.data && batchStats.data.total > 0 ? (
+                <p className="mt-2 text-sm leading-6 text-[var(--dim)]">
+                  累计批量任务 {batchStats.data.total} 个：完成{" "}
+                  {batchStats.data.done}、失败 {batchStats.data.failed}
+                  、已取消 {batchStats.data.cancelled}、进行中{" "}
+                  {batchStats.data.active}。已完成任务预计费用合计 ¥
+                  {batchStats.data.estYuanDone.toFixed(2)}
+                  （按入队时单价表预估，实际以服务商账单为准）。
+                </p>
+              ) : (
+                <p className="mt-2 text-sm text-[var(--dim)]">
+                  还没有批量任务。在画布左下角点「队列」，或在分镜表勾选节点加入批量队列，这里就会有历史与预计费用汇总。
+                </p>
+              )}
+            </section>
+            <section aria-label="最近项目" className="mt-6">
+              <h2 className="text-base font-semibold">最近项目</h2>
+              {d.recentProjects.length === 0 ? (
+                <p className="mt-2 text-sm text-[var(--dim)]">
+                  还没有项目。去九尾画布里建第一个项目，这里就会有记录。
+                </p>
+              ) : (
+                <ul className="mt-3 flex flex-col gap-2">
+                  {d.recentProjects.map((p) => (
+                    <li
+                      key={p.id}
+                      className="flex flex-wrap items-baseline justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm"
+                    >
+                      <span className="font-medium">{p.name}</span>
+                      <span className="text-xs text-[var(--dim)]">
+                        {p.nodeCount} 个节点 · 最近打开{" "}
+                        {fmtDateTime(p.lastOpenedAt)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section aria-label="历史记录" className="mt-6">
+              <h2 className="text-base font-semibold">历史记录（最近创建的节点）</h2>
+              {d.recentNodes.length === 0 ? (
+                <p className="mt-2 text-sm text-[var(--dim)]">
+                  还没有节点记录。
+                </p>
+              ) : (
+                <ul className="mt-3 flex flex-col gap-2">
+                  {d.recentNodes.map((n) => (
+                    <li
+                      key={n.id}
+                      className="flex flex-wrap items-baseline justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm"
+                    >
+                      <span className="min-w-0">
+                        <span className="mr-2 rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
+                          {KIND_LABEL[n.kind as Kind] ?? n.kind}
+                        </span>
+                        <span className="font-medium">
+                          {n.title || "未命名节点"}
+                        </span>
+                        <span className="ml-2 text-xs text-[var(--dim)]">
+                          {n.projectName} ·{" "}
+                          {NODE_STATUS_LABEL[n.status] ?? n.status}
+                        </span>
+                      </span>
+                      <span className="text-xs text-[var(--dim)]">
+                        {fmtDateTime(n.createdAt)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* --------------------------------- app ---------------------------------- */
+
+export function JinjieApp({
+  onExit,
+  rotated = false,
+  rotateControl,
+}: {
+  onExit?: () => void;
+  /* 手机横屏（根 App 的旋转状态）：传给画布做指针坐标换算。 */
+  rotated?: boolean;
+  /* 横屏切换按键（仅手机）：摆在「和 Muse 对话」按键左边。 */
+  rotateControl?: ReactNode;
+}) {
+  const [currentProjectId, setCurrentProjectId] = useState<number | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const projects = useQuery({
+    queryKey: ["jj-projects"],
+    queryFn: () => api.jjListProjects({}),
+    enabled: currentProjectId != null,
+  });
+  const currentName =
+    projects.data?.projects.find((p) => p.id === currentProjectId)?.name ?? "";
+
+  return (
+    <div className="jj-scope flex min-h-dvh flex-col overscroll-none bg-[var(--bg)]">
+      {currentProjectId == null ? (
+        <ProjectHome
+          onOpen={setCurrentProjectId}
+          onExitHome={onExit}
+          onOpenGuide={() => setGuideOpen(true)}
+        />
+      ) : (
+        <>
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <Canvas projectId={currentProjectId} rotated={rotated} />
+            {/* 品牌条去掉后，画布内回项目列表的唯一出口：悬浮在画布
+                右上角的一组按键（项目名 + 项目列表 + 返回首页 +
+                使用说明），不占画布高度、不挡左侧工具栏。 */}
+            <div className="absolute right-3 top-3 z-50 flex max-w-[calc(100vw-1.5rem)] flex-wrap items-center justify-end gap-2">
+              <span className="max-w-20 truncate rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--text)] shadow sm:max-w-56">
+                {currentName}
+              </span>
+              <button
+                type="button"
+                aria-label="返回项目列表"
+                onClick={() => setCurrentProjectId(null)}
+                className="whitespace-nowrap rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)] shadow"
+              >
+                项目列表
+              </button>
+              <HomeGuideButtons
+                onExitHome={onExit}
+                onOpenGuide={() => setGuideOpen(true)}
+              />
+            </div>
+          </div>
+          <ChatPanel rotateControl={rotateControl} />
+        </>
+      )}
+      {guideOpen ? (
+        <UsageGuideDialog onClose={() => setGuideOpen(false)} />
+      ) : null}
+    </div>
+  );
+}
+
+/* 空间入口：先到门户首页（九尾），点「九尾画布」才进九尾。 */
+export function App() {
+  const [view, setView] = useState<
+    "home" | "canvas" | "skills" | "data" | "api"
+  >("home");
+  if (view === "canvas") {
+    return <JinjieApp onExit={() => setView("home")} />;
+  }
+  if (view === "skills") {
+    return <SkillsPage onBack={() => setView("home")} />;
+  }
+  if (view === "data") {
+    return <DataPage onBack={() => setView("home")} />;
+  }
+  if (view === "api") {
+    return <ApiSettingsPage onBack={() => setView("home")} />;
+  }
+  return <PortalHome onEnter={setView} />;
+}
