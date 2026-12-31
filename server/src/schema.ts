@@ -51,6 +51,31 @@ export const jjNodes = sqliteTable("jj_nodes", {
      the node: { videoKey: string|null, shotKeys: string[] }. */
   deskExportsJson: text("desk_exports_json").notNull().default("{}"),
   genSeconds: real("gen_seconds"),
+  /* 第三批开源借鉴升级（2026-12-31，只做加法、旧行全兼容）：
+     timeline_order = 时间线/分镜手动排序（空 = 未排，按连线拓扑）；
+     group_id = 所属节点分组（空 = 未分组）；favorite/tags_json =
+     资产库收藏与标签。都不改节点原有内容/位置/连线。 */
+  timelineOrder: real("timeline_order"),
+  groupId: integer("group_id"),
+  favorite: integer("favorite").notNull().default(0),
+  tagsJson: text("tags_json").notNull().default("[]"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/* 节点分组/帧（2026-12-31 第三批升级，借鉴 ComfyUI 分组与
+   tldraw 帧的设计，只学设计自研）：项目内分组框，命名/改色/
+   折叠；成员关系记在 jj_nodes.group_id，解散只清成员标记、
+   不删不移节点。 */
+export const jjNodeGroups = sqliteTable("jj_node_groups", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  projectId: integer("project_id")
+    .notNull()
+    .references(() => jjProjects.id),
+  name: text("name").notNull().default("分组"),
+  color: text("color").notNull().default("#5ea9b8"),
+  collapsed: integer("collapsed").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -90,6 +115,13 @@ export const jjChatMessages = sqliteTable("jj_chat_messages", {
   /* Chat attachments (: 对话里能上传文件）: JSON array
    * of {blobKey, name, mime, size}; bytes live in blob storage. */
   attachmentsJson: text("attachments_json").notNull().default("[]"),
+  /* 最近一次进度更新（迁移 0022）：pending 长任务每次
+     jjUpdateChatProgress 都刷新它，jjChatList 据此判断任务是否
+     卡死（20 分钟无进展自动结束并说明，不再无限 pending）。
+     0 = 从未更新过，按 createdAt 算。 */
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -255,4 +287,51 @@ export const jjPriceRules = sqliteTable("jj_price_rules", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+/* 多供应商（2026-12-31 使用者选定智谱一把 Key 接三通道）：
+   每条通道可存多个供应商配置（名称/地址/Key/模型/勾选清单），
+   按 sort_order 启用顺序请求，429/5xx/超时自动切下一供应商。
+   迁移 0023 把原 jj_api_settings 四通道现存配置种为各通道第一个
+   供应商，不丢设置；旧表保留作兼容回落。Key 只存服务端。 */
+/* 配音取回缓存（2026-12-31）：ctx.blobs 没有读字节接口，agent
+   合成成片需要把节点音频取回本地。jjGenerateAudio 成功时把
+   音频字节副本（base64，上限 12MB，超限不缓存并在节点注明）
+   存这里，jjGetNodeMedia 按 nodeId 只读返回。blob_key 对不上
+   当前节点媒体时视为无缓存（如实报错，不返回旧音频冒充）。 */
+export const jjNodeAudioCache = sqliteTable("jj_node_audio_cache", {
+  nodeId: integer("node_id")
+    .primaryKey()
+    .references(() => jjNodes.id),
+  blobKey: text("blob_key").notNull(),
+  mimeType: text("mime_type").notNull().default("audio/mpeg"),
+  dataBase64: text("data_base64").notNull(),
+  sizeBytes: integer("size_bytes").notNull().default(0),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const jjApiProviders = sqliteTable("jj_api_providers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  channel: text("channel", {
+    enum: ["chat", "image", "video", "voice"],
+  }).notNull(),
+  name: text("name").notNull().default(""),
+  baseUrl: text("base_url").notNull().default(""),
+  apiKey: text("api_key").notNull().default(""),
+  model: text("model").notNull().default(""),
+  modelsJson: text("models_json").notNull().default("[]"),
+  sortOrder: integer("sort_order").notNull().default(0),
+  enabled: integer("enabled").notNull().default(1),
+  /* 备注（迁移 0024，AMD 预置时新增）：额度/积分口径等说明文字，
+     设置页供应商行下显示；预置供应商 Key 留空时也在这里写清
+     「填好后自动参与故障转移」。 */
+  note: text("note").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
 });

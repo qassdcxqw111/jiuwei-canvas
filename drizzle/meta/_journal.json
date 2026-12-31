@@ -148,6 +148,48 @@
       "when": 1798694155771,
       "tag": "0021_rename_brand_to_jiuwei_in_reports",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1798696342002,
+      "tag": "0022_chat_pending_progress_timestamp",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1798696882190,
+      "tag": "0023_api_providers_multi_supplier",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1798705128317,
+      "tag": "0024_amd_providers_preset",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1798721123477,
+      "tag": "0025_node_audio_cache_for_media_retrieval",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1798722770508,
+      "tag": "0026_tencent_tokenhub_and_tts_providers_preset",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1798729774797,
+      "tag": "0027_timeline_groups_asset_meta",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,1 @@
+ALTER TABLE jj_chat_messages ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;

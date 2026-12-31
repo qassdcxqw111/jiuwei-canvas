@@ -152,6 +152,12 @@ const nodeShape = z.object({
      未补档的那一版）与是否已设定版。分镜表据此标「定版」。 */
   takeCount: z.number(),
   hasFinalTake: z.boolean(),
+  /* 第三批升级（2026-12-31）：时间线手动排序（null=未排）、
+     所属分组（null=未分组）、资产库收藏与标签。 */
+  timelineOrder: z.number().nullable(),
+  groupId: z.number().nullable(),
+  favorite: z.boolean(),
+  tags: z.array(z.string()),
 });
 
 type NodeRow = typeof schema.jjNodes.$inferSelect;
@@ -222,7 +228,22 @@ async function nodeOut(
     deskShotUrls,
     takeCount: takeInfo.takeCount,
     hasFinalTake: takeInfo.hasFinalTake,
+    timelineOrder: row.timelineOrder ?? null,
+    groupId: row.groupId ?? null,
+    favorite: row.favorite === 1,
+    tags: parseTagsJson(row.tagsJson),
   };
+}
+
+function parseTagsJson(json: string): string[] {
+  try {
+    const v: unknown = JSON.parse(json || "[]");
+    if (Array.isArray(v))
+      return v.filter((t): t is string => typeof t === "string").slice(0, 20);
+  } catch {
+    /* corrupt = no tags */
+  }
+  return [];
 }
 
 const jjDeskExportResponse = z.object({
@@ -1201,6 +1222,11 @@ interface ExtConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /* 多供应商身份（迁移 0023）：来自 jj_api_providers 时带 id 与
+     名称，节点设置记 extProviderId，轮询按它找回同一供应商；
+     旧单配置回落时为空。 */
+  providerId?: number;
+  providerName?: string;
   /* 勾选清单：使用者在设置页从加载出的模型列表里勾选的常用模型，
      逐个出现在外部下拉里供随时切换（2026-11-24）。为空时各处回落
      到 model 单个字段。 */
@@ -1291,6 +1317,116 @@ async function extConfig(
   };
 }
 
+/* 多供应商清单（2026-12-31）：通道下启用中的供应商按 sort_order
+   排队请求；一个都没有时回落旧单配置（jj_api_settings），老部署
+   与未迁移配置行为不变。 */
+async function extProviders(
+  db: DB,
+  channel: ExtChannel,
+): Promise<ExtConfig[]> {
+  const rows = await db
+    .select()
+    .from(schema.jjApiProviders)
+    .where(eq(schema.jjApiProviders.channel, channel))
+    .orderBy(
+      asc(schema.jjApiProviders.sortOrder),
+      asc(schema.jjApiProviders.id),
+    );
+  const list = rows
+    /* 没填 Key 的供应商（如 AMD 预置、Key 留空待本人粘贴）直接跳过：
+       它不可能请求成功，留在队列里只会在对话故障转移时以 401
+       截断后面的供应商。填好 Key 后自动参与，无需再改开关。 */
+    .filter((r) => r.enabled === 1 && r.baseUrl.trim() && r.apiKey.trim())
+    .map((r) => ({
+      baseUrl: normalizeExtBaseUrl(r.baseUrl),
+      apiKey: r.apiKey,
+      model: r.model.trim(),
+      models: parseExtModelsJson(r.modelsJson),
+      providerId: r.id,
+      providerName: r.name,
+    }));
+  if (list.length > 0) return list;
+  const legacy = await extConfig(db, channel);
+  return legacy.baseUrl ? [legacy] : [];
+}
+
+/* 按 id 找回供应商（视频轮询用，含已停用的——任务已提交就得
+   查完）；找不到回落通道首选。 */
+async function extProviderById(
+  db: DB,
+  channel: ExtChannel,
+  providerId: number,
+): Promise<ExtConfig> {
+  if (providerId > 0) {
+    const rows = await db
+      .select()
+      .from(schema.jjApiProviders)
+      .where(eq(schema.jjApiProviders.id, providerId))
+      .limit(1);
+    const r = rows[0];
+    if (r)
+      return {
+        baseUrl: normalizeExtBaseUrl(r.baseUrl),
+        apiKey: r.apiKey,
+        model: r.model.trim(),
+        models: parseExtModelsJson(r.modelsJson),
+        providerId: r.id,
+        providerName: r.name,
+      };
+  }
+  const list = await extProviders(db, channel);
+  return list[0] ?? (await extConfig(db, channel));
+}
+
+/* 供应商故障转移口径：429/5xx/超时连不上/空结果才换下一家；
+   401/403/400 换家也救不了，立即报。 */
+function extRetryable(e: unknown): boolean {
+  if ((e as { retryable?: boolean }).retryable === true) return true;
+  const status = (e as { status?: number }).status;
+  return status === undefined || status === 429 || status >= 500;
+}
+
+function extRetryableErr(message: string, status: number): Error {
+  const err = extErrWithStatus(message, status) as Error & {
+    retryable?: boolean;
+  };
+  err.retryable = true;
+  return err;
+}
+
+function extErrWithStatus(message: string, status: number): Error {
+  const err = new Error(message) as Error & { status?: number };
+  err.status = status;
+  return err;
+}
+
+function isZhipuBaseUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname === "open.bigmodel.cn";
+  } catch {
+    return false;
+  }
+}
+
+/* 魔搭 ModelScope API-Inference（2026-12-31 使用者选定免费路线
+   试锁脸）：生图不是 OpenAI 同步形状，而是异步任务——POST
+   /images/generations 带 X-ModelScope-Async-Mode: true 拿
+   task_id，再 GET /tasks/{task_id} 带 X-ModelScope-Task-Type:
+   image_generation 轮询，task_status=SUCCEED 后取
+   output_images[0]。字段形状按魔搭官方文档
+   https://www.modelscope.cn/docs/model-service/API-Inference/intro
+   （2026-12-31 核实：image_url 为字符串、接受 Base64 dataURI；
+   size 为 "宽x高" 字符串，Qwen-Image 分辨率范围至 1664x1664；
+   prompt 长度小于 2000）与官方 modelscope-mcp-server 的
+   aigc.py 实现（提交/轮询/FAILED 读 errors.message）。 */
+function isModelScopeBaseUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname === "api-inference.modelscope.cn";
+  } catch {
+    return false;
+  }
+}
+
 /* 缺哪几样就如实列哪几样，报错文案直接告诉使用者去哪儿补。 */
 function extMissingFields(cfg: ExtConfig): string[] {
   const missing: string[] = [];
@@ -1326,13 +1462,21 @@ async function extFetch(
       },
     });
   } catch (e) {
+    /* 错误里写清请求方法与 URL 路径（不带 Key、不带查询串），
+       ECONNRESET 这类连接层错误才定位得到是哪一步断的。 */
+    let where = "";
+    try {
+      where = `（${(init.method ?? "GET").toUpperCase()} ${new URL(url).pathname}）`;
+    } catch {
+      where = "";
+    }
     if (e instanceof Error && e.name === "AbortError") {
       throw new Error(
-        `外部接口 ${Math.round(timeoutMs / 1000)} 秒内没有响应（超时），请稍后重试，或检查接口地址是否正确`,
+        `外部接口${where} ${Math.round(timeoutMs / 1000)} 秒内没有响应（超时），请稍后重试，或检查接口地址是否正确`,
       );
     }
     throw new Error(
-      `连不上外部接口：${e instanceof Error ? e.message : String(e)}。请检查接口地址是否正确、网络是否通。`,
+      `连不上外部接口${where}：${e instanceof Error ? e.message : String(e)}。请检查接口地址是否正确、网络是否通。`,
     );
   } finally {
     clearTimeout(timer);
@@ -1422,39 +1566,41 @@ async function extChatOnce(
    提示免费模型限额。成功返回实际用的模型与失败过的清单，调用方
    据此在回复里注明切换。 */
 async function extChatCompletion(
-  cfg: ExtConfig,
+  providers: ExtConfig[],
   messages: { role: string; content: unknown }[],
 ): Promise<{ text: string; model: string; failed: string[] }> {
-  const candidates = [
-    cfg.model,
-    ...cfg.models.filter((m) => m !== cfg.model),
-  ]
-    .filter(Boolean)
-    .slice(0, 3);
-  const failures: { model: string; reason: string; status?: number }[] = [];
-  for (let i = 0; i < candidates.length; i++) {
-    const model = candidates[i] as string;
-    if (i > 0)
-      await new Promise((r) => setTimeout(r, 800 * i));
+  /* 尝试队列：首选供应商先试选中模型+勾选清单（最多 3 个），
+     再按启用顺序切下一供应商（各试其默认模型+清单前 2 个），
+     总尝试上限 6 次。 */
+  const attempts: { cfg: ExtConfig; model: string }[] = [];
+  providers.forEach((cfg, pi) => {
+    const models = [cfg.model, ...cfg.models.filter((m) => m !== cfg.model)]
+      .filter(Boolean)
+      .slice(0, pi === 0 ? 3 : 2);
+    for (const model of models) attempts.push({ cfg, model });
+  });
+  const queue = attempts.slice(0, 6);
+  const failures: { label: string; reason: string; status?: number }[] = [];
+  for (let i = 0; i < queue.length; i++) {
+    const { cfg, model } = queue[i] as { cfg: ExtConfig; model: string };
+    if (i > 0) await new Promise((r) => setTimeout(r, 800 * i));
+    const label = cfg.providerName ? `${cfg.providerName} · ${model}` : model;
     try {
       const text = await extChatOnce(cfg, model, messages);
-      return { text, model, failed: failures.map((f) => f.model) };
+      return { text, model: label, failed: failures.map((f) => f.label) };
     } catch (e) {
-      const status = (e as { status?: number }).status;
       failures.push({
-        model,
+        label,
         reason: e instanceof Error ? e.message : String(e),
-        status,
+        status: (e as { status?: number }).status,
       });
-      const retryable =
-        status === undefined || status === 429 || status >= 500;
-      if (!retryable) break;
+      if (!extRetryable(e)) break;
     }
   }
-  const lines = failures.map((f) => `· ${f.model}：${f.reason}`);
+  const lines = failures.map((f) => `· ${f.label}：${f.reason}`);
   const rateLimited = failures.some((f) => f.status === 429);
   throw new Error(
-    `外部对话试了 ${failures.length} 个模型都没成功：\n${lines.join("\n")}` +
+    `外部对话试了 ${failures.length} 次（模型/供应商）都没成功：\n${lines.join("\n")}` +
       (rateLimited
         ? "\n其中有限流（HTTP 429）：免费模型通常约 20 次/分钟、50 次/天，稍等一会儿再发，或在下拉里换个模型。"
         : ""),
@@ -1531,6 +1677,249 @@ async function extImageResultBytes(
    轮询上限 8 分钟：图片任务常见 10 分钟内完成，超时如实报出
    task_id 并提醒别重复提交（任务可能仍在跑、重复提交会重复
    扣费）；轮询途中的单次查询失败不中断，记下最后一次错误。 */
+/* 单个供应商生图一次（多供应商故障转移的尝试单元）：有参考图走
+   edits、没参考图走 generations；智谱地址显式 watermark_enabled
+   =false 关水印（cogview-3-flash 免费档）；接口点名 /media/generate
+   时改走异步媒体通道；魔搭地址走其官方异步任务通道，且只发
+   rawPrompt（节点提示词原文，不拼参考取用清单、不注入角色锁词，
+   精简提示词纪律——脸靠 image_url 的像素锁，不靠堆词）。HTTP
+   错误带 status 供转移判断。 */
+async function extGenerateImageOnce(
+  cfg: ExtConfig,
+  prompt: string,
+  rawPrompt: string,
+  aspect: string,
+  refs: { dataBase64: string; mimeType: string }[],
+): Promise<{
+  bytes: Uint8Array;
+  mime: string;
+  viaMedia: boolean;
+  viaModelScope: boolean;
+}> {
+  if (isModelScopeBaseUrl(cfg.baseUrl)) {
+    const out = await extModelScopeGenerateImage(cfg, rawPrompt, aspect, refs);
+    return { ...out, viaMedia: false, viaModelScope: true };
+  }
+  const size = extImageSize(aspect);
+  let res: Response;
+  if (refs.length > 0 && !isZhipuBaseUrl(cfg.baseUrl)) {
+    const form = new FormData();
+    form.append("model", cfg.model);
+    form.append("prompt", prompt);
+    form.append("size", size);
+    form.append("n", "1");
+    refs.forEach((r, i) => {
+      const buf = base64ToBytes(r.dataBase64);
+      const ext =
+        r.mimeType === "image/png"
+          ? "png"
+          : r.mimeType === "image/webp"
+            ? "webp"
+            : "jpg";
+      form.append(
+        "image[]",
+        new Blob([buf], { type: r.mimeType }),
+        `ref-${i + 1}.${ext}`,
+      );
+    });
+    res = await extFetch(
+      `${cfg.baseUrl}/images/edits`,
+      cfg.apiKey,
+      { method: "POST", body: form },
+      300_000,
+    );
+  } else {
+    res = await extFetch(
+      `${cfg.baseUrl}/images/generations`,
+      cfg.apiKey,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: cfg.model,
+          prompt,
+          size,
+          n: 1,
+          ...(isZhipuBaseUrl(cfg.baseUrl)
+            ? { watermark_enabled: false }
+            : {}),
+        }),
+      },
+      300_000,
+    );
+  }
+  if (!res.ok) {
+    const status = res.status;
+    const errText = await extHttpErrorText(res);
+    if (
+      !errText.includes("media/generate") &&
+      !errText.includes("不支持 /v1/images")
+    ) {
+      throw extErrWithStatus(errText, status);
+    }
+    const out = await extMediaGenerateImage(cfg, prompt, aspect, refs);
+    return { ...out, viaMedia: true, viaModelScope: false };
+  }
+  const out = await extImageResultBytes(res);
+  return { ...out, viaMedia: false, viaModelScope: false };
+}
+
+/* 魔搭生图画幅 → size（官方 "宽x高" 字符串；Qwen-Image 范围至
+   1664x1664）：9:16 用 928x1664、16:9 用 1664x928、1:1 用
+   1328x1328，都是 Qwen-Image 系常用档且在官方范围内。 */
+function modelScopeImageSize(aspect: string): string {
+  if (aspect === "9:16") return "928x1664";
+  if (aspect === "1:1") return "1328x1328";
+  return "1664x928";
+}
+
+/* 魔搭 ModelScope 异步生图/编辑（官方形状，2026-12-31 核实）：
+   POST {base}/images/generations，头 X-ModelScope-Async-Mode:
+   true，body {model, prompt, size, image_url?}——image_url 官方
+   类型是字符串（公网 URL 或 Base64 dataURI，官方文档与官方
+   MCP 实现都只有单图形状，多图数组形状未见官方记载），所以
+   只发单张字符串；参考图多于 1 张时提交前如实报错（不静默
+   丢图、不拿未证实的数组形状去撞接口），请只连一张参考图
+   （基准图节点或角色包二选一，一人一节点）。
+   拿到 task_id 后每 5 秒 GET {base}/tasks/{task_id}（头
+   X-ModelScope-Task-Type: image_generation），上限 10 分钟；
+   task_status=SUCCEED 取 output_images[0] 下载（不带
+   Authorization），FAILED 读 errors.message 如实报。提交被拒
+   （含 402/付费/绑卡类）原样带 HTTP 状态抛出；超时报错带
+   task_id 并提醒不要重复提交。prompt 只用节点原文（调用方
+   保证），官方上限小于 2000 字，超了提交前如实报错。 */
+async function extModelScopeGenerateImage(
+  cfg: ExtConfig,
+  rawPrompt: string,
+  aspect: string,
+  refs: { dataBase64: string; mimeType: string }[],
+): Promise<{ bytes: Uint8Array; mime: string }> {
+  if (rawPrompt.length >= 2000) {
+    throw extErrWithStatus(
+      `魔搭接口要求 prompt 小于 2000 字，这个节点提示词有 ${rawPrompt.length} 字。请把提示词精简到 2000 字以内再生成（魔搭路径只发节点原文，不拼参考清单与角色锁词）。`,
+      400,
+    );
+  }
+  if (refs.length > 1) {
+    throw extErrWithStatus(
+      `魔搭官方 image_url 只收单张参考图（字符串形状），这次带了 ${refs.length} 张。请只连一张参考图再生成（基准图节点或角色包二选一、一个人物一个节点，不要同时连多张），其余参考图先断开连线。未向魔搭提交、未扣费，也没有转移到其他生图供应商。`,
+      400,
+    );
+  }
+  const dataUris = refs.map(
+    (r) => `data:${r.mimeType};base64,${r.dataBase64}`,
+  );
+  const submitRes = await extFetch(
+    `${cfg.baseUrl}/images/generations`,
+    cfg.apiKey,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ModelScope-Async-Mode": "true",
+      },
+      body: JSON.stringify({
+        model: cfg.model,
+        prompt: rawPrompt,
+        size: modelScopeImageSize(aspect),
+        ...(dataUris.length === 1 ? { image_url: dataUris[0] } : {}),
+      }),
+    },
+    120_000,
+  );
+  if (!submitRes.ok) {
+    throw extErrWithStatus(
+      await extHttpErrorText(submitRes),
+      submitRes.status,
+    );
+  }
+  const submitData = (await submitRes.json().catch(() => null)) as {
+    task_id?: unknown;
+  } | null;
+  const taskId = submitData?.task_id;
+  if (typeof taskId !== "string" && typeof taskId !== "number") {
+    throw new Error(
+      "魔搭接口受理了请求，但没带回 task_id，无法查询结果（未自动重试，避免重复提交）",
+    );
+  }
+  const deadline = Date.now() + 600_000;
+  let lastPollError = "";
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5_000));
+    type ModelScopeTask = {
+      task_status?: unknown;
+      output_images?: unknown;
+      errors?: { message?: unknown } | string;
+      request_id?: unknown;
+    };
+    let taskData: ModelScopeTask | null = null;
+    try {
+      const pollRes = await extFetch(
+        `${cfg.baseUrl}/tasks/${encodeURIComponent(String(taskId))}`,
+        cfg.apiKey,
+        {
+          method: "GET",
+          headers: { "X-ModelScope-Task-Type": "image_generation" },
+        },
+        30_000,
+      );
+      if (!pollRes.ok) {
+        const errText = await extHttpErrorText(pollRes);
+        /* Key 被拒/付费类错误轮询再久也不会好，立刻如实报；
+           其余 HTTP 错误记下继续轮询（任务可能仍在跑）。 */
+        if (
+          pollRes.status === 401 ||
+          pollRes.status === 402 ||
+          pollRes.status === 403
+        ) {
+          throw extErrWithStatus(
+            `${errText}（task_id ${String(taskId)}）`,
+            pollRes.status,
+          );
+        }
+        lastPollError = errText;
+        continue;
+      }
+      taskData = (await pollRes.json()) as ModelScopeTask;
+    } catch (e) {
+      if ((e as { status?: number }).status !== undefined) throw e;
+      lastPollError = e instanceof Error ? e.message : String(e);
+      continue;
+    }
+    const status =
+      typeof taskData?.task_status === "string" ? taskData.task_status : "";
+    if (status === "SUCCEED") {
+      const images = Array.isArray(taskData?.output_images)
+        ? taskData.output_images
+        : [];
+      const first = images[0];
+      if (typeof first !== "string" || !first) {
+        throw new Error(
+          `魔搭任务显示成功，但没带回 output_images 结果图地址（task_id ${String(taskId)}）`,
+        );
+      }
+      return downloadExtResultImage(first);
+    }
+    if (status === "FAILED") {
+      const detail =
+        typeof taskData?.errors === "string"
+          ? taskData.errors
+          : typeof taskData?.errors?.message === "string"
+            ? taskData.errors.message
+            : "";
+      throw extErrWithStatus(
+        `魔搭生图任务失败（task_id ${String(taskId)}${typeof taskData?.request_id === "string" ? `，request_id ${taskData.request_id}` : ""}）${detail ? `：${detail}` : ""}`,
+        400,
+      );
+    }
+    /* PENDING / RUNNING / 未知状态：继续等。 */
+  }
+  throw extErrWithStatus(
+    `魔搭生图任务等了 10 分钟还没出图（task_id ${String(taskId)}）。任务可能仍在魔搭那边继续跑，先不要重复点生成，以免重复提交${lastPollError ? `；期间最后一次查询状态失败：${lastPollError}` : ""}`,
+    408,
+  );
+}
+
 async function extMediaGenerateImage(
   cfg: ExtConfig,
   prompt: string,
@@ -1842,37 +2231,514 @@ async function extMediaGenerateAudio(
   );
 }
 
+/* 配音供应商分流（2026-12-31 修免费 TTS 出不了声）：
+   根因——旧路径对每家供应商都先 GET {base}/skills/models/{model}
+   探 lk888 式参数表。AMD / OpenRouter / 魔搭没有这个端点，网关
+   对未知路径直接断连接（ECONNRESET），探针虽被 catch 吞掉，
+   但连接池里留了死 socket，紧接着的 POST /audio/speech 复用它
+   同样 ECONNRESET；硅基 / 百炼的探针是干净的 404，所以能走到
+   真请求（402 / 404）。修法：已知主机（AMD、OpenRouter、百炼、
+   硅基、智谱、魔搭）一律不探参数表、直接按各家官方形状发；
+   只有未知网关（lk888 式）才探。请求体只发各家官方支持字段，
+   不发硅基专有字段（sample_rate / gain 等）、不发 stream。 */
+function extHost(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+function isAmdTokenFactoryBaseUrl(baseUrl: string): boolean {
+  return extHost(baseUrl) === "developer.amd.com.cn";
+}
+function isOpenRouterBaseUrl(baseUrl: string): boolean {
+  return extHost(baseUrl) === "openrouter.ai";
+}
+function isBailianBaseUrl(baseUrl: string): boolean {
+  const h = extHost(baseUrl);
+  return (
+    h.endsWith(".maas.aliyuncs.com") ||
+    h === "dashscope.aliyuncs.com" ||
+    h === "dashscope-intl.aliyuncs.com"
+  );
+}
+/* 已知主机不探 /skills/models 参数表（见上根因）。 */
+function isKnownVoiceHost(baseUrl: string): boolean {
+  return (
+    isAmdTokenFactoryBaseUrl(baseUrl) ||
+    isOpenRouterBaseUrl(baseUrl) ||
+    isBailianBaseUrl(baseUrl) ||
+    isSiliconFlowBaseUrl(baseUrl) ||
+    isZhipuBaseUrl(baseUrl) ||
+    isModelScopeBaseUrl(baseUrl) ||
+    isTencentTtsBaseUrl(baseUrl)
+  );
+}
+
+function isTencentTtsBaseUrl(baseUrl: string): boolean {
+  return extHost(baseUrl) === "tts.tencentcloudapi.com";
+}
+
+interface ExtSpeechOpts {
+  voice: string;
+  instructions: string;
+  speed: number | null;
+  language: string;
+  responseFormat: string;
+  seed: number | null;
+}
+
+/* 裸 PCM 封装成 WAV（44.1kHz 单声道 16bit）：OpenRouter 的
+   HeyGen 免费 TTS 只回 PCM，存成 mp3 会是坏文件。 */
+function wrapPcmAsWav(pcm: Uint8Array): Uint8Array {
+  const sampleRate = 44100;
+  const header = new Uint8Array(44);
+  const dv = new DataView(header.buffer);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) header[off + i] = s.charCodeAt(i);
+  };
+  writeStr(0, "RIFF");
+  dv.setUint32(4, 36 + pcm.length, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true);
+  dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate * 2, true);
+  dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  writeStr(36, "data");
+  dv.setUint32(40, pcm.length, true);
+  return concatBytes([header, pcm]);
+}
+
+function sniffAudioMime(bytes: Uint8Array, fallback: string): string {
+  if (
+    bytes.length > 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+  )
+    return "audio/wav";
+  if (
+    bytes.length > 3 &&
+    ((bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+      (bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xe0) === 0xe0))
+  )
+    return "audio/mpeg";
+  if (bytes.length > 4 && bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67)
+    return "audio/ogg";
+  return fallback;
+}
+
 /* 普通 OpenAI 兼容接口的同步语音合成：POST /audio/speech，
-   响应体直接就是音频字节。 */
+   响应体直接就是音频字节。按主机裁剪字段：
+   - 通用（硅基 CosyVoice2 现有路径不变、智谱 glm-tts、魔搭）：
+     model / input / voice / response_format / speed（有才发）；
+   - AMD OmniVoice：另加 instructions / language / seed（有才发，
+     官方支持，seed 同值同请求返回一致音频）；
+   - OpenRouter：只许 :free 模型（防误扣费），HeyGen 只回 PCM
+     时请求 pcm 并封装 WAV。 */
 async function extSpeechOpenAi(
   cfg: ExtConfig,
   text: string,
-  voiceId: string,
-): Promise<{ bytes: Uint8Array; mime: string }> {
+  opts: ExtSpeechOpts,
+): Promise<{ bytes: Uint8Array; mime: string; voiceUsed: string }> {
+  const isAmd = isAmdTokenFactoryBaseUrl(cfg.baseUrl);
+  const isOr = isOpenRouterBaseUrl(cfg.baseUrl);
+  if (isOr && !cfg.model.endsWith(":free")) {
+    throw extErrWithStatus(
+      `OpenRouter 配音只允许免费模型（模型名以 :free 结尾），当前模型「${cfg.model}」不是免费模型，已拒绝发送以防误扣费。请把节点 extModel 或供应商模型改成 :free 模型。`,
+      400,
+    );
+  }
+  const isHeyGen = isOr && cfg.model.startsWith("heygen/");
+  const fmt = isHeyGen
+    ? "pcm"
+    : opts.responseFormat === "wav"
+      ? "wav"
+      : "mp3";
+  const body: Record<string, unknown> = {
+    model: cfg.model,
+    input: text,
+    ...(opts.voice ? { voice: opts.voice } : {}),
+    response_format: fmt,
+    ...(opts.speed != null ? { speed: opts.speed } : {}),
+    ...(isAmd && opts.instructions ? { instructions: opts.instructions } : {}),
+    ...(isAmd && opts.language ? { language: opts.language } : {}),
+    ...(isAmd && opts.seed != null ? { seed: opts.seed } : {}),
+  };
   const res = await extFetch(
     `${cfg.baseUrl}/audio/speech`,
     cfg.apiKey,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    180_000,
+  );
+  if (!res.ok) throw extErrWithStatus(await extHttpErrorText(res), res.status);
+  const rawMime = res.headers.get("content-type")?.split(";")[0]?.trim() || "";
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length === 0) throw new Error("外部接口（/audio/speech）带回的音频是空的（0 字节）");
+  const looksJson =
+    rawMime.includes("json") ||
+    bytes[0] === 0x7b /* { */;
+  if (looksJson && !rawMime.startsWith("audio/")) {
+    const t = new TextDecoder().decode(bytes.slice(0, 300));
+    throw new Error(
+      `外部接口（/audio/speech）返回的不是音频（Content-Type ${rawMime || "未知"}）：${t}`,
+    );
+  }
+  if (isHeyGen || rawMime === "audio/pcm" || fmt === "pcm") {
+    if (sniffAudioMime(bytes, "") === "audio/wav")
+      return { bytes, mime: "audio/wav", voiceUsed: opts.voice };
+    return { bytes: wrapPcmAsWav(bytes), mime: "audio/wav", voiceUsed: opts.voice };
+  }
+  const mime = sniffAudioMime(
+    bytes,
+    rawMime.startsWith("audio/") ? rawMime : fmt === "wav" ? "audio/wav" : "audio/mpeg",
+  );
+  return { bytes, mime, voiceUsed: opts.voice };
+}
+
+/* 阿里云百炼原生 TTS（2026-12-31）：compatible-mode 的
+   /audio/speech 实测 404，改走原生 multimodal-generation：
+   POST https://{工作空间host}/api/v1/services/aigc/
+   multimodal-generation/generation，body {model, input:{text,
+   voice, language_type}}，成功取 output.audio.url 下载（不带
+   Authorization）。voice 用百炼音色名（Cherry / Serena / Ethan
+   等）；节点里写的 auto / female / male 映射到 Cherry / Ethan。 */
+async function extSpeechBailian(
+  cfg: ExtConfig,
+  text: string,
+  opts: ExtSpeechOpts,
+): Promise<{ bytes: Uint8Array; mime: string; voiceUsed: string }> {
+  const host = extHost(cfg.baseUrl);
+  const voiceMap: Record<string, string> = {
+    auto: "Cherry",
+    female: "Cherry",
+    "female-low": "Serena",
+    male: "Ethan",
+    "male-low": "Ethan",
+  };
+  const voice = voiceMap[opts.voice] ?? (opts.voice || "Cherry");
+  const url = `https://${host}/api/v1/services/aigc/multimodal-generation/generation`;
+  const res = await extFetch(
+    url,
+    cfg.apiKey,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: cfg.model,
-        input: text,
-        ...(voiceId ? { voice: voiceId } : {}),
-        response_format: "mp3",
+        input: {
+          text,
+          voice,
+          language_type: opts.language || "Chinese",
+        },
       }),
     },
     180_000,
   );
-  if (!res.ok) throw new Error(await extHttpErrorText(res));
-  const mime = res.headers.get("content-type")?.split(";")[0]?.trim() || "";
-  if (!mime.startsWith("audio/")) {
-    const t = await res.text().catch(() => "");
-    throw new Error(
-      `外部接口（/audio/speech）返回的不是音频（Content-Type ${mime || "未知"}）${t ? `：${t.slice(0, 200)}` : ""}`,
+  if (!res.ok) throw extErrWithStatus(await extHttpErrorText(res), res.status);
+  const data = (await res.json().catch(() => null)) as {
+    output?: { audio?: { url?: unknown } };
+    code?: unknown;
+    message?: unknown;
+  } | null;
+  const audioUrl =
+    typeof data?.output?.audio?.url === "string" ? data.output.audio.url : "";
+  if (!audioUrl) {
+    const detail =
+      typeof data?.message === "string" && data.message
+        ? data.message
+        : JSON.stringify(data ?? {}).slice(0, 300);
+    throw new Error(`百炼原生 TTS 没带回音频地址：${detail}`);
+  }
+  const out = await downloadExtResultAudio(audioUrl);
+  return {
+    bytes: out.bytes,
+    mime: sniffAudioMime(out.bytes, out.mime),
+    voiceUsed: voice,
+  };
+}
+
+/* 腾讯云 TTS（2026-12-31 使用者领到免费资源包后接入）：不是
+   OpenAI 兼容接口，走腾讯云 API 3.0 签名（TC3-HMAC-SHA256）：
+   POST https://tts.tencentcloudapi.com，Action=TextToVoice，
+   Version=2019-08-23，Region=ap-guangzhou。凭据存供应商 apiKey
+   字段，格式「SecretId:SecretKey」冒号拼接，服务端拆分签名，
+   永不回传前端/agent、不写日志。字段按官方文档
+   https://cloud.tencent.com/document/product/1073/37995
+   （2026-12-31 核实：Text 中文最大 150 汉字 / 英文 500 字母，
+   超长分段合成再拼接 mp3；Speed 范围 [-2,6]、0 正常；
+   SampleRate 24000 仅部分音色支持——精品音色 101xxx 只到
+   16k，大模型/超自然音色支持 24k，故按音色自适应：
+   大模型档发 24000、精品档发 16000，免得默认女声直接报
+   SampleRate 非法；Codec=mp3；响应 Response.Audio 为
+   base64，错误在 Response.Error.Code/Message，资源包耗尽
+   为 UnsupportedOperation.NoFreeAccount / PkgExhausted）。
+   音色映射：female=101001 智瑜、male=101004 智云、
+   female-low=101002 智聆、male-low=101003 智美；voice 直接
+   给数字时用数字 VoiceType（如大模型音色 501000 智斌 /
+   501001 智兰 / 501002 智菊 / 501003 智宇 / 501004 月华，
+   音色列表 https://cloud.tencent.com/document/product/1073/92668
+   2026-12-31 核实）。 */
+const TENCENT_TTS_VOICE_MAP: Record<string, { id: number; label: string }> = {
+  female: { id: 101001, label: "101001 智瑜" },
+  male: { id: 101004, label: "101004 智云" },
+  "female-low": { id: 101002, label: "101002 智聆" },
+  "male-low": { id: 101003, label: "101003 智美" },
+  auto: { id: 101001, label: "101001 智瑜" },
+  "501000": { id: 501000, label: "501000 智斌（大模型）" },
+  "501001": { id: 501001, label: "501001 智兰（大模型）" },
+  "501002": { id: 501002, label: "501002 智菊（大模型）" },
+  "501003": { id: 501003, label: "501003 智宇（大模型）" },
+  "501004": { id: 501004, label: "501004 月华（大模型）" },
+};
+
+/* 节点 speed 是倍率口径（1=正常，与其他配音供应商一致），换算成
+   腾讯 Speed（-2=0.6倍、-1=0.8倍、0=1倍、1=1.2倍、2=1.5倍、
+   6=2.5倍，官方锚点间线性插值，钳制 [-2,6]）。speed=0 或没填
+   按正常语速。 */
+function tencentTtsSpeed(speed: number | null): number {
+  if (speed == null || speed === 0) return 0;
+  const anchors: [number, number][] = [
+    [0.6, -2],
+    [0.8, -1],
+    [1, 0],
+    [1.2, 1],
+    [1.5, 2],
+    [2.5, 6],
+  ];
+  const first = anchors[0] as [number, number];
+  const last = anchors[anchors.length - 1] as [number, number];
+  if (speed <= first[0]) return -2;
+  if (speed >= last[0]) return 6;
+  for (let i = 1; i < anchors.length; i++) {
+    const [x1, y1] = anchors[i - 1] as [number, number];
+    const [x2, y2] = anchors[i] as [number, number];
+    if (speed <= x2) {
+      const v = y1 + ((speed - x1) / (x2 - x1)) * (y2 - y1);
+      return Math.round(v * 100) / 100;
+    }
+  }
+  return 0;
+}
+
+/* 按官方上限分段：中文 150 汉字/段（全角标点算一字），英文
+   500 字母/段。权重：非 ASCII 记 1、ASCII 记 0.3，上限 145，
+   优先在句读处断开，段段顺序合成后拼接 mp3。 */
+function tencentTtsChunks(text: string): string[] {
+  const weight = (ch: string): number => (ch.charCodeAt(0) < 128 ? 0.3 : 1);
+  const chunks: string[] = [];
+  let rest = text.trim();
+  while (rest.length > 0) {
+    let w = 0;
+    let cut = 0;
+    for (let i = 0; i < rest.length; i++) {
+      w += weight(rest[i] as string);
+      if (w > 145) break;
+      cut = i + 1;
+    }
+    if (cut >= rest.length) {
+      chunks.push(rest);
+      break;
+    }
+    if (cut === 0) cut = 1;
+    const window = rest.slice(0, cut);
+    const punct = Math.max(
+      window.lastIndexOf("。"),
+      window.lastIndexOf("！"),
+      window.lastIndexOf("？"),
+      window.lastIndexOf("；"),
+      window.lastIndexOf("\n"),
+      window.lastIndexOf(". "),
+    );
+    if (punct >= cut * 0.4) cut = punct + 1;
+    const piece = rest.slice(0, cut).trim();
+    if (piece) chunks.push(piece);
+    rest = rest.slice(cut).trim();
+  }
+  return chunks.filter(Boolean);
+}
+
+async function tc3Hmac(key: Uint8Array, msg: string): Promise<Uint8Array> {
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(key).buffer as ArrayBuffer,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return new Uint8Array(
+    await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(msg)),
+  );
+}
+
+async function tc3Sha256Hex(msg: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(msg),
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function tc3Hex(bytes: Uint8Array): string {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function extSpeechTencent(
+  cfg: ExtConfig,
+  text: string,
+  opts: ExtSpeechOpts,
+): Promise<{ bytes: Uint8Array; mime: string; voiceUsed: string }> {
+  const sep = cfg.apiKey.indexOf(":");
+  const secretId = sep > 0 ? cfg.apiKey.slice(0, sep).trim() : "";
+  const secretKey = sep > 0 ? cfg.apiKey.slice(sep + 1).trim() : "";
+  if (!secretId || !secretKey) {
+    throw extErrWithStatus(
+      "腾讯云 TTS 的凭据格式不对：Key 框里要填「SecretId:SecretKey」冒号拼接的一串（在腾讯云控制台「访问管理 → API 密钥管理」建一对密钥，把 SecretId 和 SecretKey 用英文冒号连起来粘进来）。已停下，没有发请求。",
+      400,
     );
   }
-  return { bytes: new Uint8Array(await res.arrayBuffer()), mime };
+  const voiceKey = opts.voice.trim().toLowerCase();
+  const mapped = TENCENT_TTS_VOICE_MAP[voiceKey];
+  const numericVoice = /^\d+$/.test(voiceKey) ? Number(voiceKey) : 0;
+  const voiceType = mapped?.id ?? (numericVoice > 0 ? numericVoice : 101001);
+  const voiceLabel = mapped?.label ?? `${voiceType}`;
+  /* 24k 仅部分音色支持：大模型（501xxx/601xxx）与超自然
+     （403xxx/502xxx）支持 24000，精品 101xxx 只到 16000。 */
+  const sampleRate = voiceType >= 400000 ? 24000 : 16000;
+  const speed = tencentTtsSpeed(opts.speed);
+  const chunks = tencentTtsChunks(text);
+  const parts: Uint8Array[] = [];
+  for (const chunk of chunks) {
+    const payload = JSON.stringify({
+      Text: chunk,
+      SessionId:
+        globalThis.crypto?.randomUUID?.() ??
+        `jj-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      ModelType: 1,
+      VoiceType: voiceType,
+      Codec: "mp3",
+      SampleRate: sampleRate,
+      Speed: speed,
+      PrimaryLanguage: 1,
+    });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
+    const canonicalRequest = [
+      "POST",
+      "/",
+      "",
+      "content-type:application/json\nhost:tts.tencentcloudapi.com\n",
+      "content-type;host",
+      await tc3Sha256Hex(payload),
+    ].join("\n");
+    const credentialScope = `${date}/tts/tc3_request`;
+    const stringToSign = [
+      "TC3-HMAC-SHA256",
+      String(timestamp),
+      credentialScope,
+      await tc3Sha256Hex(canonicalRequest),
+    ].join("\n");
+    const kDate = await tc3Hmac(
+      new TextEncoder().encode(`TC3${secretKey}`),
+      date,
+    );
+    const kService = await tc3Hmac(kDate, "tts");
+    const kSigning = await tc3Hmac(kService, "tc3_request");
+    const signature = tc3Hex(await tc3Hmac(kSigning, stringToSign));
+    const authorization =
+      `TC3-HMAC-SHA256 Credential=${secretId}/${credentialScope}, ` +
+      `SignedHeaders=content-type;host, Signature=${signature}`;
+    let res: Response;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 120_000);
+      try {
+        res = await fetch("https://tts.tencentcloudapi.com", {
+          method: "POST",
+          headers: {
+            Authorization: authorization,
+            "Content-Type": "application/json",
+            "X-TC-Action": "TextToVoice",
+            "X-TC-Version": "2019-08-23",
+            "X-TC-Timestamp": String(timestamp),
+            "X-TC-Region": "ap-guangzhou",
+          },
+          body: payload,
+          signal: ctrl.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (e) {
+      throw new Error(
+        `连不上腾讯云 TTS（POST tts.tencentcloudapi.com）：${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+    const rawText = await res.text();
+    let data: {
+      Response?: {
+        Audio?: unknown;
+        RequestId?: unknown;
+        Error?: { Code?: unknown; Message?: unknown };
+      };
+    } = {};
+    try {
+      data = JSON.parse(rawText) as typeof data;
+    } catch {
+      data = {};
+    }
+    const errCode =
+      typeof data.Response?.Error?.Code === "string"
+        ? data.Response.Error.Code
+        : "";
+    const errMsg =
+      typeof data.Response?.Error?.Message === "string"
+        ? data.Response.Error.Message
+        : "";
+    if (errCode || !res.ok) {
+      const hint = /NoFreeAccount|PkgExhausted/.test(errCode)
+        ? "（免费资源包已用尽；后付费已关闭，不会扣费。要继续用腾讯配音需再领/买资源包，或换其他配音供应商）"
+        : /AuthFailure|UnauthorizedOperation|InvalidAuthorization/.test(errCode)
+          ? "（鉴权失败：核对 SecretId:SecretKey 是否填对、密钥是否被禁用，以及账号是否已实名/已开通语音合成）"
+          : /ServerNotOpen|AppIdNotRegistered/.test(errCode)
+            ? "（语音合成服务未开通：先到腾讯云控制台开通语音合成）"
+            : /AccountArrears/.test(errCode)
+              ? "（账号欠费停服；后付费已关闭时先核对资源包余量）"
+              : "";
+      const detail = errCode
+        ? `${errCode}：${errMsg || "接口没给原因"}${hint}`
+        : rawText.slice(0, 200);
+      /* 未钉供应商时，资源包耗尽/鉴权类失败允许故障转移到下一家
+         配音供应商；钉了供应商时上层直接报错、不转移。 */
+      throw extRetryableErr(
+        `腾讯云 TTS 没合成出来（HTTP ${res.status}）：${detail}`,
+        res.status || 500,
+      );
+    }
+    const audioB64 =
+      typeof data.Response?.Audio === "string" ? data.Response.Audio : "";
+    if (!audioB64) {
+      throw new Error(
+        `腾讯云 TTS 返回成功但没带回 Audio（RequestId ${typeof data.Response?.RequestId === "string" ? data.Response.RequestId : "未知"}）`,
+      );
+    }
+    parts.push(base64ToBytes(audioB64));
+  }
+  const bytes = concatBytes(parts);
+  if (bytes.length === 0) throw new Error("腾讯云 TTS 带回的音频是空的（0 字节）");
+  return {
+    bytes,
+    mime: "audio/mpeg",
+    voiceUsed: `${voiceLabel}，${sampleRate / 1000}k${chunks.length > 1 ? `，分 ${chunks.length} 段合成拼接` : ""}`,
+  };
 }
 
 /* 外部生视频（2026-11-24 晚按使用者要求接通）：与生图同走网关的
@@ -2062,8 +2928,9 @@ async function siliconFlowVideoSubmit(
       typeof parsed.message === "string" && parsed.message
         ? parsed.message
         : text.slice(0, 200);
-    throw new Error(
+    throw extErrWithStatus(
       `硅基流动（/video/submit）没有受理任务（HTTP ${res.status}）：${detail}`,
+      res.status,
     );
   }
   return { taskId: requestId, usedRefs: images.length, durationSec, ratio };
@@ -2107,6 +2974,438 @@ async function siliconFlowVideoStatus(
         typeof data.reason === "string" && data.reason
           ? data.reason
           : "硅基流动任务失败（接口没给原因）",
+    };
+  }
+  return { state: "running", is_final: false };
+}
+
+/* 智谱生视频（2026-12-31 适配 cogvideox-flash 免费档）：
+   POST {base}/videos/generations 拿 id，GET {base}/async-result/{id}
+   轮询 task_status（PROCESSING/SUCCESS/FAIL），成功取
+   video_result[0].url 立刻下载（链接会过期）。duration 只收
+   5/10 两档；watermark_enabled=false 关水印；参考图以 image_url
+   data URI 传首帧。429 由供应商故障转移退避换家。 */
+async function zhipuVideoSubmit(
+  cfg: ExtConfig,
+  prompt: string,
+  durationRaw: string,
+  refs: { dataBase64: string; mimeType: string }[],
+): Promise<{ taskId: string; usedRefs: number; durationSec: number }> {
+  const want = Number.parseInt(durationRaw, 10) || 5;
+  const durationSec = want > 7 ? 10 : 5;
+  const first = refs[0];
+  const res = await extFetch(
+    `${cfg.baseUrl}/videos/generations`,
+    cfg.apiKey,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: cfg.model,
+        prompt,
+        duration: durationSec,
+        watermark_enabled: false,
+        ...(first
+          ? { image_url: `data:${first.mimeType};base64,${first.dataBase64}` }
+          : {}),
+      }),
+    },
+    60_000,
+  );
+  const text = await res.text();
+  let parsed: { id?: unknown; error?: { message?: unknown } } = {};
+  try {
+    parsed = JSON.parse(text) as typeof parsed;
+  } catch {
+    parsed = {};
+  }
+  const taskId = typeof parsed.id === "string" && parsed.id ? parsed.id : "";
+  if (!res.ok || !taskId) {
+    const detail =
+      typeof parsed.error?.message === "string" && parsed.error.message
+        ? parsed.error.message
+        : text.slice(0, 200);
+    throw extErrWithStatus(
+      `智谱（/videos/generations）没有受理任务（HTTP ${res.status}）：${detail}`,
+      res.status,
+    );
+  }
+  return { taskId, usedRefs: first ? 1 : 0, durationSec };
+}
+
+async function zhipuVideoStatus(
+  cfg: ExtConfig,
+  taskId: string,
+): Promise<ExtMediaTaskStatus> {
+  const res = await extFetch(
+    `${cfg.baseUrl}/async-result/${encodeURIComponent(taskId)}`,
+    cfg.apiKey,
+    { method: "GET" },
+    30_000,
+  );
+  if (!res.ok) throw extErrWithStatus(await extHttpErrorText(res), res.status);
+  const data = (await res.json()) as {
+    task_status?: unknown;
+    video_result?: { url?: unknown }[];
+  };
+  if (data.task_status === "SUCCESS") {
+    const url = data.video_result?.[0]?.url;
+    return {
+      state: "success",
+      is_final: true,
+      result_url: typeof url === "string" ? url : "",
+    };
+  }
+  if (data.task_status === "FAIL") {
+    return {
+      state: "failed",
+      is_final: true,
+      error: "智谱视频任务失败（接口没给原因）",
+    };
+  }
+  return { state: "running", is_final: false };
+}
+
+/* AMD 创意工场生视频（2026-12-31 按使用者要求适配 MiniMax-H3）：
+   接口地址 creative.oneclickamd.ai 时走其官方 API——POST
+   {base}/v2/video_generation 创建任务（model=MiniMax-H3，content
+   数组含一个 text 项，图生视频用 image_url 项 role=first_frame，
+   首尾帧再加 role=last_frame，duration 4–15 秒，aspect_ratio
+   16:9/9:16/1:1/4:3/3:4/21:9），GET
+   {base}/v2/query/video_generation/{task_id} 轮询状态
+   （queued/running/succeeded/failed/cancelled），成功后取
+   task.content.url 立刻下载落节点（结果保留 7 天）。鉴权与别家
+   一样走 Authorization: Bearer Key（extFetch 统一带）。积分口径：
+   首登 100 分、每日签到 20 分、5 秒视频扣 6 分——写在供应商备注
+   里，这里只管提交与轮询，失败原因如实写回节点。 */
+function isAmdCreativeBaseUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "creative.oneclickamd.ai";
+  } catch {
+    return false;
+  }
+}
+
+const AMD_CREATIVE_VIDEO_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
+
+function amdCreativeErrorDetail(parsed: unknown, fallbackText: string): string {
+  const o = (parsed ?? {}) as {
+    error?: { message?: unknown } | string;
+    message?: unknown;
+    base_resp?: { status_msg?: unknown };
+  };
+  if (typeof o.error === "string" && o.error) return o.error;
+  if (
+    o.error &&
+    typeof o.error === "object" &&
+    typeof o.error.message === "string" &&
+    o.error.message
+  )
+    return o.error.message;
+  if (typeof o.base_resp?.status_msg === "string" && o.base_resp.status_msg)
+    return o.base_resp.status_msg;
+  if (typeof o.message === "string" && o.message) return o.message;
+  return fallbackText.slice(0, 200);
+}
+
+async function amdCreativeVideoSubmit(
+  cfg: ExtConfig,
+  prompt: string,
+  aspect: string,
+  durationRaw: string,
+  refs: { dataBase64: string; mimeType: string }[],
+): Promise<{ taskId: string; usedRefs: number; durationSec: number; ratio: string }> {
+  const durationSec = Math.min(
+    15,
+    Math.max(4, Number.parseInt(durationRaw, 10) || 5),
+  );
+  const ratio = AMD_CREATIVE_VIDEO_RATIOS.includes(aspect) ? aspect : "16:9";
+  const content: Record<string, unknown>[] = [{ type: "text", text: prompt }];
+  refs.slice(0, 2).forEach((r, i) => {
+    content.push({
+      type: "image_url",
+      image_url: { url: `data:${r.mimeType};base64,${r.dataBase64}` },
+      role: i === 0 ? "first_frame" : "last_frame",
+    });
+  });
+  const res = await extFetch(
+    `${cfg.baseUrl}/v2/video_generation`,
+    cfg.apiKey,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: cfg.model,
+        content,
+        duration: durationSec,
+        aspect_ratio: ratio,
+      }),
+    },
+    60_000,
+  );
+  const text = await res.text();
+  let parsed: {
+    task_id?: unknown;
+    id?: unknown;
+    data?: { task_id?: unknown; id?: unknown };
+  } = {};
+  try {
+    parsed = JSON.parse(text) as typeof parsed;
+  } catch {
+    parsed = {};
+  }
+  const rawId =
+    parsed.task_id ?? parsed.id ?? parsed.data?.task_id ?? parsed.data?.id;
+  const taskId =
+    typeof rawId === "string" && rawId
+      ? rawId
+      : typeof rawId === "number"
+        ? String(rawId)
+        : "";
+  if (!res.ok || !taskId) {
+    throw extErrWithStatus(
+      `AMD 创意工场（/v2/video_generation）没有受理任务（HTTP ${res.status}）：${amdCreativeErrorDetail(parsed, text)}`,
+      res.status,
+    );
+  }
+  return {
+    taskId,
+    usedRefs: Math.min(2, refs.length),
+    durationSec,
+    ratio,
+  };
+}
+
+async function amdCreativeVideoStatus(
+  cfg: ExtConfig,
+  taskId: string,
+): Promise<ExtMediaTaskStatus> {
+  const res = await extFetch(
+    `${cfg.baseUrl}/v2/query/video_generation/${encodeURIComponent(taskId)}`,
+    cfg.apiKey,
+    { method: "GET" },
+    30_000,
+  );
+  if (!res.ok) throw extErrWithStatus(await extHttpErrorText(res), res.status);
+  const data = (await res.json()) as {
+    status?: unknown;
+    task?: { status?: unknown; content?: { url?: unknown } };
+    content?: { url?: unknown };
+    data?: {
+      status?: unknown;
+      task?: { status?: unknown; content?: { url?: unknown } };
+      content?: { url?: unknown };
+    };
+  };
+  const status =
+    typeof data.task?.status === "string"
+      ? data.task.status
+      : typeof data.status === "string"
+        ? data.status
+        : typeof data.data?.task?.status === "string"
+          ? data.data.task.status
+          : typeof data.data?.status === "string"
+            ? data.data.status
+            : "";
+  if (status === "succeeded") {
+    const url =
+      data.task?.content?.url ??
+      data.content?.url ??
+      data.data?.task?.content?.url ??
+      data.data?.content?.url;
+    return {
+      state: "success",
+      is_final: true,
+      result_url: typeof url === "string" ? url : "",
+    };
+  }
+  if (status === "failed" || status === "cancelled") {
+    return {
+      state: "failed",
+      is_final: true,
+      error:
+        status === "cancelled"
+          ? "AMD 创意工场任务已被取消"
+          : `AMD 创意工场任务失败：${amdCreativeErrorDetail(data, "接口没给原因")}`,
+    };
+  }
+  return { state: "running", is_final: false };
+}
+
+/* Agnes 生视频（2026-12-31 使用者接入限时免费通道后适配）：
+   接口地址 host=api.agnes-ai.cn（官方文档站 apihub.agnes-ai.com
+   同形）时走 Agnes 官方异步接口，字段按官方文档
+   https://www.agnes-ai.com/en/docs/agnes-video-25-flash
+   （2026-12-31 核实）：POST {base}/videos，body {model:
+   "agnes-video-2.5-flash", prompt, mode: "text"|"reference",
+   seconds: "4"–"12" 的字符串, size: "720P"（Flash 固定）,
+   aspect_ratio: 21:9/16:9/4:3/1:1/3:4/9:16, n: 1}；参考图
+   mode=reference 时 images 为字符串数组、最多 5 张（官方口径
+   是公网可达 URL；画布参考图只有像素、给不出公网直链，这里
+   以 data URI 内联传入，接口若拒收真实错误如实写回节点，
+   不假装锁脸）；提交回 video_id（id/task_id 是任务标识，
+   查询认 video_id）；查询 GET {origin}/agnesapi?video_id=
+   {id}&model_name={model}（不在 /v1 下，带 Authorization），
+   status=completed 时取顶层 url 下载（不带 Authorization），
+   failed 读 error。轮询间隔约 10 秒、上限 15 分钟（见
+   advanceExtVideoNode）。限时免费 $0/秒（Angel User Trial
+   Price），402/付费类错误原样报错。 */
+function isAgnesBaseUrl(baseUrl: string): boolean {
+  const h = extHost(baseUrl);
+  return h === "api.agnes-ai.cn" || h === "apihub.agnes-ai.com";
+}
+
+const AGNES_VIDEO_RATIOS = ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"];
+
+function agnesErrorDetail(parsed: unknown, fallbackText: string): string {
+  const o = (parsed ?? {}) as {
+    error?: { message?: unknown; code?: unknown } | string;
+    message?: unknown;
+    code?: unknown;
+  };
+  if (typeof o.error === "string" && o.error) return o.error;
+  if (o.error && typeof o.error === "object") {
+    const m =
+      typeof o.error.message === "string" ? o.error.message : "";
+    const c =
+      typeof o.error.code === "string" || typeof o.error.code === "number"
+        ? String(o.error.code)
+        : "";
+    if (m) return c ? `${c}：${m}` : m;
+  }
+  if (typeof o.message === "string" && o.message) return o.message;
+  return fallbackText.slice(0, 300);
+}
+
+async function agnesVideoSubmit(
+  cfg: ExtConfig,
+  prompt: string,
+  aspect: string,
+  durationRaw: string,
+  refs: { dataBase64: string; mimeType: string }[],
+): Promise<{ taskId: string; usedRefs: number; durationSec: number; ratio: string }> {
+  const durationSec = Math.min(
+    12,
+    Math.max(4, Number.parseInt(durationRaw, 10) || 5),
+  );
+  const ratio = AGNES_VIDEO_RATIOS.includes(aspect) ? aspect : "9:16";
+  const images = refs
+    .slice(0, 5)
+    .map((r) => `data:${r.mimeType};base64,${r.dataBase64}`);
+  const mode = images.length > 0 ? "reference" : "text";
+  const fullPrompt =
+    images.length > 0 && !prompt.includes("<Picture")
+      ? `${prompt}\n\n参考图：${images.map((_, i) => `<Picture ${i + 1}>`).join("、")}，人物与场景以参考图为准。`
+      : prompt;
+  const res = await extFetch(
+    `${cfg.baseUrl}/videos`,
+    cfg.apiKey,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: cfg.model,
+        prompt: fullPrompt,
+        mode,
+        seconds: String(durationSec),
+        size: "720P",
+        aspect_ratio: ratio,
+        n: 1,
+        ...(images.length > 0 ? { images } : {}),
+      }),
+    },
+    60_000,
+  );
+  const text = await res.text();
+  let parsed: {
+    video_id?: unknown;
+    id?: unknown;
+    task_id?: unknown;
+    data?: { video_id?: unknown; id?: unknown; task_id?: unknown };
+  } = {};
+  try {
+    parsed = JSON.parse(text) as typeof parsed;
+  } catch {
+    parsed = {};
+  }
+  const rawId =
+    parsed.video_id ??
+    parsed.data?.video_id ??
+    parsed.id ??
+    parsed.task_id ??
+    parsed.data?.id ??
+    parsed.data?.task_id;
+  const taskId =
+    typeof rawId === "string" && rawId
+      ? rawId
+      : typeof rawId === "number"
+        ? String(rawId)
+        : "";
+  if (!res.ok || !taskId) {
+    const detail = agnesErrorDetail(parsed, text);
+    const msg = `Agnes Video 2.5 Flash 限时免费（POST /v1/videos）没有受理任务（HTTP ${res.status}）：${detail}${res.status === 402 ? "（402 付费/余额类错误，原样报错；限时免费只适用于默认用户，不要买套餐/积分）" : ""}`;
+    /* 未钉供应商时 402 允许故障转移到下一家；钉了上层直接报。 */
+    throw res.status === 402
+      ? extRetryableErr(msg, res.status)
+      : extErrWithStatus(msg, res.status);
+  }
+  return { taskId, usedRefs: images.length, durationSec, ratio };
+}
+
+async function agnesVideoStatus(
+  cfg: ExtConfig,
+  taskId: string,
+): Promise<ExtMediaTaskStatus> {
+  let origin = cfg.baseUrl;
+  try {
+    origin = new URL(cfg.baseUrl).origin;
+  } catch {
+    origin = cfg.baseUrl;
+  }
+  const res = await extFetch(
+    `${origin}/agnesapi?video_id=${encodeURIComponent(taskId)}&model_name=${encodeURIComponent(cfg.model)}`,
+    cfg.apiKey,
+    { method: "GET" },
+    30_000,
+  );
+  const text = await res.text();
+  let parsed: {
+    status?: unknown;
+    url?: unknown;
+    progress?: unknown;
+    data?: { status?: unknown; url?: unknown };
+  } = {};
+  try {
+    parsed = JSON.parse(text) as typeof parsed;
+  } catch {
+    parsed = {};
+  }
+  if (!res.ok) {
+    throw extErrWithStatus(
+      `Agnes 查询任务失败（GET /agnesapi，video_id ${taskId}，HTTP ${res.status}）：${agnesErrorDetail(parsed, text)}`,
+      res.status,
+    );
+  }
+  const status =
+    typeof parsed.status === "string"
+      ? parsed.status
+      : typeof parsed.data?.status === "string"
+        ? parsed.data.status
+        : "";
+  if (status === "completed") {
+    const url =
+      typeof parsed.url === "string"
+        ? parsed.url
+        : typeof parsed.data?.url === "string"
+          ? parsed.data.url
+          : "";
+    return { state: "success", is_final: true, result_url: url };
+  }
+  if (status === "failed") {
+    return {
+      state: "failed",
+      is_final: true,
+      error: `Agnes Video 2.5 Flash 任务失败（video_id ${taskId}）：${agnesErrorDetail(parsed, "接口没给原因")}；不要重复提交，先看清失败原因再决定是否重跑`,
     };
   }
   return { state: "running", is_final: false };
@@ -2270,7 +3569,10 @@ async function advanceExtVideoNode(
   if (!taskId) return row;
   const startedAt = Number(settings["genStartedAt"] ?? 0);
   const lastPoll = Number(settings["extPollAt"] ?? 0);
-  if (Date.now() - lastPoll < 4_000) return row;
+  /* Agnes 官方建议 1–2 秒轮询，这里按约 10 秒查一次，省请求；
+     其他通道保持 4 秒。 */
+  const pollGapMs = settings["extProvider"] === "agnes" ? 10_000 : 4_000;
+  if (Date.now() - lastPoll < pollGapMs) return row;
   const failWith = async (note: string): Promise<NodeRow> => {
     const next: Record<string, string> = { ...settings };
     delete next["extTaskId"];
@@ -2278,6 +3580,7 @@ async function advanceExtVideoNode(
     delete next["extDoneNote"];
     delete next["extStartNote"];
     delete next["extProvider"];
+    delete next["extTaskProviderId"];
     await db
       .update(schema.jjNodes)
       .set({
@@ -2303,7 +3606,11 @@ async function advanceExtVideoNode(
       }),
     })
     .where(eq(schema.jjNodes.id, row.id));
-  const cfgRaw = await extConfig(db, "video");
+  const cfgRaw = await extProviderById(
+    db,
+    "video",
+    Number(settings["extTaskProviderId"] ?? settings["extProviderId"] ?? 0),
+  );
   const pickedModel = (settings["extModel"] ?? "").trim();
   const cfg = pickedModel ? { ...cfgRaw, model: pickedModel } : cfgRaw;
   if (extMissingFields(cfg).length > 0) {
@@ -2316,16 +3623,30 @@ async function advanceExtVideoNode(
     // 提交时存了 extProvider 就按它查；旧任务没存时按当前通道地址猜。
     const provider =
       settings["extProvider"] ??
-      (isSiliconFlowBaseUrl(cfg.baseUrl) ? "siliconflow" : "media");
+      (isSiliconFlowBaseUrl(cfg.baseUrl)
+        ? "siliconflow"
+        : isZhipuBaseUrl(cfg.baseUrl)
+          ? "zhipu"
+          : isAmdCreativeBaseUrl(cfg.baseUrl)
+            ? "amd-creative"
+            : isAgnesBaseUrl(cfg.baseUrl)
+              ? "agnes"
+              : "media");
     st =
       provider === "siliconflow"
         ? await siliconFlowVideoStatus(cfg, taskId)
-        : await extMediaTaskStatus(cfg, taskId);
+        : provider === "zhipu"
+          ? await zhipuVideoStatus(cfg, taskId)
+          : provider === "amd-creative"
+            ? await amdCreativeVideoStatus(cfg, taskId)
+            : provider === "agnes"
+              ? await agnesVideoStatus(cfg, taskId)
+              : await extMediaTaskStatus(cfg, taskId);
   } catch {
     // 单次查询失败不判死刑：任务可能还在跑，下一次读取再查。
     if (startedAt && Date.now() - startedAt > EXT_VIDEO_STUCK_MS) {
       return failWith(
-        `生成超时：外部视频任务（task_id ${taskId}）超过 15 分钟没查到结果，已自动结束，可以重新生成`,
+        `生成超时：外部视频任务（task_id ${taskId}）超过 15 分钟没查到结果，已自动结束；任务可能仍在接口那边继续跑，不要重复提交以免重复扣费，先隔一会儿再决定是否重跑`,
       );
     }
     return row;
@@ -2379,6 +3700,7 @@ async function advanceExtVideoNode(
     delete next["extDoneNote"];
     delete next["extStartNote"];
     delete next["extProvider"];
+    delete next["extTaskProviderId"];
     if (res) {
       next["videoWidth"] = String(res.width);
       next["videoHeight"] = String(res.height);
@@ -2579,6 +3901,63 @@ async function withCharacterLocks(
   };
 }
 
+/* 像素参考的服务端尽力回读（2026-12-31 魔搭锁脸）：agent 只传
+   nodeId 调用 jjGenerateImage 时没有客户端内联 refImages，参考
+   像素只能从连进节点的图片节点与角色包参考图里取。平台 SDK 的
+   ctx.blobs 只有 put/getUrl/head/list/delete，没有读字节的接口，
+   且 getUrl 给的是文档相对地址（./blobs/<key>，2026-12-31 沙箱
+   实测），服务端 fetch 不了。所以这里只在 getUrl 恰好给出
+   http(s) 绝对地址时才真取字节；取不到就返回空，调用方对魔搭
+   路径如实报错要求页面端点击生成（客户端内联像素，含 webp
+   转码），绝不退回纯文生图冒充锁脸。expected 是「本该有几张
+   像素参考」（上游图片节点 + 角色包首图），供调用方判断。 */
+async function collectServerRefPixels(
+  ctx: Ctx,
+  db: DB,
+  node: NodeRow,
+): Promise<{
+  refs: { dataBase64: string; mimeType: string }[];
+  expected: number;
+}> {
+  const ups = await upstreamNodes(db, node);
+  const keys: { blobKey: string; mime: string }[] = [];
+  for (const up of ups) {
+    if (up.kind === "image" && up.blobKey) {
+      keys.push({ blobKey: up.blobKey, mime: up.mimeType ?? "" });
+    }
+  }
+  const packs = await collectCharacterPacks(db, node);
+  for (const pack of packs) {
+    const first = parsePackImages(pack.imagesJson)[0];
+    if (first) keys.push({ blobKey: first.blobKey, mime: first.mime });
+  }
+  const expected = keys.length;
+  const refs: { dataBase64: string; mimeType: string }[] = [];
+  for (const k of keys.slice(0, 4)) {
+    try {
+      const url = await ctx.blobs.getUrl(k.blobKey);
+      if (!/^https?:\/\//.test(url)) continue;
+      const res = await fetch(url);
+      if (!res.ok) continue;
+      const mime =
+        res.headers.get("content-type")?.split(";")[0]?.trim() || k.mime;
+      if (
+        mime !== "image/png" &&
+        mime !== "image/jpeg" &&
+        mime !== "image/webp"
+      )
+        continue;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const dataBase64 = bytesToBase64(bytes);
+      if (dataBase64.length > 8_000_000) continue;
+      refs.push({ dataBase64, mimeType: mime });
+    } catch {
+      /* 取不到就跳过，expected 仍如实计数供调用方报错。 */
+    }
+  }
+  return { refs, expected };
+}
+
 /* ---- 批量队列与成本预估 ---- */
 
 interface PriceRuleRow {
@@ -2602,7 +3981,7 @@ const DEFAULT_PRICE_RULES: {
   { modelPattern: "Qwen-Image", unit: "per_image", priceYuan: 0.3, note: "含 Edit 版，硅基流动生图" },
   { modelPattern: "CosyVoice", unit: "per_kchar", priceYuan: 0.05, note: "硅基流动配音，按台词字数" },
   { modelPattern: "MOSS-TTSD", unit: "per_kchar", priceYuan: 0.05, note: "硅基流动配音，按台词字数" },
-  { modelPattern: "MiniMax-H3", unit: "per_second", priceYuan: 0.5, note: "硅基流动生视频，按节点时长" },
+  { modelPattern: "MiniMax-H3", unit: "per_second", priceYuan: 0.5, note: "硅基流动生视频按节点时长；AMD 创意工场同名模型走积分（5 秒约 6 分），预估按硅基口径" },
   { modelPattern: ":free", unit: "free", priceYuan: 0, note: "OpenRouter 免费模型" },
   { modelPattern: "openrouter/free", unit: "free", priceYuan: 0, note: "OpenRouter 免费路由" },
   { modelPattern: "Muse", unit: "quota", priceYuan: 0, note: "内置 Muse 通道，走 Muse 额度" },
@@ -2769,8 +4148,14 @@ const jinjieActions = {
   }),
 
   jjCreateProject: defineAction({
-    description: "Creates a project; an empty name becomes 未命名项目.",
-    request: z.object({ name: z.string().max(60).default("") }),
+    description:
+      "Creates a project; an empty name becomes 未命名项目. Optional template (blank/manhua/koubo/product) seeds an editable node skeleton in the NEW project only — never touches existing projects and never calls any generation.",
+    request: z.object({
+      name: z.string().max(60).default(""),
+      template: z
+        .enum(["blank", "manhua", "koubo", "product"])
+        .default("blank"),
+    }),
     response: z.object({ id: z.number(), name: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -2781,6 +4166,74 @@ const jinjieActions = {
         .returning({ id: schema.jjProjects.id });
       const row = inserted[0];
       if (!row) throw new Error("createProject: insert returned no rows");
+      /* 项目模板（2026-12-31 第三批升级，借鉴 ComfyUI 模板设计）：
+         只在使用者点新建时给新项目铺可编辑骨架节点并连线，
+         不自动生成、不花额度、不改任何现有项目。 */
+      const skeletons: Record<
+        string,
+        { kind: "text" | "image" | "video" | "audio"; title: string; body: string }[]
+      > = {
+        manhua: [
+          { kind: "text", title: "剧本", body: "在这里写本集剧本：场次、人物、台词、每镜时长。写好后连线给分镜图与配音节点当参考。" },
+          { kind: "text", title: "角色锁定", body: "写清每个角色的外观锁：面部、发型发色、服装主色、标志物。也可以用画布左下角「角色包」建跨项目角色锁定包再插入。" },
+          { kind: "image", title: "分镜图", body: "" },
+          { kind: "audio", title: "配音", body: "" },
+          { kind: "video", title: "视频", body: "" },
+          { kind: "text", title: "合成检查清单", body: "合成前逐项核：□ 字幕与配音逐句对位 □ 口型 □ 片头 AI 生成标识 □ 1080×1920/25fps □ 封面与简介 □ 平台合规自查" },
+        ],
+        koubo: [
+          { kind: "text", title: "口播文案", body: "在这里写口播文案：开头钩子、正文要点、结尾引导。按约 4 字/秒估时长。" },
+          { kind: "audio", title: "配音", body: "" },
+          { kind: "image", title: "封面图", body: "" },
+          { kind: "video", title: "成片视频", body: "" },
+          { kind: "text", title: "发布检查", body: "发布前核：□ 字幕对位 □ AI 生成声明 □ 封面尺寸 □ 标题与话题 □ 发布时间" },
+        ],
+        product: [
+          { kind: "text", title: "产品卖点", body: "写清产品名、核心卖点、目标人群、画面风格与禁用词，后面的图片节点连线引用它。" },
+          { kind: "image", title: "主图", body: "" },
+          { kind: "image", title: "场景图", body: "" },
+          { kind: "image", title: "细节图", body: "" },
+          { kind: "text", title: "上架检查", body: "上架前核：□ 主图尺寸与白底要求 □ 无水印无夸大词 □ 细节图与实物一致 □ 文件命名" },
+        ],
+      };
+      const skeleton = skeletons[args.template] ?? [];
+      let prevId: number | null = null;
+      for (let i = 0; i < skeleton.length; i++) {
+        const s = skeleton[i];
+        if (!s) continue;
+        const settings =
+          s.kind === "video"
+            ? { aspect: "9:16", duration: "5s", model: "Muse Video" }
+            : s.kind === "image"
+              ? { aspect: "9:16", model: "Muse 图片" }
+              : {};
+        const ins = await db
+          .insert(schema.jjNodes)
+          .values({
+            projectId: row.id,
+            kind: s.kind,
+            x: 60 + i * 380,
+            y: 80,
+            w: 300,
+            h: 200,
+            z: i + 1,
+            title: s.title,
+            content: s.body,
+            prompt: s.body,
+            settingsJson: JSON.stringify(settings),
+            timelineOrder: i + 1,
+          })
+          .returning({ id: schema.jjNodes.id });
+        const nid = ins[0]?.id;
+        if (nid != null && prevId != null) {
+          await db.insert(schema.jjEdges).values({
+            projectId: row.id,
+            fromNodeId: prevId,
+            toNodeId: nid,
+          });
+        }
+        if (nid != null) prevId = nid;
+      }
       ctx.invalidateQueries();
       return { id: row.id, name };
     },
@@ -3111,6 +4564,14 @@ const jinjieActions = {
           toNodeId: z.number(),
         }),
       ),
+      groups: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          color: z.string(),
+          collapsed: z.boolean(),
+        }),
+      ),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -3226,6 +4687,11 @@ const jinjieActions = {
           ),
         );
       }
+      const groupRows = await db
+        .select()
+        .from(schema.jjNodeGroups)
+        .where(eq(schema.jjNodeGroups.projectId, args.id))
+        .orderBy(asc(schema.jjNodeGroups.id));
       return {
         project: { id: project.id, name: project.name },
         nodes,
@@ -3233,6 +4699,12 @@ const jinjieActions = {
           id: e.id,
           fromNodeId: e.fromNodeId,
           toNodeId: e.toNodeId,
+        })),
+        groups: groupRows.map((g) => ({
+          id: g.id,
+          name: g.name,
+          color: g.color,
+          collapsed: g.collapsed === 1,
         })),
       };
     },
@@ -3931,12 +5403,14 @@ const jinjieActions = {
   }),
 
   jjGenerateImage: defineAction({
-    description: "Generates an image into an image node with the node's selected model. Muse 图片 / Muse 图片 · 高清 go through the built-in media channel, honoring connected references as a text checklist. 外部模型 goes to the user's own OpenAI-compatible endpoint (jj_api_settings image channel; the specific model is the node's extModel setting picked from the channel's checked quick-switch list, falling back to the stored single model name): POST /images/generations for text-to-image, or POST /images/edits with the client-supplied reference images (refImages, inlined like chat attachments because the server cannot read blob bytes back) when the node has image references — so external references ARE pixel-level, unlike the Muse path. If the endpoint rejects /v1/images/* and names its async media endpoint instead (lk888's tt-image models do exactly that), the action falls back to POST /media/generate + polling GET /skills/task-status until the result image URL lands, passing the same reference images inline as data URIs.",
+    description: "Generates an image into an image node with the node's selected model. Muse 图片 / Muse 图片 · 高清 go through the built-in media channel, honoring connected references as a text checklist. 外部模型 goes to the user's own endpoint (multi-provider image channel in sort order with failover; the specific model is the node's extModel setting, falling back to the provider's stored model): POST /images/generations for text-to-image, or POST /images/edits with the client-supplied reference images (refImages, inlined like chat attachments because the server cannot read blob bytes back; png/jpeg/webp accepted, the client transcodes webp to jpeg) — so external references ARE pixel-level, unlike the Muse path. If the endpoint rejects /v1/images/* and names its async media endpoint instead (lk888's tt-image models do exactly that), the action falls back to POST /media/generate + polling GET /skills/task-status. ModelScope （魔搭， host api-inference.modelscope.cn) providers use its official async shape instead: POST /images/generations with X-ModelScope-Async-Mode: true, body {model, prompt = the node's raw prompt only (no reference checklist, no character-pack lock words), size, image_url = single reference data URI string (official shape is a string; more than one reference errors honestly before submitting — keep one reference per node)}, then GET /tasks/{task_id} with X-ModelScope-Task-Type: image_generation every 5s up to 10 minutes, downloading output_images[0]. A ModelScope failure never fails over to another provider. Pinning: when the node's settingsJson carries extProviderId, ONLY that image provider (with the node's extModel) is used and any failure errors directly with no failover to other image providers (protects against accidentally billing a paid provider); nodes without extProviderId keep the original order + failover. Pixel references for ModelScope: if the node has connected image references or a character pack with reference images but no pixel refs arrived (agent called with only nodeId and the server cannot read blob bytes back — ctx.blobs has no byte-read API and getUrl returns a document-relative ./blobs/ URL), the action errors honestly before submitting and asks for a page-side click (client inlines pixels, webp transcoded) or a call carrying refImages; it never silently falls back to text-to-image pretending to lock the face.",
     request: z.object({
       nodeId: z.number(),
       /* 外部模型通道专用：客户端把连着的参考图（图片节点）内联
-         传进来，服务端转 multipart 喂给 /images/edits。Muse 通道
-         不用这个字段。只收 png / jpeg（edits 的通行格式）。 */
+         传进来，服务端转 multipart 喂给 /images/edits、或转
+         dataURI 喂给魔搭 image_url。Muse 通道不用这个字段。
+         收 png / jpeg / webp（客户端会把 webp 转成 jpeg 再内联，
+         服务端也接受 webp dataURI 直传）。 */
       refImages: z
         .array(
           z.object({
@@ -3991,80 +5465,119 @@ const jinjieActions = {
         let resultBlobKey: string;
         let resultMime: string;
         if (model === "外部模型") {
-          /* 外部生图（OpenAI 兼容）：有参考图走 edits（像素级传入），
-             没参考图走 generations（纯文生图）。参考文字清单照样拼进
-             提示词，两种信息都给到。用哪个模型：节点设置里存的
-             extModel（节点下拉从勾选清单里逐个选的那个）优先，没存
-             才回落到设置里单个存的模型名。 */
-          const cfgRaw = await extConfig(db, "image");
+          /* 外部生图：有参考图走 edits / 魔搭 image_url（像素级
+             传入），没参考图走 generations（纯文生图）。参考文字
+             清单照样拼进提示词（魔搭路径除外，只发节点原文）。
+             用哪个模型：节点设置里存的 extModel 优先，没存才回落
+             到供应商存的模型名。节点设置带 extProviderId 时只用
+             那一家生图供应商，失败直接报错、绝不故障转移（防误扣
+             其他付费供应商）；没带 extProviderId 的现有节点行为
+             不变（原顺序 + 故障转移）。魔搭供应商失败同样不转移。 */
           const pickedModel = (imgSettings["extModel"] ?? "").trim();
-          const cfg = pickedModel
-            ? { ...cfgRaw, model: pickedModel }
-            : cfgRaw;
-          if (extMissingFields(cfg).length > 0)
-            throw extNotConfiguredError("image", cfg);
-          const size = extImageSize(aspect);
-          const refs = args.refImages.filter(
-            (r) => r.mimeType === "image/png" || r.mimeType === "image/jpeg",
-          );
-          let res: Response;
-          if (refs.length > 0) {
-            const form = new FormData();
-            form.append("model", cfg.model);
-            form.append("prompt", withRefs);
-            form.append("size", size);
-            form.append("n", "1");
-            refs.forEach((r, i) => {
-              const buf = base64ToBytes(r.dataBase64);
-              const ext = r.mimeType === "image/png" ? "png" : "jpg";
-              form.append(
-                "image[]",
-                new Blob([buf], { type: r.mimeType }),
-                `ref-${i + 1}.${ext}`,
+          const pinnedId = Number(imgSettings["extProviderId"] ?? 0);
+          let providers: ExtConfig[];
+          if (pinnedId > 0) {
+            const rows = await db
+              .select()
+              .from(schema.jjApiProviders)
+              .where(eq(schema.jjApiProviders.id, pinnedId))
+              .limit(1);
+            const r = rows[0];
+            if (!r) {
+              throw new Error(
+                `节点指定的生图供应商（extProviderId=${pinnedId}）不存在了。已按指定供应商口径停下，没有转移到其他生图供应商；请核对节点设置或到「外部模型」里确认供应商还在。`,
               );
-            });
-            res = await extFetch(
-              `${cfg.baseUrl}/images/edits`,
-              cfg.apiKey,
-              { method: "POST", body: form },
-              300_000,
-            );
-          } else {
-            res = await extFetch(
-              `${cfg.baseUrl}/images/generations`,
-              cfg.apiKey,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  model: cfg.model,
-                  prompt: withRefs,
-                  size,
-                  n: 1,
-                }),
-              },
-              300_000,
-            );
-          }
-          let out: { bytes: Uint8Array; mime: string };
-          let viaMedia = false;
-          if (!res.ok) {
-            const errText = await extHttpErrorText(res);
-            /* 接口自己点名要走 /media/generate 的模型（lk888 的
-               tt-image 系列对 /v1/images/* 直接回 400 并写明改用
-               哪个端点）：按它说的改走异步媒体通道，不要把这句
-               当普通失败报给使用者。 */
-            if (
-              !errText.includes("media/generate") &&
-              !errText.includes("不支持 /v1/images")
-            ) {
-              throw new Error(errText);
             }
-            viaMedia = true;
-            out = await extMediaGenerateImage(cfg, withRefs, aspect, refs);
+            if (r.channel !== "image") {
+              throw new Error(
+                `节点指定的供应商「${r.name || "未命名"}」（extProviderId=${pinnedId}）是${EXT_CHANNEL_LABEL[r.channel]}通道的，不是生图供应商。已停下，没有转移到其他生图供应商。`,
+              );
+            }
+            if (r.enabled !== 1) {
+              throw new Error(
+                `节点指定的生图供应商「${r.name || "未命名"}」已停用。已按指定供应商口径停下，没有转移到其他生图供应商；请先到「外部模型」里启用它，或改节点设置。`,
+              );
+            }
+            providers = [
+              {
+                baseUrl: normalizeExtBaseUrl(r.baseUrl),
+                apiKey: r.apiKey.trim(),
+                model: pickedModel || r.model.trim(),
+                models: parseExtModelsJson(r.modelsJson),
+                providerId: r.id,
+                providerName: r.name,
+              },
+            ];
           } else {
-            out = await extImageResultBytes(res);
+            providers = await extProviders(db, "image");
+            if (providers[0] && pickedModel)
+              providers[0] = { ...providers[0], model: pickedModel };
           }
+          const firstCfg = providers[0] ?? (await extConfig(db, "image"));
+          if (extMissingFields(firstCfg).length > 0)
+            throw extNotConfiguredError("image", firstCfg);
+          let refs = args.refImages.filter(
+            (r) =>
+              r.mimeType === "image/png" ||
+              r.mimeType === "image/jpeg" ||
+              r.mimeType === "image/webp",
+          );
+          /* agent 只传 nodeId 时服务端尽力回读像素（见
+             collectServerRefPixels：平台读不回 blob 字节时
+             refs 为空、expected 如实计数）。 */
+          const serverRefs = await collectServerRefPixels(ctx, db, node);
+          if (refs.length === 0 && serverRefs.refs.length > 0) {
+            refs = serverRefs.refs;
+          }
+          let out: {
+            bytes: Uint8Array;
+            mime: string;
+            viaMedia: boolean;
+            viaModelScope: boolean;
+          } | null = null;
+          let cfg = firstCfg;
+          const failures: string[] = [];
+          for (let pi = 0; pi < providers.length; pi++) {
+            const pcfg = providers[pi] as ExtConfig;
+            if (extMissingFields(pcfg).length > 0) continue;
+            if (pi > 0) await new Promise((r) => setTimeout(r, 800 * pi));
+            if (
+              isModelScopeBaseUrl(pcfg.baseUrl) &&
+              serverRefs.expected > 0 &&
+              refs.length === 0
+            ) {
+              /* 魔搭锁脸必须真喂像素：有参考图却拿不到像素时
+                 提交前如实报错，不退回纯文生图冒充锁脸，也不
+                 转移到其他供应商。 */
+              throw new Error(
+                `魔搭参考图编辑需要像素参考图：这个节点连着 ${serverRefs.expected} 张参考图（图片节点/角色包），但这次生成没有带入像素（服务端读不回 blob 字节，agent 只传 nodeId 时喂不进去）。请在页面端点这个节点的「生成」（客户端会把参考图内联传入，webp 会转码），或调用时带上 refImages。未向魔搭提交、未扣费，也没有转移到其他生图供应商。${failures.length > 0 ? `（前面失败：${failures.join("；")}）` : ""}`,
+              );
+            }
+            try {
+              out = await extGenerateImageOnce(
+                pcfg,
+                withRefs,
+                base,
+                aspect,
+                refs,
+              );
+              cfg = pcfg;
+              break;
+            } catch (e) {
+              failures.push(
+                `${pcfg.providerName ?? pcfg.model}：${e instanceof Error ? e.message : String(e)}`,
+              );
+              /* 指定供应商 / 魔搭供应商失败不转移，直接报。 */
+              if (
+                pinnedId > 0 ||
+                isModelScopeBaseUrl(pcfg.baseUrl) ||
+                !extRetryable(e) ||
+                pi === providers.length - 1
+              )
+                throw new Error(failures.join("；"));
+            }
+          }
+          if (!out) throw new Error(failures.join("；") || "没有可用的生图供应商");
           if (out.bytes.length === 0) {
             throw new Error("外部接口带回的图片是空的（0 字节）");
           }
@@ -4073,14 +5586,29 @@ const jinjieActions = {
           await ctx.blobs.put(resultBlobKey, out.bytes, {
             contentType: resultMime,
           });
-          notes.push(
-            viaMedia
-              ? `外部模型「${cfg.model}」出图：该模型不走 /images 端点，已改走 /media/generate 异步通道${refs.length > 0 ? `，参考图已以像素传入（共 ${refs.length} 张）` : ""}`
-              : refs.length > 0
-                ? `外部模型「${cfg.model}」出图：参考图已以像素传入（edits，共 ${refs.length} 张）`
-                : `外部模型「${cfg.model}」出图（文生图）`,
-          );
-          if (lines.length > 0 && refs.length === 0) {
+          if (out.viaModelScope) {
+            /* 魔搭路径没注入锁词/清单，撤掉前面的注入标注。 */
+            for (let i = notes.length - 1; i >= 0; i--) {
+              if (notes[i]?.startsWith("已注入角色锁定包")) notes.splice(i, 1);
+            }
+            notes.push(
+              refs.length > 0
+                ? `魔搭 ${cfg.model} 参考图编辑：参考图已以像素传入（共 ${refs.length} 张）`
+                : `魔搭 ${cfg.model} 出图（无参考图，文生图）`,
+            );
+            notes.push("提示词只用了节点原文，未拼参考取用清单与角色锁定包锁词");
+          } else {
+            notes.push(
+              out.viaMedia
+                ? `外部模型「${cfg.model}」出图：该模型不走 /images 端点，已改走 /media/generate 异步通道${refs.length > 0 ? `，参考图已以像素传入（共 ${refs.length} 张）` : ""}`
+                : refs.length > 0 && !isZhipuBaseUrl(cfg.baseUrl)
+                  ? `外部模型「${cfg.model}」出图：参考图已以像素传入（edits，共 ${refs.length} 张）`
+                  : `外部模型「${cfg.model}」出图（文生图${isZhipuBaseUrl(cfg.baseUrl) ? "，已关水印" : ""}）`,
+            );
+          }
+          if (failures.length > 0)
+            notes.push(`前面 ${failures.length} 个供应商失败后自动切换成功`);
+          if (!out.viaModelScope && lines.length > 0 && refs.length === 0) {
             notes.push("参考素材以文字说明传入生成，像素级参考图无法直接传入");
           }
         } else {
@@ -4140,7 +5668,7 @@ const jinjieActions = {
 
   jjGenerateAudio: defineAction({
     description:
-      "Generates real dubbing (TTS) into an audio node through the external voice channel (jj_api_settings voice channel; the specific model is the node's extModel setting picked from the channel's checked quick-switch list, falling back to the stored single model name). The text spoken is the node's prompt, or — when the prompt is empty — the content of a connected text node. If the model declares a parameter spec (GET /skills/models/{model}: lk888's doubao-tts-2.0 / gem-3.8-tts / speech-2.8 are type=audio), the job goes through the gateway's async media channel (POST /media/generate + polling GET /skills/task-status, params built from the spec: the node's voice setting as voice_id, first available quality tier, mp3 format); otherwise it uses the plain OpenAI-compatible POST /audio/speech. The finished audio is stored as the node's blob, playable and downloadable like an upload. An unconfigured channel or a provider error lands on the node as an honest failure note.",
+      "Generates real dubbing (TTS) into an audio node through the external voice channel. The text spoken is the node's prompt, or — when the prompt is empty — the content of a connected text node. Node settings: extModel picks the model (falling back to the provider's stored model), extProviderId pins exactly one voice provider (failure errors directly, NEVER fails over to another voice provider — same rule as image generation; without extProviderId the enabled providers run in sort order with failover on 429/5xx/network errors), voice / instructions / speed / language / responseFormat (mp3|wav) / seed are passed through only where the provider officially supports them (instructions/language/seed: AMD OmniVoice; seed keeps the same voice across lines). Provider shapes: AMD Token Factory OmniVoice, OpenRouter (ONLY :free models accepted, non-:free rejected before sending to prevent accidental billing; HeyGen PCM is wrapped as 44.1kHz mono WAV), SiliconFlow CosyVoice2 and Zhipu glm-tts use plain OpenAI-compatible POST /audio/speech with only model/input/voice/response_format/speed; Alibaba Bailian (maas.aliyuncs.com / dashscope hosts) uses its native POST /api/v1/services/aigc/multimodal-generation/generation with {model, input:{text, voice, language_type}} and downloads output.audio.url; Tencent Cloud TTS (host tts.tencentcloudapi.com, free resource pack) uses TC3-HMAC-SHA256 signing to POST https://tts.tencentcloudapi.com Action=TextToVoice Version=2019-08-23 Region=ap-guangzhou, credentials stored in the provider apiKey field as SecretId:SecretKey (never returned/logged), body {Text (chunked at the official 150-Chinese-char limit and mp3-concatenated), SessionId random, ModelType:1, VoiceType from settings voice (female=101001, male=101004, female-low=101002, male-low=101003, or a numeric VoiceType such as large-model voices 501000-501004), Codec mp3, SampleRate 24000 for large-model/supernatural voices and 16000 for premium 101xxx voices (officially 24k is only supported by some voices), Speed converted from the node's speed multiplier to Tencent's -2..6 scale}, decoding Response.Audio base64 as audio/mpeg and surfacing Response.Error code/message verbatim (resource-pack exhaustion / auth / real-name hints included); unknown gateways (lk888-style) probe GET /skills/models/{model} and use the async /media/generate channel when a spec exists. Known hosts are never probed for a spec (the probe resets the connection on AMD/OpenRouter/ModelScope and poisons the pooled socket for the real request). On success the audio is stored as the node's blob and a retrievable copy is cached for jjGetNodeMedia. Errors name the provider, HTTP status and a truncated response excerpt, and land on the node as an honest failure note.",
     request: z.object({
       nodeId: z.number(),
     }),
@@ -4197,37 +5725,145 @@ const jinjieActions = {
       ctx.invalidateQueries();
       try {
         const audioSettings = parseSettings(node);
-        const cfgRaw = await extConfig(db, "voice");
         const pickedModel = (audioSettings["extModel"] ?? "").trim();
-        const cfg = pickedModel ? { ...cfgRaw, model: pickedModel } : cfgRaw;
+        /* 钉供应商（与生图同规矩）：settings 带 extProviderId 时
+           只用那一家配音供应商 + 节点 extModel，失败直接报错、
+           绝不故障转移；没带时原顺序 + 故障转移，行为不变。 */
+        const pinnedId = Number(audioSettings["extProviderId"] ?? 0);
+        let providers: ExtConfig[];
+        if (pinnedId > 0) {
+          const rows = await db
+            .select()
+            .from(schema.jjApiProviders)
+            .where(eq(schema.jjApiProviders.id, pinnedId))
+            .limit(1);
+          const r = rows[0];
+          if (!r) {
+            throw new Error(
+              `节点指定的配音供应商（extProviderId=${pinnedId}）不存在了。已按指定供应商口径停下，没有转移到其他配音供应商；请核对节点设置或到「外部模型」里确认供应商还在。`,
+            );
+          }
+          if (r.channel !== "voice") {
+            throw new Error(
+              `节点指定的供应商「${r.name || "未命名"}」（extProviderId=${pinnedId}）是${EXT_CHANNEL_LABEL[r.channel]}通道的，不是配音供应商。已停下，没有转移到其他配音供应商。`,
+            );
+          }
+          if (r.enabled !== 1) {
+            throw new Error(
+              `节点指定的配音供应商「${r.name || "未命名"}」已停用。已按指定供应商口径停下，没有转移到其他配音供应商；请先到「外部模型」里启用它，或改节点设置。`,
+            );
+          }
+          providers = [
+            {
+              baseUrl: normalizeExtBaseUrl(r.baseUrl),
+              apiKey: r.apiKey.trim(),
+              model: pickedModel || r.model.trim(),
+              models: parseExtModelsJson(r.modelsJson),
+              providerId: r.id,
+              providerName: r.name,
+            },
+          ];
+        } else {
+          providers = await extProviders(db, "voice");
+          if (providers[0] && pickedModel)
+            providers[0] = { ...providers[0], model: pickedModel };
+        }
+        let cfg = providers[0] ?? (await extConfig(db, "voice"));
         if (extMissingFields(cfg).length > 0)
           throw extNotConfiguredError("voice", cfg);
-        const voiceId = (audioSettings["voice"] ?? "").trim();
-        const spec = await extAudioModelSpec(cfg);
-        let out: { bytes: Uint8Array; mime: string };
-        let via: string;
+        /* settings 透传：voice / instructions / speed / language /
+           responseFormat / seed，有才发、各家按官方支持裁剪。
+           seed / speed 可能是数字，parseSettings 只留字符串，
+           这里再读一遍原始 JSON。 */
+        let rawSettings: Record<string, unknown> = {};
+        try {
+          const parsed: unknown = JSON.parse(node.settingsJson);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            rawSettings = parsed as Record<string, unknown>;
+        } catch {
+          rawSettings = {};
+        }
+        const numSetting = (key: string): number | null => {
+          const v = rawSettings[key];
+          const n =
+            typeof v === "number"
+              ? v
+              : typeof v === "string" && v.trim()
+                ? Number(v)
+                : NaN;
+          return Number.isFinite(n) ? n : null;
+        };
+        const speechOpts: ExtSpeechOpts = {
+          voice: (audioSettings["voice"] ?? "").trim(),
+          instructions: (audioSettings["instructions"] ?? "").trim(),
+          speed: numSetting("speed"),
+          language: (audioSettings["language"] ?? "").trim(),
+          responseFormat: (audioSettings["responseFormat"] ?? "").trim(),
+          seed: numSetting("seed"),
+        };
+        const voiceId = speechOpts.voice;
+        let out: { bytes: Uint8Array; mime: string } | null = null;
+        let via = "";
         let voiceUsed = voiceId;
-        if (spec && spec.params.length > 0) {
-          const mediaOut = await extMediaGenerateAudio(cfg, spec, text, voiceId);
-          out = mediaOut;
-          voiceUsed = mediaOut.voiceUsed;
-          via = "/media/generate 异步通道";
-        } else {
+        const failures: string[] = [];
+        for (let pi = 0; pi < providers.length; pi++) {
+          const pcfg = providers[pi] as ExtConfig;
+          if (extMissingFields(pcfg).length > 0) continue;
+          if (pi > 0) await new Promise((r) => setTimeout(r, 800 * pi));
           try {
-            out = await extSpeechOpenAi(cfg, text, voiceId);
-            via = "/audio/speech";
+            if (isTencentTtsBaseUrl(pcfg.baseUrl)) {
+              const tencentOut = await extSpeechTencent(pcfg, text, speechOpts);
+              out = tencentOut;
+              voiceUsed = tencentOut.voiceUsed;
+              via = "腾讯云 TTS TextToVoice（TC3 签名，免费资源包）";
+            } else if (isBailianBaseUrl(pcfg.baseUrl)) {
+              const bailianOut = await extSpeechBailian(pcfg, text, speechOpts);
+              out = bailianOut;
+              voiceUsed = bailianOut.voiceUsed;
+              via = "百炼原生 multimodal-generation";
+            } else if (isKnownVoiceHost(pcfg.baseUrl)) {
+              /* 已知主机不探参数表（探针断连接 + 毒化连接池，
+                 是此前 ECONNRESET 的根因），直接官方形状。 */
+              const speechOut = await extSpeechOpenAi(pcfg, text, speechOpts);
+              out = speechOut;
+              voiceUsed = speechOut.voiceUsed;
+              via = "/audio/speech";
+            } else {
+              const spec = await extAudioModelSpec(pcfg);
+              if (spec && spec.params.length > 0) {
+                const mediaOut = await extMediaGenerateAudio(pcfg, spec, text, voiceId);
+                out = mediaOut;
+                voiceUsed = mediaOut.voiceUsed;
+                via = "/media/generate 异步通道";
+              } else {
+                try {
+                  const speechOut = await extSpeechOpenAi(pcfg, text, speechOpts);
+                  out = speechOut;
+                  voiceUsed = speechOut.voiceUsed;
+                  via = "/audio/speech";
+                } catch (e) {
+                  const msg = e instanceof Error ? e.message : String(e);
+                  if (!msg.includes("media/generate")) throw e;
+                  const spec2 = await extAudioModelSpec(pcfg);
+                  if (!spec2 || spec2.params.length === 0) throw e;
+                  const mediaOut = await extMediaGenerateAudio(pcfg, spec2, text, voiceId);
+                  out = mediaOut;
+                  voiceUsed = mediaOut.voiceUsed;
+                  via = "/media/generate 异步通道（接口点名改走）";
+                }
+              }
+            }
+            cfg = pcfg;
+            break;
           } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            if (!msg.includes("media/generate")) throw e;
-            /* 与生图同口径：接口点名改走异步媒体通道就照它说的走。 */
-            const spec2 = await extAudioModelSpec(cfg);
-            if (!spec2 || spec2.params.length === 0) throw e;
-            const mediaOut = await extMediaGenerateAudio(cfg, spec2, text, voiceId);
-            out = mediaOut;
-            voiceUsed = mediaOut.voiceUsed;
-            via = "/media/generate 异步通道（接口点名改走）";
+            failures.push(
+              `${pcfg.providerName ?? pcfg.model}：${e instanceof Error ? e.message : String(e)}`,
+            );
+            if (pinnedId > 0 || !extRetryable(e) || pi === providers.length - 1)
+              throw new Error(failures.join("；"));
           }
         }
+        if (!out) throw new Error(failures.join("；") || "没有可用的配音供应商");
         if (out.bytes.length === 0) {
           throw new Error("外部接口带回的音频是空的（0 字节）");
         }
@@ -4235,8 +5871,36 @@ const jinjieActions = {
         await ctx.blobs.put(resultBlobKey, out.bytes, {
           contentType: out.mime,
         });
+        /* 取回缓存：blob 无读字节接口，agent 合成成片靠
+           jjGetNodeMedia 取这份副本（上限 12MB）。 */
+        const cacheCap = 12 * 1024 * 1024;
+        let cacheNote = "";
+        if (out.bytes.length <= cacheCap) {
+          await db
+            .insert(schema.jjNodeAudioCache)
+            .values({
+              nodeId: node.id,
+              blobKey: resultBlobKey,
+              mimeType: out.mime,
+              dataBase64: bytesToBase64(out.bytes),
+              sizeBytes: out.bytes.length,
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: schema.jjNodeAudioCache.nodeId,
+              set: {
+                blobKey: resultBlobKey,
+                mimeType: out.mime,
+                dataBase64: bytesToBase64(out.bytes),
+                sizeBytes: out.bytes.length,
+                updatedAt: new Date(),
+              },
+            });
+        } else {
+          cacheNote = `；音频 ${(out.bytes.length / 1024 / 1024).toFixed(1)}MB 超过取回缓存上限 12MB，jjGetNodeMedia 取不回，请拆段生成`;
+        }
         const notes = [
-          `外部模型「${cfg.model}」配音（${via}）：念了 ${text.length} 字${voiceUsed ? `，音色 ${voiceUsed}` : ""}${textFromTitle ? `，文本来自连着的文本节点「${textFromTitle}」` : ""}`,
+          `外部模型「${cfg.model}」配音（${cfg.providerName ? `${cfg.providerName}，` : ""}${via}）：念了 ${text.length} 字${voiceUsed ? `，音色 ${voiceUsed}` : ""}${textFromTitle ? `，文本来自连着的文本节点「${textFromTitle}」` : ""}${cacheNote}`,
         ];
         await db
           .update(schema.jjNodes)
@@ -4269,8 +5933,64 @@ const jinjieActions = {
     },
   }),
 
+  jjGetNodeMedia: defineAction({
+    description:
+      "Read-only: returns a node's existing media bytes as base64 so the agent can pull generated dubbing back for local compositing. Args: {nodeId}. Returns {nodeId, kind, title, mimeType, fileName, sizeBytes, dataBase64}. Only audio generated by jjGenerateAudio is retrievable (a copy is cached at generation time because blob storage has no byte-read API; cap 12MB). Image/video nodes and audio that predates the cache (or was uploaded) error honestly — regenerate the audio node once to make it retrievable. Never generates, never bills, never returns keys or other nodes' data.",
+    request: z.object({
+      nodeId: z.number(),
+    }),
+    response: z.object({
+      nodeId: z.number(),
+      kind: z.string(),
+      title: z.string(),
+      mimeType: z.string(),
+      fileName: z.string(),
+      sizeBytes: z.number(),
+      dataBase64: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node) throw new Error(`节点 ${args.nodeId} 不存在`);
+      if (node.kind !== "audio") {
+        throw new Error(
+          `节点 ${args.nodeId} 是${node.kind}节点，jjGetNodeMedia 只取回配音音频（图片/视频文件大，不走 base64 取回）`,
+        );
+      }
+      if (!node.blobKey) {
+        throw new Error(`音频节点 ${args.nodeId} 还没有生成结果，先调 jjGenerateAudio 生成`);
+      }
+      const rows = await db
+        .select()
+        .from(schema.jjNodeAudioCache)
+        .where(eq(schema.jjNodeAudioCache.nodeId, node.id))
+        .limit(1);
+      const cache = rows[0];
+      if (!cache || cache.blobKey !== node.blobKey) {
+        throw new Error(
+          `音频节点 ${args.nodeId} 的现有音频没有取回缓存（生成于缓存功能之前或是上传的，平台 blob 无读字节接口）。重新调一次 jjGenerateAudio 生成后即可取回。`,
+        );
+      }
+      const ext =
+        cache.mimeType === "audio/wav"
+          ? "wav"
+          : cache.mimeType === "audio/ogg"
+            ? "ogg"
+            : "mp3";
+      return {
+        nodeId: node.id,
+        kind: node.kind,
+        title: node.title,
+        mimeType: cache.mimeType,
+        fileName: `node-${node.id}.${ext}`,
+        sizeBytes: cache.sizeBytes,
+        dataBase64: cache.dataBase64,
+      };
+    },
+  }),
+
   jjGenerateVideo: defineAction({
-    description: "Starts video generation for a video node. Muse Video models (standard or 高清) go through a background task whose result returns through jjCompleteVideoGeneration. 外部模型 (the node's extModel from the video channel's checked quick-switch list, falling back to the stored single model name) submits to the user's own gateway async media channel — POST /media/generate with params built from the model's own parameter spec (GET /skills/models/{model}: duration / aspect_ratio / resolution picked from its declared options, connected reference images inlined by the client as refImages and passed as first/last-frame or reference images) — stores the task id on the node, and jjGetProject then polls GET /skills/task-status on each read until the finished video downloads into the node. When the video channel's base URL is api.siliconflow.cn (or .com), it instead uses SiliconFlow's official async video API: POST /video/submit (model/prompt/duration 5-15s/resolution 768p/ratio/images first+last frame) and POST /video/status polling until results.videos[0].url downloads into the node. Gateways without either shape fail at submit with their real reason written onto the node.",
+    description: "Starts video generation for a video node. Muse Video models (standard or 高清) go through a background task whose result returns through jjCompleteVideoGeneration. 外部模型 (the node's extModel from the video channel's checked quick-switch list, falling back to the stored single model name) submits to the user's own gateway async media channel — POST /media/generate with params built from the model's own parameter spec (GET /skills/models/{model}: duration / aspect_ratio / resolution picked from its declared options, connected reference images inlined by the client as refImages and passed as first/last-frame or reference images) — stores the task id on the node, and jjGetProject then polls GET /skills/task-status on each read until the finished video downloads into the node. When the video channel's base URL is api.siliconflow.cn (or .com), it instead uses SiliconFlow's official async video API: POST /video/submit (model/prompt/duration 5-15s/resolution 768p/ratio/images first+last frame) and POST /video/status polling until results.videos[0].url downloads into the node. Agnes (host api.agnes-ai.cn, Agnes Video 2.5 Flash limited-time free) uses POST {base}/videos {model agnes-video-2.5-flash, prompt, mode text/reference, seconds string 4-12 clamped from node duration, size 720P, aspect_ratio (9:16 preferred when node aspect is unset/invalid), n:1, images:[up to 5 reference data URIs] in reference mode}, stores the returned video_id, and jjGetProject polls GET {origin}/agnesapi?video_id={id}&model_name={model} about every 10s up to 15 minutes until status=completed, then downloads the top-level url without Authorization; failed/timeout notes carry the video_id and warn against resubmitting, 402 surfaces verbatim. Pinning: node settings extProviderId pins exactly one video provider (failure errors directly, NEVER fails over — same rule as image/audio; polling records the submitting provider separately as extTaskProviderId so the pin survives completion); without a pin, enabled providers run in sort order with failover, and a node extModel matching a provider's model moves that provider first. Gateways without either shape fail at submit with their real reason written onto the node.",
     request: z.object({
       nodeId: z.number(),
       /* 外部模型通道专用：客户端把连着的参考图（图片节点）内联
@@ -4284,7 +6004,7 @@ const jinjieActions = {
             mimeType: z.string(),
           }),
         )
-        .max(4)
+        .max(5)
         .optional(),
     }),
     response: z.object({ ok: z.boolean(), note: z.string() }),
@@ -4346,9 +6066,72 @@ const jinjieActions = {
            优先，没存才回落设置里单个存的模型名——与生图同口径。
            配置没填好、参数表拼不出、提交被拒，都如实写回节点，
            绝不假装在生成。 */
-        const cfgRaw = await extConfig(db, "video");
         const pickedModel = (settings["extModel"] ?? "").trim();
-        const cfg = pickedModel ? { ...cfgRaw, model: pickedModel } : cfgRaw;
+        /* 钉供应商（与生图/配音同规矩，2026-12-31 Agnes 接入时
+           补齐）：settings 带 extProviderId 时只用那一家生视频
+           供应商 + 节点 extModel，失败直接报错、绝不故障转移。
+           提交后轮询认 extTaskProviderId（系统记录），与使用者
+           的钉选 extProviderId 分开，生成完钉选仍保留。没钉时
+           原顺序 + 故障转移；节点选的 extModel 若正好是某一家
+           供应商的模型，把那一家排到最前（选了 Agnes 模型就
+           先发 Agnes，不会把模型名套到智谱头上）。 */
+        const pinnedVideoId = Number(settings["extProviderId"] ?? 0);
+        let providers: ExtConfig[];
+        if (pinnedVideoId > 0) {
+          const rows = await db
+            .select()
+            .from(schema.jjApiProviders)
+            .where(eq(schema.jjApiProviders.id, pinnedVideoId))
+            .limit(1);
+          const r = rows[0];
+          const pinFail = async (note: string) => {
+            await db
+              .update(schema.jjNodes)
+              .set({ status: "error", statusNote: note })
+              .where(eq(schema.jjNodes.id, node.id));
+            ctx.invalidateQueries();
+            return { ok: false, note };
+          };
+          if (!r) {
+            return pinFail(
+              `生成失败：节点指定的生视频供应商（extProviderId=${pinnedVideoId}）不存在了。已按指定供应商口径停下，没有转移到其他生视频供应商；请核对节点设置或到「外部模型」里确认供应商还在。`,
+            );
+          }
+          if (r.channel !== "video") {
+            return pinFail(
+              `生成失败：节点指定的供应商「${r.name || "未命名"}」（extProviderId=${pinnedVideoId}）是${EXT_CHANNEL_LABEL[r.channel]}通道的，不是生视频供应商。已停下，没有转移到其他生视频供应商。`,
+            );
+          }
+          if (r.enabled !== 1) {
+            return pinFail(
+              `生成失败：节点指定的生视频供应商「${r.name || "未命名"}」已停用。已按指定供应商口径停下，没有转移到其他生视频供应商；请先到「外部模型」里启用它，或改节点设置。`,
+            );
+          }
+          providers = [
+            {
+              baseUrl: normalizeExtBaseUrl(r.baseUrl),
+              apiKey: r.apiKey,
+              model: pickedModel || r.model.trim(),
+              models: parseExtModelsJson(r.modelsJson),
+              providerId: r.id,
+              providerName: r.name,
+            },
+          ];
+        } else {
+          providers = await extProviders(db, "video");
+          if (pickedModel) {
+            const matchIdx = providers.findIndex(
+              (pc) => pc.model === pickedModel || pc.models.includes(pickedModel),
+            );
+            if (matchIdx > 0) {
+              const [match] = providers.splice(matchIdx, 1);
+              if (match) providers.unshift(match);
+            }
+            if (providers[0])
+              providers[0] = { ...providers[0], model: pickedModel };
+          }
+        }
+        let cfg = providers[0] ?? (await extConfig(db, "video"));
         if (extMissingFields(cfg).length > 0) {
           const note = extNotConfiguredError("video", cfg).message;
           await db
@@ -4366,41 +6149,114 @@ const jinjieActions = {
         const refs = (args.refImages ?? []).filter(
           (r) => r.mimeType === "image/png" || r.mimeType === "image/jpeg",
         );
-        /* 硅基流动地址走它官方的 /video/submit 异步接口（2026-12-31
-           适配）；其他地址保持 lk888 式 /media/generate 不变。 */
-        const siliconFlow = isSiliconFlowBaseUrl(cfg.baseUrl);
-        let taskId: string;
+        /* 按供应商启用顺序提交（2026-12-31 多供应商）：硅基流动
+           走 /video/submit、AMD 创意工场走 /v2/video_generation、
+           智谱走 /videos/generations、其他走
+           lk888 式 /media/generate；429/5xx/超时自动切下一家，
+           全部失败才把各家原因汇总写回节点。 */
+        let taskId = "";
         let usedRefs = 0;
         let refMode = "";
         let resLabel = "";
         let channelLabel = "/media/generate";
+        let providerKind = "media";
+        const submitFailures: string[] = [];
         try {
-          if (siliconFlow) {
-            const out = await siliconFlowVideoSubmit(
-              cfg,
-              withRefs,
-              aspect,
-              duration,
-              refs,
-            );
-            taskId = out.taskId;
-            usedRefs = out.usedRefs;
-            refMode = "首尾帧";
-            resLabel = `768p，${out.ratio}，${out.durationSec} 秒`;
-            channelLabel = "硅基流动 /video/submit";
-          } else {
-            const spec = await extVideoModelSpec(cfg);
-            const built = buildExtVideoParams(spec, aspect, duration, refs);
-            usedRefs = built.usedRefs;
-            refMode = built.refMode;
-            resLabel =
-              typeof built.params["resolution"] === "string"
-                ? (built.params["resolution"] as string)
-                : "";
-            taskId = await extMediaSubmitTask(cfg, withRefs, built.params);
+          for (let pi = 0; pi < providers.length; pi++) {
+            const pcfg = providers[pi] as ExtConfig;
+            if (extMissingFields(pcfg).length > 0) continue;
+            if (pi > 0) await new Promise((r) => setTimeout(r, 800 * pi));
+            try {
+              if (isAgnesBaseUrl(pcfg.baseUrl)) {
+                const out = await agnesVideoSubmit(
+                  pcfg,
+                  withRefs,
+                  aspect,
+                  duration,
+                  refs,
+                );
+                taskId = out.taskId;
+                usedRefs = out.usedRefs;
+                refMode = "参考图";
+                resLabel = `720P，${out.ratio}，${out.durationSec} 秒，限时免费 $0/秒`;
+                channelLabel = "Agnes Video 2.5 Flash 限时免费（POST /v1/videos）";
+                providerKind = "agnes";
+              } else if (isSiliconFlowBaseUrl(pcfg.baseUrl)) {
+                const out = await siliconFlowVideoSubmit(
+                  pcfg,
+                  withRefs,
+                  aspect,
+                  duration,
+                  refs,
+                );
+                taskId = out.taskId;
+                usedRefs = out.usedRefs;
+                refMode = "首尾帧";
+                resLabel = `768p，${out.ratio}，${out.durationSec} 秒`;
+                channelLabel = "硅基流动 /video/submit";
+                providerKind = "siliconflow";
+              } else if (isAmdCreativeBaseUrl(pcfg.baseUrl)) {
+                const out = await amdCreativeVideoSubmit(
+                  pcfg,
+                  withRefs,
+                  aspect,
+                  duration,
+                  refs,
+                );
+                taskId = out.taskId;
+                usedRefs = out.usedRefs;
+                refMode = "首尾帧";
+                resLabel = `${out.ratio}，${out.durationSec} 秒（扣创意工场积分，5 秒约 6 分）`;
+                channelLabel = "AMD 创意工场 /v2/video_generation";
+                providerKind = "amd-creative";
+              } else if (isZhipuBaseUrl(pcfg.baseUrl)) {
+                const out = await zhipuVideoSubmit(
+                  pcfg,
+                  withRefs,
+                  duration,
+                  refs,
+                );
+                taskId = out.taskId;
+                usedRefs = out.usedRefs;
+                refMode = "首帧";
+                resLabel = `${out.durationSec} 秒，已关水印`;
+                channelLabel = "智谱 /videos/generations";
+                providerKind = "zhipu";
+              } else {
+                const spec = await extVideoModelSpec(pcfg);
+                const built = buildExtVideoParams(spec, aspect, duration, refs);
+                usedRefs = built.usedRefs;
+                refMode = built.refMode;
+                resLabel =
+                  typeof built.params["resolution"] === "string"
+                    ? (built.params["resolution"] as string)
+                    : "";
+                taskId = await extMediaSubmitTask(pcfg, withRefs, built.params);
+                channelLabel = "/media/generate";
+                providerKind = "media";
+              }
+              cfg = pcfg;
+              break;
+            } catch (e) {
+              submitFailures.push(
+                `${pcfg.providerName ?? pcfg.model}：${e instanceof Error ? e.message : String(e)}`,
+              );
+              if (
+                pinnedVideoId > 0 ||
+                !extRetryable(e) ||
+                pi === providers.length - 1
+              )
+                throw e;
+            }
           }
+          if (!taskId) throw new Error(submitFailures.join("；") || "没有可用的生视频供应商");
         } catch (e) {
-          const reason = e instanceof Error ? e.message : String(e);
+          const reason =
+            submitFailures.length > 1
+              ? submitFailures.join("；")
+              : e instanceof Error
+                ? e.message
+                : String(e);
           await db
             .update(schema.jjNodes)
             .set({
@@ -4433,7 +6289,8 @@ const jinjieActions = {
           extPollAt: "0",
           extStartNote: startNotes.join("；"),
           extDoneNote: `外部模型「${cfg.model}」出片：走 ${channelLabel} 异步通道${resLabel ? `，${resLabel}` : ""}${usedRefs > 0 ? `，参考图已以像素传入（${refMode}，共 ${usedRefs} 张）` : ""}`,
-          extProvider: siliconFlow ? "siliconflow" : "media",
+          extProvider: providerKind,
+          extTaskProviderId: String(cfg.providerId ?? 0),
         };
         delete nextSettings["genTaskId"];
         await db
@@ -4564,6 +6421,21 @@ const jinjieActions = {
       const db = ctx.db<typeof schema>();
       const node = await getNode(db, args.nodeId);
       if (!node) return { ok: true as const };
+      /* 心跳：一段视频回填（成或败）说明自动流水线还活着，给
+         画布对话里 pending 的进度消息续上 updated_at，看门狗
+         不会误杀；流水线 agent 随后逐段续跑并报进度。 */
+      const pend = await db
+        .select()
+        .from(schema.jjChatMessages)
+        .where(eq(schema.jjChatMessages.state, "pending"))
+        .orderBy(desc(schema.jjChatMessages.id))
+        .limit(1);
+      if (pend[0]) {
+        await db
+          .update(schema.jjChatMessages)
+          .set({ updatedAt: new Date() })
+          .where(eq(schema.jjChatMessages.id, pend[0].id));
+      }
       // Which file to import, if any: an explicit sourcePath on a
       // success, or — on a failure whose note still names a generated
       // file — that file (the generation succeeded, only its reporting
@@ -4739,6 +6611,40 @@ const jinjieActions = {
         .orderBy(desc(schema.jjChatMessages.id))
         .limit(200);
       rows.reverse();
+      /* pending 看门狗（2026-12-31 使用者反馈构建视频卡住无下文）：
+         后台任务死了/丢了时 pending 会永远转圈。20 分钟没有任何
+         进度更新（jjUpdateChatProgress 刷新 updated_at）就自动
+         结束这条，把最后进度和原因写清楚，用户可重发；正在跑的
+         流水线每段都会报进度，不会被误杀。 */
+      const PENDING_STUCK_MS = 20 * 60 * 1000;
+      /* 防误杀：只要还有节点在 generating 且开始时间在窗口内，
+         说明流水线还活着（单段生成可能久于 20 分钟没报进度），
+         本轮不杀任何 pending。 */
+      const genRows = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.status, "generating"));
+      const pipelineAlive = genRows.some((n) => {
+        const started = Number(parseSettings(n)["genStartedAt"] ?? 0);
+        return started > 0 && Date.now() - started <= PENDING_STUCK_MS;
+      });
+      for (const r of pipelineAlive ? [] : rows) {
+        if (r.state !== "pending") continue;
+        const lastBeat = Math.max(
+          r.createdAt.getTime(),
+          r.updatedAt.getTime(),
+        );
+        if (Date.now() - lastBeat <= PENDING_STUCK_MS) continue;
+        const text =
+          `${r.text.trim() ? `${r.text.trim()}\n\n` : ""}` +
+          "（这条任务超过 20 分钟没有新进展，已自动结束，避免一直卡在生成中。已生成到画布上的节点都还在，可以检查后重新发送指令继续。）";
+        await db
+          .update(schema.jjChatMessages)
+          .set({ state: "failed", text, updatedAt: new Date() })
+          .where(eq(schema.jjChatMessages.id, r.id));
+        r.state = "failed";
+        r.text = text;
+      }
       return {
         messages: await Promise.all(
           rows.map(async (r) => ({
@@ -5024,11 +6930,14 @@ const jinjieActions = {
            同，这是 chat/completions 的标准形状）；本轮图片附件按
            image_url 分片挂在最后一条用户消息上。 */
         try {
-          const cfgRaw = await extConfig(db, "chat");
+          const providers = await extProviders(db, "chat");
           /* 本轮在下拉里具体选中的模型名优先（多选清单），没传才
-             回落到设置里单个存的模型名。 */
+             回落到设置里单个存的模型名。选中模型只套首选供应商，
+             故障转移到下一家时用那家的模型。 */
           const picked = (args.extModel ?? "").trim();
-          const cfg = picked ? { ...cfgRaw, model: picked } : cfgRaw;
+          if (providers[0] && picked)
+            providers[0] = { ...providers[0], model: picked };
+          const cfg = providers[0] ?? (await extConfig(db, "chat"));
           if (extMissingFields(cfg).length > 0)
             throw extNotConfiguredError("chat", cfg);
           const msgs: { role: string; content: unknown }[] = [
@@ -5062,7 +6971,7 @@ const jinjieActions = {
               });
             }
           });
-          const ext = await extChatCompletion(cfg, msgs);
+          const ext = await extChatCompletion(providers, msgs);
           reply =
             ext.failed.length > 0
               ? `${ext.text}\n\n（注：${ext.failed.join("、")} 暂时不可用，已自动切换 ${ext.model} 回复）`
@@ -5155,7 +7064,7 @@ const jinjieActions = {
       if (row.state !== "pending") return { ok: true as const };
       await db
         .update(schema.jjChatMessages)
-        .set({ text: args.text })
+        .set({ text: args.text, updatedAt: new Date() })
         .where(eq(schema.jjChatMessages.id, args.messageId));
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -5501,6 +7410,74 @@ const jinjieActions = {
     },
   }),
 
+  /* 把一个供应商已存的 Key 复制到另一个供应商（2026-12-31 魔搭
+     免费锁脸：魔搭 Key 已存在对话通道供应商里，生图通道新建
+     魔搭供应商后用这把 Key，不用再粘贴、也不动旧单配置）。
+     全程服务端完成：Key 永不回传前端/agent、不显示、不写日志；
+     只改目标供应商的 api_key 一列，名称/地址/模型/勾选清单/
+     顺序/启用状态/备注一律不动。源或目标不存在、源没存 Key 时
+     如实报错，不复制空值冲掉目标原有 Key。 */
+  jjCopyProviderKey: defineAction({
+    description:
+      "Copies the stored API key from one multi-provider config to another (fromProviderId -> toProviderId), entirely server-side: the key is never returned to the client/agent, displayed, or logged. Only the target provider's key column changes — its name, base URL, model, checked models, order, enabled state and note are untouched. Fails honestly when either provider does not exist or the source has no stored key. Typical use: create a ModelScope image provider with jjSaveProvider, then copy the key from the existing ModelScope chat provider into it.",
+    request: z.object({
+      fromProviderId: z.number(),
+      toProviderId: z.number(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      fromProviderId: z.number(),
+      toProviderId: z.number(),
+      fromName: z.string(),
+      toName: z.string(),
+      toChannel: z.enum(["chat", "image", "video", "voice"]),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (args.fromProviderId === args.toProviderId) {
+        throw new Error("源供应商和目标供应商是同一家，不用复制。");
+      }
+      const rows = await db
+        .select()
+        .from(schema.jjApiProviders)
+        .where(
+          inArray(schema.jjApiProviders.id, [
+            args.fromProviderId,
+            args.toProviderId,
+          ]),
+        );
+      const from = rows.find((r) => r.id === args.fromProviderId);
+      const to = rows.find((r) => r.id === args.toProviderId);
+      if (!from) {
+        throw new Error(
+          `源供应商（id=${args.fromProviderId}）不存在，没有复制任何 Key。`,
+        );
+      }
+      if (!to) {
+        throw new Error(
+          `目标供应商（id=${args.toProviderId}）不存在，没有复制任何 Key。`,
+        );
+      }
+      if (!from.apiKey.trim()) {
+        throw new Error(
+          `源供应商「${from.name || "未命名"}」还没存 Key，没有可复制的，目标供应商原有设置未动。`,
+        );
+      }
+      await db
+        .update(schema.jjApiProviders)
+        .set({ apiKey: from.apiKey, updatedAt: new Date() })
+        .where(eq(schema.jjApiProviders.id, to.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        fromProviderId: from.id,
+        toProviderId: to.id,
+        fromName: from.name,
+        toName: to.name,
+        toChannel: to.channel,
+      };
+    },
+  }),
 
   /* ---- Take 定版（2026-12-31 第二批） ---- */
   jjListTakes: defineAction({
@@ -6185,20 +8162,87 @@ const jinjieActions = {
 
   jjTestApiConnection: defineAction({
     description:
-      "Tests one external-model channel without generating anything: GET {baseUrl}/models with the stored key. Reports honestly whether the endpoint answered, whether the key was accepted, and whether the configured model name appears in the returned model list (when the provider returns one).",
+      "Tests one external-model channel (or one provider when providerId is given) without generating anything: GET {baseUrl}/models with the stored key. Reports honestly whether the endpoint answered, whether the key was accepted, and whether the configured model name appears in the returned model list (when the provider returns one). AMD 创意工场 (creative.oneclickamd.ai) has no /models list, so it probes the task-query endpoint with a placeholder id instead: 401/403 means the key was rejected, anything else means the address answered and the key was not rejected. Tencent TokenHub chat providers test via GET /models with the stored key (no key yet reports honestly that it is unfilled); Tencent Cloud TTS (tts.tencentcloudapi.com) has no /models, so its test only validates the SecretId:SecretKey credential format without synthesizing or spending the free resource pack. ModelScope （魔搭） image providers are tested the same GET /models way with the stored key; its AIGC image models (e.g. Qwen/Qwen-Image-Edit-2509) not appearing in the chat-model list is normal and reported as such. Generates nothing and spends no credits.",
     request: z.object({
       channel: z.enum(["chat", "image", "video", "voice"]),
+      providerId: z.number().optional(),
     }),
     response: z.object({ ok: z.boolean(), note: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const cfg = await extConfig(db, args.channel);
-      const label = EXT_CHANNEL_LABEL[args.channel];
+      /* 传了 providerId 就测那一家供应商（设置页每行自己的
+         「测试连接」），没传保持原口径测通道单配置。 */
+      let cfg = await extConfig(db, args.channel);
+      let who = `${EXT_CHANNEL_LABEL[args.channel]}通道`;
+      if (args.providerId) {
+        const rows = await db
+          .select()
+          .from(schema.jjApiProviders)
+          .where(eq(schema.jjApiProviders.id, args.providerId))
+          .limit(1);
+        const r = rows[0];
+        if (!r) return { ok: false, note: "这个供应商不存在了，刷新设置页再试。" };
+        cfg = {
+          baseUrl: normalizeExtBaseUrl(r.baseUrl),
+          apiKey: r.apiKey,
+          model: r.model.trim(),
+          models: parseExtModelsJson(r.modelsJson),
+          providerId: r.id,
+          providerName: r.name,
+        };
+        who = `供应商「${r.name || "未命名"}」`;
+      }
       if (!cfg.baseUrl || !cfg.apiKey) {
         const missing = extMissingFields(cfg).filter((f) => f !== "模型名");
         return {
           ok: false,
-          note: `${label}通道还没法测：缺${missing.join("、")}。先填好保存，再点测试。`,
+          note: `${who}还没法测：缺${missing.join("、")}。先填好保存，再点测试。`,
+        };
+      }
+      if (isTencentTtsBaseUrl(cfg.baseUrl)) {
+        /* 腾讯 TTS 没有 /models，测试连接只验凭据格式，不真
+           合成、不耗免费资源包；真连通在第一次配音生成时验，
+           错误码会原样写回节点。 */
+        const sep = cfg.apiKey.indexOf(":");
+        const okFormat =
+          sep > 0 &&
+          cfg.apiKey.slice(0, sep).trim().length > 0 &&
+          cfg.apiKey.slice(sep + 1).trim().length > 0;
+        if (!okFormat) {
+          return {
+            ok: false,
+            note: `${who}的凭据格式不对：Key 框里要填「SecretId:SecretKey」冒号拼接的一串。改好保存再测。`,
+          };
+        }
+        return {
+          ok: true,
+          note: `凭据格式正确（SecretId:SecretKey）：${who}走 TC3 签名、没有模型列表接口，测试连接不真合成、不耗免费资源包；真连通在第一次配音生成时验，失败原因会原样写回节点。`,
+        };
+      }
+      if (isAmdCreativeBaseUrl(cfg.baseUrl)) {
+        /* 创意工场没有 /models：拿占位任务号查一次状态端点。
+           Key 被拒会回 401/403；任务不存在（404 等）说明地址
+           通、Key 没被拒。不创建任务、不扣积分。 */
+        let probe: Response;
+        try {
+          probe = await extFetch(
+            `${cfg.baseUrl}/v2/query/video_generation/connection-test`,
+            cfg.apiKey,
+            { method: "GET" },
+            30_000,
+          );
+        } catch (e) {
+          return { ok: false, note: e instanceof Error ? e.message : String(e) };
+        }
+        if (probe.status === 401 || probe.status === 403) {
+          return {
+            ok: false,
+            note: `${who}的 Key 被接口拒绝（HTTP ${probe.status}），请核对 Key 是否填对、是否已过期。`,
+          };
+        }
+        return {
+          ok: true,
+          note: `连通成功：${who}接口有响应、Key 未被拒绝（创意工场没有模型列表接口，用占位任务号探的查询端点，任务不存在属正常；未创建任务、不扣积分）。`,
         };
       }
       let res: Response;
@@ -6219,10 +8263,25 @@ const jinjieActions = {
         const wanted = [...new Set([cfg.model, ...cfg.models].filter(Boolean))];
         if (ids.length > 0 && wanted.length > 0) {
           const absent = wanted.filter((m) => !ids.includes(m));
+          /* 智谱 /models 只列对话模型，生图 cogview / 生视频
+             cogvideox 不在表里是正常口径，不报模型不存在。魔搭
+             同理：/models 列的是对话模型，Qwen-Image-Edit 等
+             AIGC 生图模型不在表里属正常（生成走异步任务通道），
+             测试只验地址与 Key，不生成、不扣费。 */
+          const zhipuMedia = isZhipuBaseUrl(cfg.baseUrl)
+            ? absent.filter((m) => /^(cogview|cogvideo)/.test(m))
+            : [];
+          const modelScopeMedia =
+            isModelScopeBaseUrl(cfg.baseUrl) && args.channel === "image"
+              ? absent
+              : [];
+          const reallyAbsent = absent.filter(
+            (m) => !zhipuMedia.includes(m) && !modelScopeMedia.includes(m),
+          );
           modelNote =
-            absent.length === 0
-              ? `；模型列表里有你填/勾的 ${wanted.length} 个模型名，对得上。`
-              : `；但模型列表里没看到「${absent.join("」、「")}」（共 ${ids.length} 个模型），用这些名字生成时可能会报模型不存在，请核对。`;
+            reallyAbsent.length === 0
+              ? `；模型列表里有你填/勾的模型名，对得上${zhipuMedia.length > 0 ? `（智谱生图/生视频模型不在 /models 列表里，属正常：${zhipuMedia.join("、")}）` : ""}${modelScopeMedia.length > 0 ? `（魔搭生图模型不在 /models 对话模型列表里，属正常：${modelScopeMedia.join("、")}；生成走异步任务通道）` : ""}。`
+              : `；但模型列表里没看到「${reallyAbsent.join("」、「")}」（共 ${ids.length} 个模型），用这些名字生成时可能会报模型不存在，请核对。`;
         } else if (ids.length > 0) {
           modelNote = `；接口共返回 ${ids.length} 个模型。`;
         }
@@ -6299,6 +8358,232 @@ const jinjieActions = {
         note: `已加载 ${ids.length} 个模型：在列表里勾选几个常用的（可多选），再点保存设置——勾中的会逐个出现在外面的模型下拉里，随时点一下就能切换；点模型名那一行仍是把它填进上面的输入框当单个默认模型。`,
         models: ids.slice(0, 2000),
       };
+    },
+  }),
+
+  jjListProviders: defineAction({
+    description:
+      "Lists the multi-provider configs of all four external channels (name, base URL, model, checked models, order, enabled, whether a key is stored and its last 4 chars — never the key itself). Requests try enabled providers in order and fail over on 429/5xx/timeout.",
+    request: z.object({}),
+    response: z.object({
+      providers: z.array(
+        z.object({
+          id: z.number(),
+          channel: z.enum(["chat", "image", "video", "voice"]),
+          name: z.string(),
+          baseUrl: z.string(),
+          model: z.string(),
+          models: z.array(z.string()),
+          sortOrder: z.number(),
+          enabled: z.boolean(),
+          note: z.string(),
+          hasKey: z.boolean(),
+          keyTail: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjApiProviders)
+        .orderBy(
+          asc(schema.jjApiProviders.channel),
+          asc(schema.jjApiProviders.sortOrder),
+          asc(schema.jjApiProviders.id),
+        );
+      return {
+        providers: rows.map((r) => ({
+          id: r.id,
+          channel: r.channel,
+          name: r.name,
+          baseUrl: r.baseUrl,
+          model: r.model,
+          models: parseExtModelsJson(r.modelsJson),
+          sortOrder: r.sortOrder,
+          enabled: r.enabled === 1,
+          note: r.note,
+          hasKey: r.apiKey.length > 0,
+          keyTail: r.apiKey.slice(-4),
+        })),
+      };
+    },
+  }),
+
+  jjSaveProvider: defineAction({
+    description:
+      "Creates or updates one external-model provider config (channel, name, base URL, model, checked models, enabled). Omitting apiKey or passing empty keeps the stored key. The key is stored server-side only.",
+    request: z.object({
+      id: z.number().optional(),
+      channel: z.enum(["chat", "image", "video", "voice"]),
+      name: z.string().max(60),
+      baseUrl: z.string().max(500),
+      model: z.string().max(200),
+      models: z.array(z.string().max(200)).max(100).optional(),
+      note: z.string().max(500).optional(),
+      enabled: z.boolean().default(true),
+      apiKey: z.string().max(500).optional(),
+    }),
+    response: z.object({ ok: z.literal(true), id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const values = {
+        channel: args.channel,
+        name: args.name.trim(),
+        baseUrl: normalizeExtBaseUrl(args.baseUrl),
+        model: args.model.trim(),
+        modelsJson: JSON.stringify(normalizeExtModels(args.models ?? [])),
+        enabled: args.enabled ? 1 : 0,
+        updatedAt: new Date(),
+      };
+      /* 备注没传就不动已存的（启停/填 Key 等操作不该把预置
+         备注冲掉）；新建时没传按空备注。 */
+      const noteValue =
+        args.note === undefined ? undefined : args.note.trim();
+      if (args.id) {
+        const rows = await db
+          .select()
+          .from(schema.jjApiProviders)
+          .where(eq(schema.jjApiProviders.id, args.id))
+          .limit(1);
+        if (!rows[0]) throw new Error("供应商不存在");
+        await db
+          .update(schema.jjApiProviders)
+          .set({
+            ...values,
+            ...(noteValue !== undefined ? { note: noteValue } : {}),
+            ...(args.apiKey?.trim() ? { apiKey: args.apiKey.trim() } : {}),
+          })
+          .where(eq(schema.jjApiProviders.id, args.id));
+        ctx.invalidateQueries();
+        return { ok: true as const, id: args.id };
+      }
+      const siblings = await db
+        .select()
+        .from(schema.jjApiProviders)
+        .where(eq(schema.jjApiProviders.channel, args.channel));
+      const sortOrder =
+        siblings.reduce((m, r) => Math.max(m, r.sortOrder), -1) + 1;
+      const inserted = await db
+        .insert(schema.jjApiProviders)
+        .values({
+          ...values,
+          note: noteValue ?? "",
+          apiKey: (args.apiKey ?? "").trim(),
+          sortOrder,
+          createdAt: new Date(),
+        })
+        .returning({ id: schema.jjApiProviders.id });
+      ctx.invalidateQueries();
+      return { ok: true as const, id: inserted[0]?.id ?? 0 };
+    },
+  }),
+
+  jjDeleteProvider: defineAction({
+    description: "Deletes one external-model provider config.",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.jjApiProviders)
+        .where(eq(schema.jjApiProviders.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjMoveProvider: defineAction({
+    description:
+      "Moves one provider up or down within its channel's failover order.",
+    request: z.object({
+      id: z.number(),
+      direction: z.enum(["up", "down"]),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjApiProviders)
+        .where(eq(schema.jjApiProviders.id, args.id))
+        .limit(1);
+      const me = rows[0];
+      if (!me) throw new Error("供应商不存在");
+      const siblings = await db
+        .select()
+        .from(schema.jjApiProviders)
+        .where(eq(schema.jjApiProviders.channel, me.channel))
+        .orderBy(
+          asc(schema.jjApiProviders.sortOrder),
+          asc(schema.jjApiProviders.id),
+        );
+      const idx = siblings.findIndex((r) => r.id === me.id);
+      const swapIdx = args.direction === "up" ? idx - 1 : idx + 1;
+      const other = siblings[swapIdx];
+      if (other) {
+        await db.batch([
+          db
+            .update(schema.jjApiProviders)
+            .set({ sortOrder: other.sortOrder })
+            .where(eq(schema.jjApiProviders.id, me.id)),
+          db
+            .update(schema.jjApiProviders)
+            .set({ sortOrder: me.sortOrder })
+            .where(eq(schema.jjApiProviders.id, other.id)),
+        ]);
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjAddZhipuPreset: defineAction({
+    description:
+      "Adds the Zhipu （智谱） free-tier preset: one key creates chat (glm-4.7-flash), image (cogview-3-flash) and video (cogvideox-flash) provider configs at https://open.bigmodel.cn/api/paas/v4, appended after existing providers. Channels that already have a Zhipu provider are skipped. The key is stored server-side only.",
+    request: z.object({ apiKey: z.string().min(1).max(500) }),
+    response: z.object({
+      ok: z.literal(true),
+      added: z.array(z.string()),
+      skipped: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const base = "https://open.bigmodel.cn/api/paas/v4";
+      const preset: { channel: ExtChannel; model: string }[] = [
+        { channel: "chat", model: "glm-4.7-flash" },
+        { channel: "image", model: "cogview-3-flash" },
+        { channel: "video", model: "cogvideox-flash" },
+      ];
+      const added: string[] = [];
+      const skipped: string[] = [];
+      for (const item of preset) {
+        const siblings = await db
+          .select()
+          .from(schema.jjApiProviders)
+          .where(eq(schema.jjApiProviders.channel, item.channel));
+        if (siblings.some((r) => isZhipuBaseUrl(r.baseUrl))) {
+          skipped.push(EXT_CHANNEL_LABEL[item.channel]);
+          continue;
+        }
+        const sortOrder =
+          siblings.reduce((m, r) => Math.max(m, r.sortOrder), -1) + 1;
+        await db.insert(schema.jjApiProviders).values({
+          channel: item.channel,
+          name: "智谱（免费）",
+          baseUrl: base,
+          apiKey: args.apiKey.trim(),
+          model: item.model,
+          modelsJson: JSON.stringify([item.model]),
+          sortOrder,
+          enabled: 1,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+        added.push(EXT_CHANNEL_LABEL[item.channel]);
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, added, skipped };
     },
   }),
 
@@ -6417,6 +8702,318 @@ const jinjieActions = {
       return { ok: true as const };
     },
   }),
+
+  /* ---- 第三批开源借鉴升级（2026-12-31）：时间线排序 / 节点分组 /
+     资产库 / 批量移位。只学 ComfyUI、React Flow、Excalidraw、
+     tldraw、OpenDirector 等开源画布的设计，自研实现，未复制
+     任何第三方代码。全部只做加法，不改节点原有内容与连线。 ---- */
+
+  jjSetTimelineOrder: defineAction({
+    description:
+      "Persists manual timeline/storyboard order for a project's nodes (orderedIds front to back); only writes the additive timeline_order field, never node content, position or edges.",
+    request: z.object({
+      projectId: z.number(),
+      orderedIds: z.array(z.number()).max(1000),
+    }),
+    response: z.object({ ok: z.literal(true), updated: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let updated = 0;
+      for (let i = 0; i < args.orderedIds.length; i++) {
+        const id = args.orderedIds[i];
+        if (id == null) continue;
+        await db
+          .update(schema.jjNodes)
+          .set({ timelineOrder: i + 1 })
+          .where(
+            and(
+              eq(schema.jjNodes.id, id),
+              eq(schema.jjNodes.projectId, args.projectId),
+            ),
+          );
+        updated += 1;
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, updated };
+    },
+  }),
+
+  jjCreateGroup: defineAction({
+    description:
+      "Creates a node group/frame in a project and assigns the given nodes to it; nodes keep their content, position and edges.",
+    request: z.object({
+      projectId: z.number(),
+      name: z.string().max(60).default("分组"),
+      color: z.string().max(20).default("#5ea9b8"),
+      nodeIds: z.array(z.number()).min(1).max(500),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const inserted = await db
+        .insert(schema.jjNodeGroups)
+        .values({
+          projectId: args.projectId,
+          name: args.name.trim() || "分组",
+          color: args.color || "#5ea9b8",
+        })
+        .returning({ id: schema.jjNodeGroups.id });
+      const row = inserted[0];
+      if (!row) throw new Error("createGroup: insert returned no rows");
+      await db
+        .update(schema.jjNodes)
+        .set({ groupId: row.id })
+        .where(
+          and(
+            inArray(schema.jjNodes.id, args.nodeIds),
+            eq(schema.jjNodes.projectId, args.projectId),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  jjUpdateGroup: defineAction({
+    description: "Renames, recolors or collapses/expands a node group.",
+    request: z.object({
+      id: z.number(),
+      name: z.string().max(60).optional(),
+      color: z.string().max(20).optional(),
+      collapsed: z.boolean().optional(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const patch: { name?: string; color?: string; collapsed?: number } = {};
+      if (args.name != null && args.name.trim()) patch.name = args.name.trim();
+      if (args.color != null && args.color) patch.color = args.color;
+      if (args.collapsed != null) patch.collapsed = args.collapsed ? 1 : 0;
+      if (Object.keys(patch).length > 0) {
+        await db
+          .update(schema.jjNodeGroups)
+          .set(patch)
+          .where(eq(schema.jjNodeGroups.id, args.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjDeleteGroup: defineAction({
+    description:
+      "Dissolves a node group: clears member markers and deletes the group row; member nodes are never deleted or moved.",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.jjNodes)
+        .set({ groupId: null })
+        .where(eq(schema.jjNodes.groupId, args.id));
+      await db
+        .delete(schema.jjNodeGroups)
+        .where(eq(schema.jjNodeGroups.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjMoveNodes: defineAction({
+    description:
+      "Bulk-updates node positions (align/distribute/tidy/group-drag/arrow-key nudge); only x/y change.",
+    request: z.object({
+      moves: z
+        .array(z.object({ id: z.number(), x: z.number(), y: z.number() }))
+        .min(1)
+        .max(500),
+    }),
+    response: z.object({ ok: z.literal(true), moved: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      for (const m of args.moves) {
+        await db
+          .update(schema.jjNodes)
+          .set({ x: m.x, y: m.y })
+          .where(eq(schema.jjNodes.id, m.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, moved: args.moves.length };
+    },
+  }),
+
+  jjListAssets: defineAction({
+    description:
+      "Cross-project asset library: paged search over image/video/audio/text nodes by kind, project, status, keyword and favorites; returns thumbnails lazily per page only.",
+    request: z.object({
+      kind: z.enum(["all", "text", "image", "video", "audio"]).default("all"),
+      projectId: z.number().nullable().default(null),
+      status: z
+        .enum(["all", "idle", "generating", "done", "error"])
+        .default("all"),
+      query: z.string().max(120).default(""),
+      favoriteOnly: z.boolean().default(false),
+      limit: z.number().int().min(1).max(60).default(30),
+      offset: z.number().int().min(0).default(0),
+    }),
+    response: z.object({
+      total: z.number(),
+      assets: z.array(
+        z.object({
+          nodeId: z.number(),
+          projectId: z.number(),
+          projectName: z.string(),
+          kind: z.enum(["text", "image", "video", "audio"]),
+          title: z.string(),
+          status: z.enum(["idle", "generating", "done", "error"]),
+          mediaUrl: z.string().nullable(),
+          favorite: z.boolean(),
+          tags: z.array(z.string()),
+          hasFinalTake: z.boolean(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const projects = await db
+        .select()
+        .from(schema.jjProjects)
+        .where(isNull(schema.jjProjects.deletedAt));
+      const projectName = new Map(projects.map((p) => [p.id, p.name]));
+      const rows = await db
+        .select()
+        .from(schema.jjNodes)
+        .orderBy(desc(schema.jjNodes.id));
+      const q = args.query.trim().toLowerCase();
+      const filtered = rows.filter((r) => {
+        if (r.kind === "stage3d") return false;
+        if (!projectName.has(r.projectId)) return false;
+        if (args.kind !== "all" && r.kind !== args.kind) return false;
+        if (args.projectId != null && r.projectId !== args.projectId)
+          return false;
+        if (args.status !== "all" && r.status !== args.status) return false;
+        if (args.favoriteOnly && r.favorite !== 1) return false;
+        if (q) {
+          const hay =
+            `${r.title} ${r.prompt} ${r.content} ${parseTagsJson(r.tagsJson).join(" ")}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const page = filtered.slice(args.offset, args.offset + args.limit);
+      const assets = [];
+      for (const r of page) {
+        assets.push({
+          nodeId: r.id,
+          projectId: r.projectId,
+          projectName: projectName.get(r.projectId) ?? "",
+          kind: r.kind as "text" | "image" | "video" | "audio",
+          title: r.title,
+          status: r.status,
+          mediaUrl: r.blobKey ? await ctx.blobs.getUrl(r.blobKey) : null,
+          favorite: r.favorite === 1,
+          tags: parseTagsJson(r.tagsJson),
+          hasFinalTake: false,
+        });
+      }
+      return { total: filtered.length, assets };
+    },
+  }),
+
+  jjSetAssetMeta: defineAction({
+    description:
+      "Sets favorite flag and/or tags on a node for the asset library; additive fields only.",
+    request: z.object({
+      nodeId: z.number(),
+      favorite: z.boolean().optional(),
+      tags: z.array(z.string().max(30)).max(20).optional(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const patch: { favorite?: number; tagsJson?: string } = {};
+      if (args.favorite != null) patch.favorite = args.favorite ? 1 : 0;
+      if (args.tags != null)
+        patch.tagsJson = JSON.stringify(
+          args.tags.map((t) => t.trim()).filter(Boolean).slice(0, 20),
+        );
+      if (Object.keys(patch).length > 0) {
+        await db
+          .update(schema.jjNodes)
+          .set(patch)
+          .where(eq(schema.jjNodes.id, args.nodeId));
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjReuseAsset: defineAction({
+    description:
+      "Copies an asset node into another (or the same) project as a new node sharing the same media bytes, titled with its source project; the original asset is untouched and no generation runs.",
+    request: z.object({
+      sourceNodeId: z.number(),
+      targetProjectId: z.number(),
+    }),
+    response: z.object({ node: nodeShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const srcRows = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.id, args.sourceNodeId))
+        .limit(1);
+      const src = srcRows[0];
+      if (!src) throw new Error("源资产不存在");
+      const targetRows = await db
+        .select()
+        .from(schema.jjProjects)
+        .where(eq(schema.jjProjects.id, args.targetProjectId))
+        .limit(1);
+      const target = targetRows[0];
+      if (!target || target.deletedAt) throw new Error("目标项目不存在");
+      const srcProjectRows = await db
+        .select()
+        .from(schema.jjProjects)
+        .where(eq(schema.jjProjects.id, src.projectId))
+        .limit(1);
+      const srcProjectName = srcProjectRows[0]?.name ?? "原项目";
+      const siblings = await db
+        .select({ x: schema.jjNodes.x, w: schema.jjNodes.w, z: schema.jjNodes.z })
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.targetProjectId));
+      const maxX = siblings.reduce((m, s) => Math.max(m, s.x + s.w), 0);
+      const maxZ = siblings.reduce((m, s) => Math.max(m, s.z), 0);
+      const baseTitle = src.title.trim() || "资产";
+      const inserted = await db
+        .insert(schema.jjNodes)
+        .values({
+          projectId: args.targetProjectId,
+          kind: src.kind,
+          x: siblings.length === 0 ? 60 : maxX + 60,
+          y: 80,
+          w: src.w,
+          h: src.h,
+          z: maxZ + 1,
+          title: `${baseTitle}（复用自《${srcProjectName}》）`.slice(0, 120),
+          prompt: src.prompt,
+          content: src.content,
+          blobKey: src.blobKey,
+          mimeType: src.mimeType,
+          status: src.blobKey || src.content ? "done" : "idle",
+          statusNote: `从资产库复用自《${srcProjectName}》，原资产未改动`,
+          settingsJson: src.settingsJson,
+          favorite: src.favorite,
+          tagsJson: src.tagsJson,
+        })
+        .returning();
+      const row = inserted[0];
+      if (!row) throw new Error("reuseAsset: insert returned no rows");
+      ctx.invalidateQueries();
+      return { node: await nodeOut(ctx, row) };
+    },
+  }),
+
 
 };
 

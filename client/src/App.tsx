@@ -35,8 +35,31 @@ const DirectorDeskApp = lazy(async () => {
   const m = await import("./director/DeskApp");
   return { default: m.DirectorDeskApp };
 });
+/* 第三批升级面板（时间线/资产库/帮助/批量进度）按需加载：
+   首页与画布首屏不拉这份代码，点开面板才加载（canvasPlus）。 */
+const TimelinePanel = lazy(async () => ({
+  default: (await import("./canvasPlus")).TimelinePanel,
+}));
+const AssetLibraryPanel = lazy(async () => ({
+  default: (await import("./canvasPlus")).AssetLibraryPanel,
+}));
+const HelpPanel = lazy(async () => ({
+  default: (await import("./canvasPlus")).HelpPanel,
+}));
+const BatchProgressBar = lazy(async () => ({
+  default: (await import("./canvasPlus")).BatchProgressBar,
+}));
 import { ZoomableImage } from "./ZoomableImage";
 import { saveMediaFile } from "./mediaDownload";
+/* 对话体验优化（2026-12-31）：Markdown 渲染、技能菜单折叠、
+   快捷功能芯片与 localStorage 偏好，见 chatUi.tsx 头注释。 */
+import {
+  ChatMessageView,
+  QuickActionChips,
+  readChatPref,
+  writeChatPref,
+  type QuickAction,
+} from "./chatUi";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -135,6 +158,14 @@ const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
   {
     heading: "Take 定版、角色锁定包与批量队列",
     body: "Take 定版：图片/视频/音频节点每次重新生成，旧结果自动存为一个 Take 不丢失。选中节点后下方出现 Take 条（缩略图+序号），点任意一版即设为定版并同步节点主显示，下游连线、分镜表（带「定版」标记）与导出用的都是定版；非当前版可单独删除。存量节点的现有结果就是 Take 1。角色锁定包：画布左下角「角色包」打开空间级角色库（跨项目复用），每个角色填名称、参考图组（上传或从图片节点选取）、6 层外观锁词（面部轮廓/发型发色/五官/体型/服装主色/标志物气质）、负面词、参考类型（人脸/主体/风格）与锁定强度（弱/中/强）。插入画布后连线到生成节点，或在提示词里 @角色名，生成时自动注入锁词与参考图（外部通道以像素带入、内置通道进参考清单），节点说明里会记录用了哪个角色包；删除角色包不影响已生成结果。批量队列：分镜表勾选、画布框选（左下角「框选」开关，或桌面按住 Shift 拖动）、队列面板勾选，三处都能把节点加入批量队列。入队前先按单价表预估任务数与预计总价（含付费任务必须弹窗确认总价才开跑，全免费直接跑）；队列面板可看每个任务的通道/模型/状态/错误、取消单个或全部排队、只重试失败、调并发上限（默认 2）；任务服务端持久化，刷新不丢。单价表在队列面板里可编辑，预置了硅基流动（Kolors 免费、Z-Image-Turbo ¥0.1/张、Qwen-Image ¥0.3/张、CosyVoice/MOSS ¥0.05/千字符、MiniMax-H3 ¥0.5/秒）、OpenRouter 免费模型与内置 Muse 额度口径；数据页能看批量历史与预计费用汇总。",
+  },
+  {
+    heading: "时间线、资产库、分组、对齐与快捷键（第三批升级）",
+    body: "画布左下角新增「时间线 / 资产库 / 连线开 / ? 帮助」四键。时间线：画面、配音、文本三轨按分镜顺序排布，点卡片定位节点，←→ 前移后移或拖拽调整顺序，顺序会保存、分镜表导出按新顺序；没有写明时长的节点如实显示「时长未知」。资产库：跨项目按类型、项目、状态、关键词检索图片/视频/音频/文本，分页显示，点资产定位到所属项目节点，可收藏、打标签、复用到当前项目（原资产不动，标题带来源标注）。分组：框选节点后点「建分组」（或 Ctrl+G），分组框可改名、改色、折叠/展开、拖标题整组移动、解散（节点原样保留）。对齐：框选后出现左/中/右、顶/中/底对齐、横向/纵向等距分布、一键整理（按类型分列，二次确认，可撤销）。连线按来源类型分色并带图例，选中节点高亮全部上游/下游、淡化无关节点，底部显示上下游数量；「连线开」可开关连线显示，图例旁可开流动动画（默认关）。快捷键：Ctrl+K 命令面板、1/2/3 切画布/时间线/资产库、F 适配全图、Ctrl+G 分组、Ctrl+Shift+G 解散、方向键微移、Esc 关闭/取消选中、? 帮助（内含开源学习说明）。新建项目时可选模板（空白 / AI漫剧单集 / 短视频口播 / 产品图批量），模板只铺骨架不自动生成。",
+  },
+  {
+    heading: "首页对话与技能怎么用",
+    body: "首页九尾Agent 对话默认收起成一行，点「打开对话」展开、点「收起」收回；面板开关、上次选的技能都会记住，下次进来保持上次的样子。展开后输入框上方有一排快捷功能芯片（全自动长视频 / 分镜脚本 / 文生图提示词 / 图生视频提示词 / 角色设定 / 剧情扩写 / 提示词优化），点一下就把对应指令填进输入框，补上你的内容再发送，不用回复编号。点「@技能」打开紧凑的技能列表（只列启用中的，名字加一句话说明），点选即选中本轮技能、再点取消；也可以在输入框里打 @ 加相关的字临时调用一条技能，只对那一条消息生效。历史对话里的技能菜单长文默认折叠成一行小卡，点开可看原文，记录一条没删。画布里的对话面板同理：快捷芯片、@技能 列表与上次选择都一样记住。",
   },
   {
     heading: "怎么导出备份",
@@ -1211,8 +1242,12 @@ function ProjectHome({
     retry: 1,
   });
   const [backupNotice, setBackupNotice] = useState("");
+  const [template, setTemplate] = useState<
+    "blank" | "manhua" | "koubo" | "product"
+  >("blank");
   const create = useMutation({
-    mutationFn: (value: string) => api.jjCreateProject({ name: value }),
+    mutationFn: (value: string) =>
+      api.jjCreateProject({ name: value, template }),
     onSuccess: (res) => {
       setName("");
       void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
@@ -1649,6 +1684,31 @@ function ProjectHome({
             placeholder="给你的项目命名（可不填）"
             className="mt-3 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-base text-[var(--text)] outline-none focus:border-[var(--text)]"
           />
+          <label
+            htmlFor="project-template"
+            className="mt-4 block text-sm font-medium text-[var(--text)]"
+          >
+            项目模板
+          </label>
+          <select
+            id="project-template"
+            aria-label="选择新建项目模板：空白、AI漫剧单集、短视频口播或产品图批量，模板只给新项目铺可编辑骨架节点，不自动生成"
+            value={template}
+            onChange={(e) =>
+              setTemplate(
+                e.target.value as "blank" | "manhua" | "koubo" | "product",
+              )
+            }
+            className="mt-2 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-base text-[var(--text)] outline-none"
+          >
+            <option value="blank">空白项目</option>
+            <option value="manhua">AI 漫剧单集（剧本→角色锁定→分镜图→配音→视频→合成检查）</option>
+            <option value="koubo">短视频口播（文案→配音→封面→成片→发布检查）</option>
+            <option value="product">产品图批量（卖点→主图→场景图→细节图→上架检查）</option>
+          </select>
+          <p className="mt-1.5 text-xs leading-5 text-[var(--dim)]">
+            模板只在新建时铺可编辑的骨架节点并连线，不自动调用生成、不花额度，也不改任何现有项目。
+          </p>
           <button
             type="submit"
             disabled={create.isPending}
@@ -4208,13 +4268,19 @@ function NodeCard({
                       .filter((m) => m !== "外部模型")
                       .map((m) => (
                         <option key={m} value={m}>
-                          {m}
+                          {m}（内置 · 免费额度）
                         </option>
                       ))}
                     {nodeExtOptions.length > 0 ? (
                       nodeExtOptions.map((name) => (
                         <option key={name} value={`external:${name}`}>
-                          {name}
+                          {name}（外部 ·{" "}
+                          {/cogvideox-flash|cogview-3-flash|glm-.*-flash|Kolors|:free/i.test(
+                            name,
+                          )
+                            ? "免费档"
+                            : "按接口计费"}
+                          ）
                         </option>
                       ))
                     ) : (
@@ -4602,6 +4668,16 @@ function storyboardRows(nodes: NodeT[], edges: EdgeT[]): StoryRow[] {
   for (const n of [...rows].sort(byPos)) {
     if (!seen.has(n.id)) ordered.push(n);
   }
+  /* 时间线手动排序优先（2026-12-31 第三批升级）：排过序的节点
+     按 timelineOrder 在前，未排的保持连线拓扑顺序跟在后面；
+     分镜表与导出共用这份顺序。 */
+  const topoIndex = new Map(ordered.map((n, i) => [n.id, i]));
+  ordered.sort((a, b) => {
+    const ao = a.timelineOrder ?? Number.POSITIVE_INFINITY;
+    const bo = b.timelineOrder ?? Number.POSITIVE_INFINITY;
+    if (ao !== bo) return ao - bo;
+    return (topoIndex.get(a.id) ?? 0) - (topoIndex.get(b.id) ?? 0);
+  });
   return ordered.map((node, i) => ({
     node,
     index: i + 1,
@@ -6413,8 +6489,13 @@ function PreflightPanel({
 function Canvas({
   projectId,
   rotated = false,
+  onOpenProject,
+  focusNodeId = null,
 }: {
   projectId: number;
+  /* 资产库跨项目定位：切到资产所属项目并聚焦该节点。 */
+  onOpenProject?: (projectId: number, nodeId: number) => void;
+  focusNodeId?: number | null;
   /* 手机横屏（根 App 的旋转状态）：为真时指针坐标要先换算
      （见 boardXY / boardDelta），横屏里拖画布才是横屏方向。 */
   rotated?: boolean;
@@ -6524,6 +6605,22 @@ function Canvas({
     ids: number[];
   } | null>(null);
   const [floatBusy, setFloatBusy] = useState("");
+  /* 第三批升级状态：时间线/资产库/帮助面板、连线显示与流动
+     动画开关、一键整理二次确认、移位撤销、分组改名。 */
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [assetsOpen, setAssetsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [edgesVisible, setEdgesVisible] = useState(true);
+  const [flowAnim, setFlowAnim] = useState(false);
+  const [confirmTidy, setConfirmTidy] = useState(false);
+  const [undoMoves, setUndoMoves] = useState<{
+    label: string;
+    moves: { id: number; x: number; y: number }[];
+  } | null>(null);
+  const [groupRename, setGroupRename] = useState<{
+    id: number;
+    name: string;
+  } | null>(null);
   const [gridMenuOpen, setGridMenuOpen] = useState(false);
   const [boardSize, setBoardSize] = useState({ w: 800, h: 600 });
   /* 体检要看外部四通道配没配好：与节点下拉共用同一查询键缓存，
@@ -6541,6 +6638,12 @@ function Canvas({
     queryKey: ["jj-batch", projectId],
     queryFn: () => api.jjListBatchTasks({ projectId }),
     refetchInterval: 2000,
+  });
+  /* 资产库的项目筛选清单：只在打开资产库时才拉，首屏不预拉。 */
+  const assetProjectsQuery = useQuery({
+    queryKey: ["jj-projects"],
+    queryFn: () => api.jjListProjects({}),
+    enabled: assetsOpen,
   });
   const [expand, setExpand] = useState<{
     kind: "prompt" | "media";
@@ -6735,6 +6838,10 @@ function Canvas({
             fromUpload: false,
           takeCount: 0,
           hasFinalTake: false,
+          timelineOrder: null,
+          groupId: null,
+          favorite: false,
+          tags: [],
           },
         ],
       }));
@@ -6970,10 +7077,11 @@ function Canvas({
         const r = await fetch(url);
         if (!r.ok) continue;
         const blob = await r.blob();
-        if (blob.type !== "image/png" && blob.type !== "image/jpeg") continue;
-        const dataBase64 = await blobToBase64(blob);
-        if (dataBase64.length > 8_000_000) continue;
-        out.push({ dataBase64, mimeType: blob.type });
+        /* webp 基准图转成 jpeg 再内联（imageForInference），
+           不再因格式静默跳过角色包参考图。 */
+        const inline = await imageForInference(blob);
+        if (inline.dataBase64.length > 8_000_000) continue;
+        out.push(inline);
       } catch {
         /* 取不到角色参考图就跳过，锁词仍由服务端注入。 */
       }
@@ -6990,9 +7098,10 @@ function Canvas({
       if (node.kind === "text") return api.jjGenerateText({ nodeId: node.id });
       if (node.kind === "image") {
         /* 外部模型通道：把连着的参考图（图片节点）在客户端内联成
-           base64 随请求带上，服务端才能以像素喂给 edits 接口（服务
-           端读不回 blob 字节，与对话附图同一条路）。取不到的图跳
-           过，服务端会退回纯文生图并在节点上如实标注。 */
+           base64 随请求带上，服务端才能以像素喂给 edits / 魔搭
+           image_url 接口（服务端读不回 blob 字节，与对话附图同一
+           条路；webp 先转 jpeg）。取不到的图跳过；魔搭路径拿不到
+           像素时服务端提交前如实报错，不退回文生图冒充锁脸。 */
         const s = parseSettings(node);
         const refImages: { dataBase64: string; mimeType: string }[] = [];
         if ((s["model"] ?? "") === "外部模型") {
@@ -7010,11 +7119,10 @@ function Canvas({
               const r = await fetch(url);
               if (!r.ok) continue;
               const blob = await r.blob();
-              if (blob.type !== "image/png" && blob.type !== "image/jpeg")
-                continue;
-              const dataBase64 = await blobToBase64(blob);
-              if (dataBase64.length > 8_000_000) continue;
-              refImages.push({ dataBase64, mimeType: blob.type });
+              /* webp 参考图转成 jpeg 再内联，不再静默跳过。 */
+              const inline = await imageForInference(blob);
+              if (inline.dataBase64.length > 8_000_000) continue;
+              refImages.push(inline);
             } catch {
               /* 取不到这张参考图就跳过它，其余照常。 */
             }
@@ -7042,7 +7150,7 @@ function Canvas({
             .filter(
               (n): n is NodeT => !!n && n.kind === "image" && !!n.mediaUrl,
             )
-            .slice(0, 2);
+            .slice(0, 5);
           for (const up of ups) {
             const url = up.mediaUrl;
             if (!url) continue;
@@ -7050,11 +7158,10 @@ function Canvas({
               const r = await fetch(url);
               if (!r.ok) continue;
               const blob = await r.blob();
-              if (blob.type !== "image/png" && blob.type !== "image/jpeg")
-                continue;
-              const dataBase64 = await blobToBase64(blob);
-              if (dataBase64.length > 8_000_000) continue;
-              refImages.push({ dataBase64, mimeType: blob.type });
+              /* webp 参考图转成 jpeg 再内联，不再静默跳过。 */
+              const inline = await imageForInference(blob);
+              if (inline.dataBase64.length > 8_000_000) continue;
+              refImages.push(inline);
             } catch {
               /* 取不到这张参考图就跳过它，其余照常。 */
             }
@@ -7062,7 +7169,7 @@ function Canvas({
         }
         if ((s["model"] ?? "") === "外部模型") {
           const packRefs = await collectPackRefs(node);
-          refImages.unshift(...packRefs.slice(0, Math.max(0, 2 - refImages.length)));
+          refImages.unshift(...packRefs.slice(0, Math.max(0, 5 - refImages.length)));
         }
         return api.jjGenerateVideo({ nodeId: node.id, refImages });
       }
@@ -7272,11 +7379,10 @@ function Canvas({
           const r = await fetch(source.mediaUrl);
           if (r.ok) {
             const blob = await r.blob();
-            if (blob.type === "image/png" || blob.type === "image/jpeg") {
-              const dataBase64 = await blobToBase64(blob);
-              if (dataBase64.length <= 8_000_000)
-                refImages.push({ dataBase64, mimeType: blob.type });
-            }
+            /* webp 原图转成 jpeg 再内联，不再静默跳过。 */
+            const inline = await imageForInference(blob);
+            if (inline.dataBase64.length <= 8_000_000)
+              refImages.push(inline);
           }
         } catch {
           /* 取不到原图就纯文字生成，服务端会在节点上如实标注。 */
@@ -7906,17 +8012,27 @@ function Canvas({
       viewX: v.x,
       viewY: v.y,
     };
-    setSelectedId(null);
-    setSelectedEdgeId(null);
-    setEdgeScissors(null);
-    setCtxMenu(null);
-    setCreateMenu(null);
-    setEdgeCreateMenu(null);
-    pendingConnectRef.current = null;
+    /* 2026-12-31 使用者反馈「点击有时候自动返回」：以前手指一落
+       到画布空白就立刻取消选中、关掉节点编辑面板，想拖动画布
+       看别处也把面板关了，像被自动返回。改为松手时确认是轻点
+       （几乎没移动）才取消选中；拖动平移保持选中与面板。 */
   };
 
   const onBoardPointerUp = (e: React.PointerEvent) => {
     if (e.target !== boardRef.current) return;
+    const g = gestureRef.current;
+    if (
+      g?.type === "pan" &&
+      Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < 6
+    ) {
+      setSelectedId(null);
+      setSelectedEdgeId(null);
+      setEdgeScissors(null);
+      setCtxMenu(null);
+      setCreateMenu(null);
+      setEdgeCreateMenu(null);
+      pendingConnectRef.current = null;
+    }
     if (e.pointerType === "mouse") return;
     const now = Date.now();
     const last = lastTapRef.current;
@@ -8174,6 +8290,348 @@ function Canvas({
     });
   };
 
+  /* ---- 第三批开源借鉴升级的画布接线（2026-12-31） ----
+     时间线/资产库/分组帧/连线分色与上下游高亮/对齐分布整理/
+     快捷键/视口裁剪。只学 ComfyUI、React Flow、Excalidraw、
+     tldraw、OpenDirector 的设计，自研实现，未抄码。 */
+  const groups = data?.groups ?? [];
+  const groupById = new Map(groups.map((g) => [g.id, g]));
+  const collapsedGroupIds = new Set(
+    groups.filter((g) => g.collapsed).map((g) => g.id),
+  );
+  const groupMembers = (gid: number) => nodes.filter((n) => n.groupId === gid);
+  const groupBox = (gid: number) => {
+    const members = groupMembers(gid);
+    if (members.length === 0) return null;
+    const pad = 26;
+    const minX = Math.min(...members.map((n) => n.x)) - pad;
+    const minY = Math.min(...members.map((n) => n.y)) - pad - 34;
+    const maxX = Math.max(...members.map((n) => n.x + n.w)) + pad;
+    const maxY =
+      Math.max(...members.map((n) => n.y + TITLE_H + n.h)) + pad;
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY, members };
+  };
+  /* 折叠分组的连线锚点落在分组框边上，折叠时连线仍可辨识。 */
+  const anchorFor = (n: NodeT, side: "in" | "out") => {
+    if (n.groupId != null && collapsedGroupIds.has(n.groupId)) {
+      const box = groupBox(n.groupId);
+      if (box)
+        return side === "out"
+          ? { x: box.x + box.w, y: box.y + box.h / 2 }
+          : { x: box.x, y: box.y + box.h / 2 };
+    }
+    return side === "out" ? anchorOut(n) : anchorIn(n);
+  };
+  /* 选中节点的全部上游/下游链路（BFS），无关节点淡化。 */
+  const chainSets = (() => {
+    if (selectedId == null)
+      return { up: new Set<number>(), down: new Set<number>() };
+    const up = new Set<number>();
+    const down = new Set<number>();
+    const walk = (
+      start: number,
+      dir: "up" | "down",
+      into: Set<number>,
+    ) => {
+      const queue = [start];
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        if (cur == null) continue;
+        for (const e of edges) {
+          const nextId =
+            dir === "up"
+              ? e.toNodeId === cur
+                ? e.fromNodeId
+                : null
+              : e.fromNodeId === cur
+                ? e.toNodeId
+                : null;
+          if (nextId != null && nextId !== selectedId && !into.has(nextId)) {
+            into.add(nextId);
+            queue.push(nextId);
+          }
+        }
+      }
+    };
+    walk(selectedId, "up", up);
+    walk(selectedId, "down", down);
+    return { up, down };
+  })();
+  const inChain = (id: number) =>
+    selectedId == null ||
+    id === selectedId ||
+    chainSets.up.has(id) ||
+    chainSets.down.has(id);
+
+  const applyMoves = async (
+    label: string,
+    moves: { id: number; x: number; y: number }[],
+    recordUndo = true,
+  ) => {
+    if (moves.length === 0) return;
+    if (recordUndo) {
+      setUndoMoves({
+        label,
+        moves: moves
+          .map((m) => {
+            const n = nodeById.get(m.id);
+            return n ? { id: n.id, x: n.x, y: n.y } : null;
+          })
+          .filter((m): m is { id: number; x: number; y: number } => m != null),
+      });
+    }
+    setLocalNodes((prev) => {
+      const base = prev ?? nodes;
+      const byId = new Map(moves.map((m) => [m.id, m]));
+      return base.map((n) => {
+        const m = byId.get(n.id);
+        return m ? { ...n, x: m.x, y: m.y } : n;
+      });
+    });
+    try {
+      await api.jjMoveNodes({ moves });
+      invalidate();
+    } catch (e) {
+      setNotice(
+        `${label}失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+      setLocalNodes(null);
+      invalidate();
+    }
+  };
+
+  const selNodes = batchSelIds
+    .map((id) => nodeById.get(id))
+    .filter((n): n is NodeT => n != null);
+  const alignSel = (
+    mode: "left" | "centerX" | "right" | "top" | "centerY" | "bottom",
+  ) => {
+    if (selNodes.length < 2) return;
+    const minX = Math.min(...selNodes.map((n) => n.x));
+    const maxX = Math.max(...selNodes.map((n) => n.x + n.w));
+    const minY = Math.min(...selNodes.map((n) => n.y));
+    const maxY = Math.max(...selNodes.map((n) => n.y + TITLE_H + n.h));
+    const moves = selNodes.map((n) => {
+      switch (mode) {
+        case "left":
+          return { id: n.id, x: minX, y: n.y };
+        case "right":
+          return { id: n.id, x: maxX - n.w, y: n.y };
+        case "centerX":
+          return { id: n.id, x: (minX + maxX) / 2 - n.w / 2, y: n.y };
+        case "top":
+          return { id: n.id, x: n.x, y: minY };
+        case "bottom":
+          return { id: n.id, x: n.x, y: maxY - TITLE_H - n.h };
+        case "centerY":
+          return {
+            id: n.id,
+            x: n.x,
+            y: (minY + maxY) / 2 - (TITLE_H + n.h) / 2,
+          };
+      }
+    });
+    void applyMoves("对齐", moves);
+  };
+  const distributeSel = (axis: "x" | "y") => {
+    if (selNodes.length < 3) {
+      setNotice("等距分布至少框选 3 个节点");
+      return;
+    }
+    const sorted = [...selNodes].sort((a, b) =>
+      axis === "x" ? a.x - b.x : a.y - b.y,
+    );
+    const first = sorted[0];
+    const last = sorted[sorted.length - 1];
+    if (!first || !last) return;
+    const span =
+      axis === "x" ? last.x - first.x : last.y - first.y;
+    const step = span / (sorted.length - 1);
+    const moves = sorted.map((n, i) =>
+      axis === "x"
+        ? { id: n.id, x: first.x + step * i, y: n.y }
+        : { id: n.id, x: n.x, y: first.y + step * i },
+    );
+    void applyMoves(axis === "x" ? "横向等距分布" : "纵向等距分布", moves);
+  };
+  /* 一键整理：按类型分列、列内按分镜顺序排布。二次确认后执行，
+     可撤销。只动位置，不动内容与连线。 */
+  const tidyCanvas = () => {
+    const order: Kind[] = ["text", "image", "audio", "video", "stage3d"];
+    const storyIndex = new Map(
+      storyboardRows(nodes, edges).map((r, i) => [r.node.id, i]),
+    );
+    const moves: { id: number; x: number; y: number }[] = [];
+    let colX = 60;
+    for (const kind of order) {
+      const col = nodes
+        .filter((n) => n.kind === kind)
+        .sort(
+          (a, b) =>
+            (storyIndex.get(a.id) ?? a.id) - (storyIndex.get(b.id) ?? b.id),
+        );
+      if (col.length === 0) continue;
+      let y = 60;
+      let colW = 0;
+      for (const n of col) {
+        moves.push({ id: n.id, x: colX, y });
+        y += TITLE_H + n.h + 60;
+        colW = Math.max(colW, n.w);
+      }
+      colX += colW + 120;
+    }
+    setConfirmTidy(false);
+    void applyMoves("一键整理", moves).then(() => fitView());
+  };
+  const createGroupFromSel = async () => {
+    if (selNodes.length === 0) {
+      setNotice("先框选要分组的节点（左下角「框选」或 Shift 拖动），再建分组");
+      return;
+    }
+    try {
+      await api.jjCreateGroup({
+        projectId,
+        name: `分组 ${groups.length + 1}`,
+        color: "#5ea9b8",
+        nodeIds: selNodes.map((n) => n.id),
+      });
+      setBatchSelIds([]);
+      invalidate();
+      setNotice(`已把 ${selNodes.length} 个节点建成一个分组，拖分组标题可整组移动`);
+    } catch (e) {
+      setNotice(`建分组失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  const dissolveGroupOfSelected = async () => {
+    const gid = selectedNode?.groupId ?? selNodes[0]?.groupId ?? null;
+    if (gid == null) {
+      setNotice("选中节点不在任何分组里");
+      return;
+    }
+    try {
+      await api.jjDeleteGroup({ id: gid });
+      invalidate();
+      setNotice("分组已解散，组内节点原样保留");
+    } catch (e) {
+      setNotice(`解散分组失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  /* 整组拖动：拖分组标题栏，成员跟随，松手批量保存位置。 */
+  const startGroupDrag = (e: React.PointerEvent, gid: number) => {
+    e.stopPropagation();
+    const members = groupMembers(gid);
+    if (members.length === 0) return;
+    const start = toWorld(e.clientX, e.clientY);
+    const origin = members.map((n) => ({ id: n.id, x: n.x, y: n.y }));
+    let lastMoves = origin;
+    const onMove = (ev: PointerEvent) => {
+      const w = toWorld(ev.clientX, ev.clientY);
+      const dx = w.x - start.x;
+      const dy = w.y - start.y;
+      lastMoves = origin.map((o) => ({ id: o.id, x: o.x + dx, y: o.y + dy }));
+      const byId = new Map(lastMoves.map((m) => [m.id, m]));
+      setLocalNodes((prev) =>
+        (prev ?? nodes).map((n) => {
+          const m = byId.get(n.id);
+          return m ? { ...n, x: m.x, y: m.y } : n;
+        }),
+      );
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const moved = lastMoves.some((m, i) => {
+        const o = origin[i];
+        return o != null && (Math.abs(m.x - o.x) > 1 || Math.abs(m.y - o.y) > 1);
+      });
+      if (moved) {
+        setUndoMoves({ label: "整组拖动", moves: origin });
+        void api
+          .jjMoveNodes({ moves: lastMoves })
+          .then(invalidate)
+          .catch((err: unknown) =>
+            setNotice(
+              `整组拖动保存失败：${err instanceof Error ? err.message : String(err)}`,
+            ),
+          );
+      } else {
+        setLocalNodes(null);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  /* 资产库跨项目定位落地：数据到齐后聚焦目标节点（只跳一次）。 */
+  const focusedRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (focusNodeId == null || focusedRef.current === focusNodeId) return;
+    const n = nodes.find((x) => x.id === focusNodeId);
+    if (!n) return;
+    focusedRef.current = focusNodeId;
+    jumpToNode(n);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusNodeId, data]);
+
+  /* 快捷键全集（输入框内不触发，Ctrl+K 除外由原有监听处理）。 */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      const typing = !!(
+        t && t.closest("input, textarea, select, [contenteditable]")
+      );
+      if ((e.ctrlKey || e.metaKey) && (e.key === "g" || e.key === "G")) {
+        if (typing) return;
+        e.preventDefault();
+        if (e.shiftKey) void dissolveGroupOfSelected();
+        else void createGroupFromSel();
+        return;
+      }
+      if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "?") {
+        e.preventDefault();
+        setHelpOpen((v) => !v);
+      } else if (e.key === "f" || e.key === "F") {
+        fitView();
+      } else if (e.key === "1") {
+        setTimelineOpen(false);
+        setAssetsOpen(false);
+      } else if (e.key === "2") {
+        setTimelineOpen((v) => !v);
+      } else if (e.key === "3") {
+        setAssetsOpen((v) => !v);
+      } else if (e.key === "Escape") {
+        if (helpOpen) setHelpOpen(false);
+        else if (assetsOpen) setAssetsOpen(false);
+        else if (timelineOpen) setTimelineOpen(false);
+        else if (toolPanel) setToolPanel(null);
+        else {
+          setSelectedId(null);
+          setSelectedEdgeId(null);
+          setBatchSelIds([]);
+        }
+      } else if (
+        selectedNode &&
+        ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 50 : 5;
+        const dx =
+          e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy =
+          e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        void applyMoves(
+          "微移节点",
+          [{ id: selectedNode.id, x: selectedNode.x + dx, y: selectedNode.y + dy }],
+          false,
+        );
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedNode, selNodes, helpOpen, assetsOpen, timelineOpen, toolPanel, nodes, edges]);
+
   const paletteActions: PaletteAction[] = [
     ...CREATE_KINDS.map((kind) => ({
       label: `新建${KIND_LABEL[kind]}节点`,
@@ -8209,6 +8667,26 @@ function Canvas({
       label: minimapOpen ? "收起小地图" : "打开小地图",
       hint: "画布角落的节点分布与视口框",
       run: () => setMinimapOpen((v) => !v),
+    },
+    {
+      label: "打开时间线",
+      hint: "画面/配音/文本三轨，可调整分镜顺序（快捷键 2）",
+      run: () => setTimelineOpen(true),
+    },
+    {
+      label: "打开资产库",
+      hint: "跨项目检索、收藏、打标签、复用资产（快捷键 3）",
+      run: () => setAssetsOpen(true),
+    },
+    {
+      label: "快捷键与开源学习",
+      hint: "快捷键全集与借鉴的开源项目说明（快捷键 ?）",
+      run: () => setHelpOpen(true),
+    },
+    {
+      label: edgesVisible ? "隐藏连线" : "显示连线",
+      hint: "连线按来源类型分色，图例在画布下方",
+      run: () => setEdgesVisible((v) => !v),
     },
     {
       label: "重置视图",
@@ -8692,10 +9170,161 @@ function Canvas({
         >
           框选
         </button>
+        <button
+          type="button"
+          aria-label={timelineOpen ? "关闭时间线分镜轨道（快捷键 2）" : "打开时间线分镜轨道：画面配音文本三轨，可调整顺序（快捷键 2）"}
+          aria-pressed={timelineOpen}
+          onClick={() => setTimelineOpen((v) => !v)}
+          className={`rounded-[var(--radius)] border px-3 py-2 text-xs font-medium shadow ${
+            timelineOpen
+              ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-text)]"
+              : "border-[var(--border)] bg-[var(--surface)]/95 text-[var(--text)]"
+          }`}
+        >
+          时间线
+        </button>
+        <button
+          type="button"
+          aria-label="打开资产库：跨项目检索收藏打标签复用资产（快捷键 3）"
+          onClick={() => setAssetsOpen(true)}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          资产库
+        </button>
+        <button
+          type="button"
+          aria-label={edgesVisible ? "隐藏连线" : "显示连线（按来源类型分色）"}
+          aria-pressed={edgesVisible}
+          onClick={() => setEdgesVisible((v) => !v)}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          {edgesVisible ? "连线开" : "连线关"}
+        </button>
+        <button
+          type="button"
+          aria-label="打开快捷键帮助与开源学习说明（快捷键问号）"
+          onClick={() => setHelpOpen(true)}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          ? 帮助
+        </button>
       </div>
+      {/* 连线图例 + 选中节点上下游计数 + 选中连线信息 */}
+      {edgesVisible ? (
+        <div className="pointer-events-none absolute bottom-16 right-3 z-30 hidden flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/90 px-2.5 py-1.5 text-[10px] text-[var(--dim)] sm:flex">
+          {(Object.keys(KIND_LABEL) as Kind[]).map((k) => (
+            <span key={k} className="flex items-center gap-1">
+              <span
+                className="inline-block h-0.5 w-4 rounded"
+                style={{ background: KIND_DOT[k] }}
+                aria-hidden="true"
+              />
+              {KIND_LABEL[k]}连线
+            </span>
+          ))}
+          <button
+            type="button"
+            aria-label={flowAnim ? "关闭连线流动动画" : "打开连线流动动画（节点多时自动降级关闭）"}
+            aria-pressed={flowAnim}
+            onClick={() => setFlowAnim((v) => !v)}
+            className="pointer-events-auto rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--text)]"
+          >
+            流动{flowAnim ? "开" : "关"}
+          </button>
+        </div>
+      ) : null}
+      {selectedNode ? (
+        <p
+          role="status"
+          className="absolute bottom-16 left-1/2 z-30 w-max max-w-[92vw] -translate-x-1/2 truncate rounded-full border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-1.5 text-[11px] text-[var(--text)] shadow"
+        >
+          {nodeLabel(selectedNode)}：上游 {chainSets.up.size} 个 · 下游{" "}
+          {chainSets.down.size} 个（无关节点已淡化）
+        </p>
+      ) : selectedEdge ? (
+        <p
+          role="status"
+          className="absolute bottom-16 left-1/2 z-30 w-max max-w-[92vw] -translate-x-1/2 truncate rounded-full border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-1.5 text-[11px] text-[var(--text)] shadow"
+        >
+          连线：
+          {(() => {
+            const f = nodeById.get(selectedEdge.fromNodeId);
+            const t = nodeById.get(selectedEdge.toNodeId);
+            return f && t
+              ? `${nodeLabel(f)}（${KIND_LABEL[f.kind]}）→ ${nodeLabel(t)}（${KIND_LABEL[t.kind]}）`
+              : "来源或目标节点已不存在";
+          })()}
+        </p>
+      ) : null}
       {batchSelIds.length > 0 ? (
-        <div className="absolute bottom-16 left-3 z-40 flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)] shadow-xl">
+        <div className="absolute bottom-28 left-3 z-40 flex max-w-[calc(100vw-24px)] flex-wrap items-center gap-1.5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)] shadow-xl">
           <span>已框选 {batchSelIds.length} 个节点</span>
+          {(
+            [
+              ["left", "左对齐"],
+              ["centerX", "水平居中"],
+              ["right", "右对齐"],
+              ["top", "顶对齐"],
+              ["centerY", "垂直居中"],
+              ["bottom", "底对齐"],
+            ] as const
+          ).map(([mode, text]) => (
+            <button
+              key={mode}
+              type="button"
+              aria-label={`把框选节点${text}`}
+              disabled={selNodes.length < 2}
+              onClick={() => alignSel(mode)}
+              className="rounded border border-[var(--border)] px-2 py-1.5 disabled:opacity-30"
+            >
+              {text}
+            </button>
+          ))}
+          <button
+            type="button"
+            aria-label="把框选节点横向等距分布（至少 3 个）"
+            disabled={selNodes.length < 3}
+            onClick={() => distributeSel("x")}
+            className="rounded border border-[var(--border)] px-2 py-1.5 disabled:opacity-30"
+          >
+            横向等距
+          </button>
+          <button
+            type="button"
+            aria-label="把框选节点纵向等距分布（至少 3 个）"
+            disabled={selNodes.length < 3}
+            onClick={() => distributeSel("y")}
+            className="rounded border border-[var(--border)] px-2 py-1.5 disabled:opacity-30"
+          >
+            纵向等距
+          </button>
+          <button
+            type="button"
+            aria-label="把框选节点建成一个分组（快捷键 Ctrl 或 Cmd 加 G）"
+            onClick={() => void createGroupFromSel()}
+            className="rounded border border-[var(--border)] px-2 py-1.5"
+          >
+            建分组
+          </button>
+          {confirmTidy ? (
+            <button
+              type="button"
+              aria-label="确认一键整理：全部节点按类型分列重排，可撤销"
+              onClick={tidyCanvas}
+              className="rounded bg-[var(--accent)] px-2 py-1.5 font-semibold text-[var(--accent-text)]"
+            >
+              确认整理全部节点？
+            </button>
+          ) : (
+            <button
+              type="button"
+              aria-label="一键整理画布：全部节点按类型分列、按分镜顺序排布"
+              onClick={() => setConfirmTidy(true)}
+              className="rounded border border-[var(--border)] px-2 py-1.5"
+            >
+              一键整理
+            </button>
+          )}
           <button
             type="button"
             aria-label="把框选的节点预估并加入批量队列"
@@ -8714,6 +9343,50 @@ function Canvas({
           </button>
         </div>
       ) : null}
+      {undoMoves ? (
+        <button
+          type="button"
+          aria-label={`撤销${undoMoves.label}，把节点移回原位`}
+          onClick={() => {
+            const u = undoMoves;
+            setUndoMoves(null);
+            void applyMoves(`撤销${u.label}`, u.moves, false);
+          }}
+          className="absolute bottom-28 right-3 z-40 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--text)] shadow-xl"
+        >
+          ↩ 撤销{undoMoves.label}
+        </button>
+      ) : null}
+      <Suspense fallback={null}>
+        <BatchProgressBar
+          tasks={batchTasksQuery.data?.tasks ?? []}
+          onOpen={() => setToolPanel("queue")}
+          onRetryFailed={() =>
+            void api
+              .jjRetryFailedBatch({ projectId })
+              .then(() => batchTasksQuery.refetch())
+              .catch((e: unknown) =>
+                setNotice(
+                  `重试失败：${e instanceof Error ? e.message : String(e)}`,
+                ),
+              )
+          }
+          onCancelQueued={() =>
+            void api
+              .jjCancelBatchTasks({ projectId })
+              .then(() => batchTasksQuery.refetch())
+              .catch((e: unknown) =>
+                setNotice(
+                  `取消排队失败：${e instanceof Error ? e.message : String(e)}`,
+                ),
+              )
+          }
+          onJumpNode={(nodeId) => {
+            const n = nodeById.get(nodeId);
+            if (n) jumpToNode(n);
+          }}
+        />
+      </Suspense>
       {marqueeRect ? (
         <div
           aria-hidden="true"
@@ -8924,6 +9597,64 @@ function Canvas({
         />
       ) : null}
 
+      {timelineOpen ? (
+        <Suspense
+          fallback={
+            <p className="absolute bottom-3 left-1/2 z-40 -translate-x-1/2 rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--dim)]">
+              加载时间线…
+            </p>
+          }
+        >
+          <TimelinePanel
+            nodes={storyRows.map((r) => r.node)}
+            selectedId={selectedId}
+            onPick={(id) => {
+              const n = nodeById.get(id);
+              if (n) jumpToNode(n);
+            }}
+            onReorder={(ids) => {
+              void api
+                .jjSetTimelineOrder({ projectId, orderedIds: ids })
+                .then(invalidate)
+                .catch((e: unknown) =>
+                  setNotice(
+                    `保存时间线顺序失败：${e instanceof Error ? e.message : String(e)}`,
+                  ),
+                );
+            }}
+            onClose={() => setTimelineOpen(false)}
+          />
+        </Suspense>
+      ) : null}
+      {assetsOpen ? (
+        <Suspense fallback={null}>
+          <AssetLibraryPanel
+            currentProjectId={projectId}
+            projects={assetProjectsQuery.data?.projects ?? (data ? [{ id: projectId, name: data.project.name }] : [])}
+            onLocate={(pid, nodeId) => {
+              setAssetsOpen(false);
+              if (pid === projectId) {
+                const n = nodeById.get(nodeId);
+                if (n) jumpToNode(n);
+              } else if (onOpenProject) {
+                onOpenProject(pid, nodeId);
+              }
+            }}
+            onReused={(nodeId) => {
+              invalidate();
+              setNotice("资产已复用到当前项目（画布右侧），原资产未改动");
+              void nodeId;
+            }}
+            onClose={() => setAssetsOpen(false)}
+          />
+        </Suspense>
+      ) : null}
+      {helpOpen ? (
+        <Suspense fallback={null}>
+          <HelpPanel onClose={() => setHelpOpen(false)} />
+        </Suspense>
+      ) : null}
+
       {/* board */}
       <div
         ref={boardRef}
@@ -8989,11 +9720,11 @@ function Canvas({
           }}
           aria-hidden
         >
-            {edges.map((edge) => {
+            {edgesVisible && edges.map((edge) => {
               const from = nodeById.get(edge.fromNodeId);
               const to = nodeById.get(edge.toNodeId);
               if (!from || !to) return null;
-              const d = edgePath(anchorOut(from), anchorIn(to));
+              const d = edgePath(anchorFor(from, "out"), anchorFor(to, "in"));
               const active = edge.id === selectedEdgeId;
               /* Depth of field only while a line is being pulled
                * (owner 2026-11-17): the lines already touching the
@@ -9013,7 +9744,7 @@ function Canvas({
                     stroke="transparent"
                     strokeWidth={14}
                     style={{ pointerEvents: "stroke", cursor: "pointer" }}
-                    aria-label={`连线，单击变红选中并出现剪刀，点剪刀删除；双击直接删除这条线`}
+                    aria-label={`连线：${nodeLabel(from)}（${KIND_LABEL[from.kind]}）到 ${nodeLabel(to)}（${KIND_LABEL[to.kind]}），单击选中并出现剪刀，点剪刀删除；双击直接删除这条线`}
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       /* Second press on the same line within 350ms =
@@ -9070,17 +9801,41 @@ function Canvas({
                   <path
                     d={d}
                     fill="none"
-                    stroke={active ? "#ef4444" : "#ffffff"}
-                    strokeWidth={active ? 2.4 : 1.6}
+                    stroke={active ? "#ef4444" : KIND_DOT[from.kind]}
+                    strokeWidth={active ? 2.6 : 1.8}
                     opacity={
                       active || touchesFocus
                         ? 1
                         : anyFocus
                           ? 0.18
-                          : 0.85
+                          : selectedId != null &&
+                              !(
+                                inChain(edge.fromNodeId) &&
+                                inChain(edge.toNodeId)
+                              )
+                            ? 0.12
+                            : 0.9
                     }
                     style={{ pointerEvents: "none" }}
-                  />
+                  >
+                    <title>
+                      {`${nodeLabel(from)}（${KIND_LABEL[from.kind]}）→ ${nodeLabel(to)}（${KIND_LABEL[to.kind]}）`}
+                    </title>
+                  </path>
+                  {/* 流动光效：默认关；节点/连线多时自动降级不渲染，
+                      系统开了减少动态效果时 CSS 也会停掉动画。 */}
+                  {flowAnim && edges.length <= 80 && nodes.length <= 120 ? (
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke={KIND_DOT[from.kind]}
+                      strokeWidth={2.6}
+                      pathLength={100}
+                      className="edge-pulse"
+                      opacity={0.85}
+                      style={{ pointerEvents: "none", color: KIND_DOT[from.kind] }}
+                    />
+                  ) : null}
                 </g>
               );
             })}
@@ -9162,12 +9917,195 @@ function Canvas({
               })()
             : null}
 
-          {nodes.map((node) => (
+          {/* 节点分组/帧（借鉴 ComfyUI 分组、tldraw 帧设计）：
+              框住成员节点，标题栏可拖整组、改名、改色、折叠、
+              解散；折叠后成员隐藏、连线锚到框边仍可辨识。 */}
+          {groups.map((g) => {
+            const box = groupBox(g.id);
+            if (!box) return null;
+            const colors = ["#5ea9b8", "#b06a86", "#d9a441", "#7fb069", "#8b7fd4", "#94a3b8"];
+            return (
+              <div
+                key={`group-${g.id}`}
+                aria-label={`分组 ${g.name}，共 ${box.members.length} 个节点${g.collapsed ? "，已折叠" : ""}`}
+                className="absolute rounded-2xl border-2 border-dashed"
+                style={{
+                  left: box.x,
+                  top: box.y,
+                  width: box.w,
+                  height: g.collapsed ? 64 : box.h,
+                  borderColor: g.color,
+                  background: `${g.color}14`,
+                  zIndex: 0,
+                }}
+              >
+                <div
+                  className="flex cursor-move items-center gap-1.5 px-2.5 py-1.5"
+                  onPointerDown={(e) => startGroupDrag(e, g.id)}
+                  title="按住拖动整组"
+                >
+                  {groupRename?.id === g.id ? (
+                    <input
+                      {...FIELDS.jjUpdateGroup.name}
+                      aria-label={`分组 ${g.name} 的新名字`}
+                      value={groupRename.name}
+                      autoFocus
+                      onChange={(e) =>
+                        setGroupRename({ id: g.id, name: e.target.value })
+                      }
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onBlur={() => {
+                        const name = groupRename.name.trim();
+                        setGroupRename(null);
+                        if (name && name !== g.name)
+                          void api
+                            .jjUpdateGroup({ id: g.id, name })
+                            .then(invalidate)
+                            .catch((err: unknown) =>
+                              setNotice(
+                                `分组改名失败：${err instanceof Error ? err.message : String(err)}`,
+                              ),
+                            );
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter")
+                          (e.target as HTMLInputElement).blur();
+                      }}
+                      className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm text-[var(--text)] outline-none"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`分组 ${g.name}，点一下改名，按住标题栏拖动整组`}
+                      onClick={() => setGroupRename({ id: g.id, name: g.name })}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="min-w-0 flex-1 truncate text-left text-sm font-semibold"
+                      style={{ color: g.color }}
+                    >
+                      {g.name}（{box.members.length}）
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`给分组 ${g.name} 换一个颜色`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      const next =
+                        colors[(colors.indexOf(g.color) + 1) % colors.length] ??
+                        colors[0];
+                      void api
+                        .jjUpdateGroup({ id: g.id, color: next })
+                        .then(invalidate)
+                        .catch((err: unknown) =>
+                          setNotice(
+                            `分组改色失败：${err instanceof Error ? err.message : String(err)}`,
+                          ),
+                        );
+                    }}
+                    className="shrink-0 rounded-full border border-[var(--border)] px-2 py-1 text-xs text-[var(--text)]"
+                    style={{ background: `${g.color}33` }}
+                  >
+                    改色
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={
+                      g.collapsed
+                        ? `展开分组 ${g.name}`
+                        : `折叠分组 ${g.name}（成员隐藏，连线仍显示到分组框）`
+                    }
+                    aria-expanded={!g.collapsed}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() =>
+                      void api
+                        .jjUpdateGroup({ id: g.id, collapsed: !g.collapsed })
+                        .then(invalidate)
+                        .catch((err: unknown) =>
+                          setNotice(
+                            `分组折叠失败：${err instanceof Error ? err.message : String(err)}`,
+                          ),
+                        )
+                    }
+                    className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
+                  >
+                    {g.collapsed ? "展开" : "折叠"}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`解散分组 ${g.name}（组内节点原样保留）`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() =>
+                      void api
+                        .jjDeleteGroup({ id: g.id })
+                        .then(() => {
+                          invalidate();
+                          setNotice("分组已解散，组内节点原样保留");
+                        })
+                        .catch((err: unknown) =>
+                          setNotice(
+                            `解散分组失败：${err instanceof Error ? err.message : String(err)}`,
+                          ),
+                        )
+                    }
+                    className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
+                  >
+                    解散
+                  </button>
+                </div>
+                {g.collapsed ? (
+                  <p className="px-2.5 text-xs text-[var(--dim)]">
+                    已折叠 {box.members.length} 个节点，点「展开」恢复
+                  </p>
+                ) : null}
+              </div>
+            );
+          })}
+
+          {nodes.map((node) => {
+            /* 折叠分组的成员不渲染（连线锚到分组框边）。 */
+            if (node.groupId != null && collapsedGroupIds.has(node.groupId))
+              return null;
+            /* 视口裁剪（性能）：离视口很远的未选中节点只渲染
+               轻量占位，不挂媒体与编辑面板；平移靠近自动恢复，
+               滚出视口的视频随卸载暂停。 */
+            const margin = 700;
+            const vx1 = (0 - view.x) / view.k - margin;
+            const vy1 = (0 - view.y) / view.k - margin;
+            const vx2 = (boardSize.w - view.x) / view.k + margin;
+            const vy2 = (boardSize.h - view.y) / view.k + margin;
+            const nearViewport =
+              node.x + node.w >= vx1 &&
+              node.x <= vx2 &&
+              node.y + TITLE_H + node.h >= vy1 &&
+              node.y <= vy2;
+            if (!nearViewport && selectedId !== node.id) {
+              return (
+                <div
+                  key={node.id}
+                  aria-hidden="true"
+                  className="absolute rounded-[var(--radius)] border border-[var(--border)]/50 bg-[var(--surface)]/60"
+                  style={{
+                    left: node.x,
+                    top: node.y,
+                    width: node.w,
+                    height: TITLE_H + node.h,
+                  }}
+                >
+                  <p className="truncate px-2 py-1.5 text-xs text-[var(--dim)]">
+                    {nodeLabel(node)}
+                  </p>
+                </div>
+              );
+            }
+            const dimmed =
+              nodeFocusDimmed(node) ||
+              (selectedId != null && !inChain(node.id));
+            return (
             <div
               key={node.id}
               onClick={(e) => handleNodeClickConnect(node, e)}
               style={{
-                opacity: nodeFocusDimmed(node) ? 0.4 : undefined,
+                opacity: dimmed ? 0.35 : undefined,
                 filter: nodeFocusDimmed(node)
                   ? "blur(1px) brightness(0.85)"
                   : undefined,
@@ -9289,7 +10227,8 @@ function Canvas({
                 }}
               />
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -10009,7 +10948,28 @@ function ChatResizeHandle({
 
 function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
+  /* 面板开关记 localStorage（2026-12-31 对话体验优化）：首次
+     默认收起，下次进来保持上次状态。 */
+  const [open, setOpenState] = useState<boolean>(() =>
+    readChatPref("jiuwei.canvasChatOpen", false),
+  );
+  const setOpen = (next: boolean | ((v: boolean) => boolean)) => {
+    setOpenState((v) => {
+      const value = typeof next === "function" ? next(v) : next;
+      writeChatPref("jiuwei.canvasChatOpen", value);
+      return value;
+    });
+  };
+  const [skillListOpen, setSkillListOpenState] = useState<boolean>(() =>
+    readChatPref("jiuwei.skillListOpen.canvas", false),
+  );
+  const setSkillListOpen = (value: boolean) => {
+    writeChatPref("jiuwei.skillListOpen.canvas", value);
+    setSkillListOpenState(value);
+  };
+  const [quickPicked, setQuickPicked] = useState<string>(() =>
+    readChatPref("jiuwei.quickAction.canvas", ""),
+  );
   const [draft, setDraft] = useState("");
   /* 对话模型：画布 Muse = 空间内置的对话回复，直接在调用里回答；
    * 自己的 Muse = 由部署方的助手异步回填；外部模型 = 使用者自己
@@ -10019,19 +10979,24 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
   const [chatModel, setChatModel] = useState<string>("canvas");
   /* 外部通道在下拉里逐个显示勾选清单里的模型名（见 useExtModelChoices）。 */
   const extChoices = useExtModelChoices();
-  /* 九尾空间指令库 · 本轮技能勾选：null = 还没手动改过，跟随默认
-   * （2026-11-24 使用者拍板：默认全不勾，需要哪条再勾哪条）；语音
-   * 消息与电话路径在闭包里发送，用 ref 镜像一份保证读到最新勾选。
+  /* 九尾空间指令库 · 本轮技能选择：null = 还没手动改过，跟随默认
+   * （2026-11-24 使用者拍板：默认全不选，需要哪条再点哪条）；语音
+   * 消息与电话路径在闭包里发送，用 ref 镜像一份保证读到最新选择。
    * 发送时 skillIds 恒为数组（空数组 = 本轮不用任何技能），不能省
-   * 略——服务端省略 skillIds 时按「全部启用中」处理。 */
-  const [skillSel, setSkillSelState] = useState<number[] | null>(null);
-  const skillSelRef = useRef<number[] | null>(null);
+   * 略——服务端省略 skillIds 时按「全部启用中」处理。上次选的记
+   * localStorage，下次进来保持（2026-12-31）。 */
+  const [skillSel, setSkillSelState] = useState<number[] | null>(() =>
+    readChatPref<number[] | null>("jiuwei.skillSel.canvas", null),
+  );
+  const skillSelRef = useRef<number[] | null>(skillSel);
   const setSkillSel = (ids: number[]) => {
     skillSelRef.current = ids;
     setSkillSelState(ids);
+    writeChatPref("jiuwei.skillSel.canvas", ids);
   };
-  /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：勾选框和 @ 补全
-     只用名字。缓存键与管理页的全文版分开，避免空正文串进编辑表单。 */
+  /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：技能列表和
+     @ 补全只用名字。缓存键与管理页的全文版分开，避免空正文串进
+     编辑表单。 */
   const skillsQ = useQuery({
     queryKey: ["jj-skills", "lite"],
     queryFn: () => api.jjListSkills({}),
@@ -10195,6 +11160,22 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
               .slice(0, 2)
               .map((a) => a.inline as { dataBase64: string; mimeType: string })
           : [],
+    });
+  };
+  /* 快捷功能芯片（2026-12-31，与首页同一套）：点选填指令进
+     输入框，不自动发送、不花额度。 */
+  const pickQuick = (action: QuickAction) => {
+    setQuickPicked(action.id);
+    writeChatPref("jiuwei.quickAction.canvas", action.id);
+    setDraft((prev) =>
+      prev.trim() ? `${action.template}${prev.trim()}` : action.template,
+    );
+    requestAnimationFrame(() => {
+      const el = chatInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
     });
   };
   const uploadFiles = async (files: File[]) => {
@@ -10541,6 +11522,8 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
               loading={skillsQ.isPending}
               selected={skillSel}
               onChange={setSkillSel}
+              open={skillListOpen}
+              onOpenChange={setSkillListOpen}
             />
           </div>
           <p className="border-b border-[var(--border)] px-4 py-1.5 text-xs leading-4 text-[var(--dim)]">
@@ -10556,23 +11539,9 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
             ) : (
               <div className="flex flex-col gap-3">
                 {messages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={m.role === "user" ? "text-right" : "text-left"}
-                  >
-                    <span
-                      className={`inline-block max-w-[85%] rounded-[var(--radius)] px-3 py-2 text-left text-sm leading-6 ${
-                        m.role === "user"
-                          ? "bg-[var(--accent)] text-[var(--accent-text)]"
-                          : "bg-[var(--surface-alt)] text-[var(--text)]"
-                      }`}
-                    >
-                      {m.text ? (
-                        <span className="whitespace-pre-wrap">{m.text}</span>
-                      ) : null}
-                      <JjChatAttView atts={m.atts} />
-                    </span>
-                  </div>
+                  <ChatMessageView key={m.id} role={m.role} text={m.text}>
+                    <JjChatAttView atts={m.atts} />
+                  </ChatMessageView>
                 ))}
                 {send.isPending ? (
                   <p className="text-xs text-[var(--dim)]">Muse 正在回复…</p>
@@ -10660,6 +11629,11 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
             >
               📞 电话
             </button>
+          </div>
+          {/* 快捷功能芯片（2026-12-31，与首页同一套）：点选填
+              指令，不自动发送。 */}
+          <div className="px-3 pt-2">
+            <QuickActionChips pickedId={quickPicked} onPick={pickQuick} />
           </div>
           <ChatResizeHandle
             edge="top"
@@ -10971,29 +11945,33 @@ function useSkillMention(opts: {
   return { menu, sync, onKeyDown, close: () => setMention(null) };
 }
 
-/* 九尾空间指令库 · 本轮技能勾选（2026-11-24）：只列启用中的技能，
-   默认全不勾（使用者拍板：需要哪条再勾哪条），勾上才在本轮生效；
-   停用的技能不出现在这里。首页对话区与画布对话面板共用。
-   selected=null 表示还没手动改过，跟随默认（空）。
-   显隐开关（2026-11-24 使用者要求）：技能区带一个「显示技能 /
-   隐藏技能」按钮，打开显示勾选列表、关闭整排收起只留按钮行，
-   腾地方给消息区；收起不清空已勾选，按钮行上仍标注已选条数。 */
+  /* 九尾空间指令库 · 本轮技能选择（2026-11-24 新增，2026-12-31
+   对话体验优化改版）：只列启用中的技能，默认全不选、需要哪条
+   点哪条，选中才在本轮生效；停用的技能不出现在这里。首页对话
+   区与画布对话面板共用，开关与选择由父组件持有并记 localStorage
+   （下次进来保持上次状态）。selected=null 表示还没手动改过，
+   跟随默认（空）。入口是一个「@技能」按钮，默认收起只留一行，
+   点开是紧凑的点选列表（名字 + 一句话说明），不再整排勾选框
+   刷屏；收起不清空已选，按钮上标注已选条数。 */
 function SkillPicker({
   skills,
   loading,
   selected,
   onChange,
+  open,
+  onOpenChange,
   compact = false,
 }: {
   skills: SkillItem[] | undefined;
   loading: boolean;
   selected: number[] | null;
   onChange: (ids: number[]) => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   /* 紧凑版（2026-11-24 首页布局调整）：字号与间距收小一档，
      只首页对话区用，画布对话面板保持原样。 */
   compact?: boolean;
 }) {
-  const [open, setOpen] = useState(true);
   if (loading) return null;
   const enabledSkills = (skills ?? []).filter((s) => s.enabled);
   if (enabledSkills.length === 0) {
@@ -11005,11 +11983,13 @@ function SkillPicker({
             : "text-xs leading-5 text-[var(--dim)]"
         }
       >
-        还没有启用的技能指令——去「九尾空间」存一条并启用，回到对话勾上它就会按它来。
+        还没有启用的技能指令——去「九尾空间」存一条并启用，回到对话选上它就会按它来。
       </p>
     );
   }
-  const effective = selected ?? [];
+  /* 已选里混着已停用/已删技能时不计数、不显示，点选时顺带清掉。 */
+  const enabledIds = new Set(enabledSkills.map((s) => s.id));
+  const effective = (selected ?? []).filter((id) => enabledIds.has(id));
   return (
     <div className={compact ? "flex flex-col gap-1" : "flex flex-col gap-1.5"}>
       <div className="flex items-center gap-2">
@@ -11036,52 +12016,69 @@ function SkillPicker({
         <button
           type="button"
           aria-expanded={open}
-          aria-label={open ? "隐藏技能" : "显示技能"}
-          onClick={() => setOpen((v) => !v)}
+          aria-label={open ? "收起技能列表" : "打开技能列表（@技能）"}
+          onClick={() => onOpenChange(!open)}
           className={
             compact
-              ? "ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[11px] text-[var(--text)]"
-              : "ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 text-xs text-[var(--text)]"
+              ? "ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 py-0.5 text-[11px] text-[var(--text)]"
+              : "ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 py-0.5 text-xs text-[var(--text)]"
           }
         >
-          {open ? "隐藏技能" : "显示技能"}
+          @技能
+          {effective.length > 0 ? <span>· 已选 {effective.length}</span> : null}
           <span aria-hidden="true">{open ? "▾" : "▸"}</span>
         </button>
       </div>
       {open ? (
         <div
-          className={
-            compact
-              ? "flex flex-wrap items-center gap-x-2 gap-y-1"
-              : "flex flex-wrap items-center gap-x-3 gap-y-1.5"
-          }
+          role="group"
+          aria-label="可选择的技能：点选即选中本轮技能，再点取消"
+          className="grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto overscroll-contain pr-0.5 sm:grid-cols-2"
         >
           {enabledSkills.map((s) => {
             const on = effective.includes(s.id);
             return (
-              <label
+              <button
                 key={s.id}
-                className={
-                  compact
-                    ? "flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text)]"
-                    : "flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text)]"
+                type="button"
+                aria-pressed={on}
+                aria-label={`本轮使用技能 ${s.name}`}
+                onClick={() =>
+                  onChange(
+                    on
+                      ? effective.filter((x) => x !== s.id)
+                      : [...effective, s.id],
+                  )
                 }
+                className={`rounded-[var(--radius)] border px-2.5 py-1.5 text-left ${
+                  on
+                    ? "border-[var(--accent)] bg-[var(--surface-alt)]"
+                    : "border-[var(--border)] bg-[var(--bg)]"
+                }`}
               >
-                <input
-                  type="checkbox"
-                  aria-label={`本轮使用技能 ${s.name}`}
-                  checked={on}
-                  onChange={(e) =>
-                    onChange(
-                      e.target.checked
-                        ? [...effective, s.id]
-                        : effective.filter((x) => x !== s.id),
-                    )
-                  }
-                  className={compact ? "size-3 shrink-0" : "size-3.5 shrink-0"}
-                />
-                {s.name}
-              </label>
+                <span className="flex items-baseline gap-1.5">
+                  <span
+                    className={
+                      compact
+                        ? "min-w-0 truncate text-[11px] font-medium text-[var(--text)]"
+                        : "min-w-0 truncate text-xs font-medium text-[var(--text)]"
+                    }
+                  >
+                    {on ? "✓ " : ""}
+                    {s.name}
+                  </span>
+                  {s.category ? (
+                    <span className="shrink-0 text-[10px] text-[var(--accent)]">
+                      {s.category}
+                    </span>
+                  ) : null}
+                </span>
+                {s.description ? (
+                  <span className="mt-0.5 block truncate text-[11px] leading-4 text-[var(--dim)]">
+                    {s.description}
+                  </span>
+                ) : null}
+              </button>
             );
           })}
         </div>
@@ -11093,21 +12090,47 @@ function SkillPicker({
 function PortalChat() {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState("");
+  /* 对话面板开关（2026-12-31 使用者反馈「不想每次进来就看见
+     这个」）：首次进来默认收起成一行入口，不再整段展开历史
+     （技能菜单长文就是历史消息、不是每次新生成的）；开关记
+     localStorage，下次进来保持上次状态。 */
+  const [panelOpen, setPanelOpenState] = useState<boolean>(() =>
+    readChatPref("jiuwei.portalChatOpen", false),
+  );
+  const setPanelOpen = (open: boolean) => {
+    writeChatPref("jiuwei.portalChatOpen", open);
+    setPanelOpenState(open);
+  };
+  /* @技能 列表开关与上次点选的快捷功能，同样记住。 */
+  const [skillListOpen, setSkillListOpenState] = useState<boolean>(() =>
+    readChatPref("jiuwei.skillListOpen.portal", false),
+  );
+  const setSkillListOpen = (open: boolean) => {
+    writeChatPref("jiuwei.skillListOpen.portal", open);
+    setSkillListOpenState(open);
+  };
+  const [quickPicked, setQuickPicked] = useState<string>(() =>
+    readChatPref("jiuwei.quickAction.portal", ""),
+  );
   /* 外部选项按勾选清单逐个列出，state 里存选项的 value
    * （"external:<模型名>"），发送时拆回 model="external" + extModel。 */
   const [chatModel, setChatModel] = useState<string>("canvas");
   /* 外部通道在下拉里逐个显示勾选清单里的模型名（见 useExtModelChoices）。 */
   const extChoices = useExtModelChoices();
-  /* 本轮技能勾选（同画布对话面板）：null = 默认全不勾，需要哪条
-   * 再勾哪条；发送时恒传数组，空数组 = 本轮不用任何技能。 */
-  const [skillSel, setSkillSelState] = useState<number[] | null>(null);
-  const skillSelRef = useRef<number[] | null>(null);
+  /* 本轮技能选择（同画布对话面板）：null = 默认全不选，需要哪条
+   * 再点哪条；发送时恒传数组，空数组 = 本轮不用任何技能。
+   * 上次选的记 localStorage，下次进来保持（2026-12-31）。 */
+  const [skillSel, setSkillSelState] = useState<number[] | null>(() =>
+    readChatPref<number[] | null>("jiuwei.skillSel.portal", null),
+  );
+  const skillSelRef = useRef<number[] | null>(skillSel);
   const setSkillSel = (ids: number[]) => {
     skillSelRef.current = ids;
     setSkillSelState(ids);
+    writeChatPref("jiuwei.skillSel.portal", ids);
   };
-  /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：首页勾选框和
-     @ 补全只用名字，21 条正文约 50 万字不再随首页一起拉。 */
+  /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：首页技能
+     列表和 @ 补全只用名字，21 条正文约 50 万字不再随首页一起拉。 */
   const skillsQ = useQuery({
     queryKey: ["jj-skills", "lite"],
     queryFn: () => api.jjListSkills({}),
@@ -11196,9 +12219,26 @@ function PortalChat() {
     })),
   ];
   useEffect(() => {
+    if (!panelOpen) return;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length]);
+  }, [messages.length, panelOpen]);
+  /* 快捷功能芯片：点选把指令填进输入框（已有内容就接在指令
+     后面，不冲掉使用者打的字），不自动发送、不花额度。 */
+  const pickQuick = (action: QuickAction) => {
+    setQuickPicked(action.id);
+    writeChatPref("jiuwei.quickAction.portal", action.id);
+    setDraft((prev) =>
+      prev.trim() ? `${action.template}${prev.trim()}` : action.template,
+    );
+    requestAnimationFrame(() => {
+      const el = chatInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    });
+  };
   const submit = () => {
     const text = draft.trim();
     if (!text || send.isPending) return;
@@ -11206,7 +12246,7 @@ function PortalChat() {
     setChatError("");
     setTemp([{ role: "user", text }]);
     mention.close();
-    /* 勾选的技能 + 正文里 @ 到的技能名，取并集作为本轮生效技能。 */
+    /* 选中的技能 + 正文里 @ 到的技能名，取并集作为本轮生效技能。 */
     const ids = Array.from(
       new Set([
         ...currentSkillIds(),
@@ -11215,15 +12255,70 @@ function PortalChat() {
     );
     send.mutate({ text, skillIds: ids });
   };
+  const hasPendingReply = (chat.data?.messages ?? []).some(
+    (m) => m.state === "pending",
+  );
+  const selectedSkillCount = (skillSel ?? []).filter((id) =>
+    (skillsQ.data?.skills ?? []).some((s) => s.enabled && s.id === id),
+  ).length;
+  if (!panelOpen) {
+    /* 收起态：一行入口，不展开历史、不刷技能菜单长文。 */
+    return (
+      <section
+        aria-label="九尾Agent对话区（已收起）"
+        className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
+      >
+        <span className="text-sm font-semibold tracking-wide text-[var(--text)]">
+          九尾Agent
+        </span>
+        <span className="order-3 w-full text-xs leading-5 text-[var(--dim)] sm:order-2 sm:w-auto sm:min-w-0 sm:flex-1">
+          {hasPendingReply
+            ? "有回复正在生成，点开看进度"
+            : selectedSkillCount > 0
+              ? `对话已收起 · 已选技能 ${selectedSkillCount} 条，点开继续聊`
+              : "对话已收起，点开继续聊"}
+        </span>
+        <button
+          type="button"
+          aria-label="打开技能列表（@技能）"
+          onClick={() => {
+            setSkillListOpen(true);
+            setPanelOpen(true);
+          }}
+          className="order-2 ml-auto shrink-0 rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-xs text-[var(--text)] sm:order-3 sm:ml-0"
+        >
+          @技能
+        </button>
+        <button
+          type="button"
+          aria-label="打开对话"
+          aria-expanded={false}
+          onClick={() => setPanelOpen(true)}
+          className="order-2 shrink-0 rounded-[var(--radius)] bg-[var(--accent)] px-4 py-1.5 text-sm font-semibold text-[#10222a] sm:order-3"
+        >
+          打开对话
+        </button>
+      </section>
+    );
+  }
   return (
     <section
       aria-label="九尾Agent对话区"
       className="flex min-h-[26rem] flex-1 flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] lg:min-h-0"
     >
-      <div className="flex justify-center px-4 pt-4">
+      <div className="relative flex justify-center px-4 pt-4">
         <span className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-5 py-1.5 text-sm font-semibold tracking-wide text-[var(--text)]">
           九尾Agent
         </span>
+        <button
+          type="button"
+          aria-label="收起对话面板"
+          aria-expanded={true}
+          onClick={() => setPanelOpen(false)}
+          className="absolute right-3 top-3 rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 py-1 text-xs text-[var(--dim)]"
+        >
+          收起 ▾
+        </button>
       </div>
       <div
         ref={scrollRef}
@@ -11238,23 +12333,9 @@ function PortalChat() {
         ) : (
           <div className="flex flex-col gap-3">
             {messages.map((m) => (
-              <div
-                key={m.id}
-                className={m.role === "user" ? "text-right" : "text-left"}
-              >
-                <span
-                  className={`inline-block max-w-[85%] rounded-[var(--radius)] px-3 py-2 text-left text-sm leading-6 ${
-                    m.role === "user"
-                      ? "bg-[var(--accent)] text-[#10222a]"
-                      : "bg-[var(--surface-alt)] text-[var(--text)]"
-                  }`}
-                >
-                  {m.text ? (
-                    <span className="whitespace-pre-wrap">{m.text}</span>
-                  ) : null}
-                  <JjChatAttView atts={m.atts} />
-                </span>
-              </div>
+              <ChatMessageView key={m.id} role={m.role} text={m.text}>
+                <JjChatAttView atts={m.atts} />
+              </ChatMessageView>
             ))}
             {send.isPending ? (
               <p className="text-xs text-[var(--dim)]">九尾Agent 正在回复…</p>
@@ -11273,14 +12354,22 @@ function PortalChat() {
           {chatError}
         </p>
       ) : null}
-      {/* 首页布局调整（2026-11-24 使用者标注图）：技能勾选区收紧
-          （紧凑版＋上下留白减半），腾出的高度归消息区与输入框。 */}
+      {/* 快捷功能芯片（2026-12-31）：七个常用功能点选填指令，
+          替代回复编号选技能；点选不自动发送。 */}
+      <div className="border-t border-[var(--border)] px-4 py-2">
+        <QuickActionChips pickedId={quickPicked} onPick={pickQuick} />
+      </div>
+      {/* 首页布局调整（2026-11-24 使用者标注图）：技能区收紧
+          （紧凑版＋上下留白减半），腾出的高度归消息区与输入框。
+          2026-12-31 起默认收起，只留一行「@技能」入口。 */}
       <div className="border-t border-[var(--border)] px-4 py-1">
         <SkillPicker
           skills={skillsQ.data?.skills}
           loading={skillsQ.isPending}
           selected={skillSel}
           onChange={setSkillSel}
+          open={skillListOpen}
+          onOpenChange={setSkillListOpen}
           compact
         />
       </div>
@@ -12040,7 +13129,7 @@ const EXT_CHANNEL_META: Record<
   },
   video: {
     title: "生视频",
-    desc: "画布视频节点的模型选你勾选的某个模型名时走这条。接口地址填硅基流动（https://api.siliconflow.cn/v1）时走它官方的异步接口：POST /video/submit 提交、POST /video/status 轮询，时长按节点设置（5–15 秒）、分辨率 768p、画幅跟节点走，连着的图片参考以像素传入当首帧 / 尾帧。其他地址走 lk888 这类网关的 /media/generate 异步媒体通道，参数按模型自己的参数表拼。视频参考需要公网直链、传不了像素；提交失败的原因会如实写在节点上。勾选清单里的每个模型都是节点下拉里的一个选项，随时切换。",
+    desc: "画布视频节点的模型选你勾选的某个模型名时走这条。按供应商地址自动分流：硅基流动（https://api.siliconflow.cn/v1）走它官方的异步接口 POST /video/submit 提交、POST /video/status 轮询（5–15 秒、768p）；AMD 创意工场（https://creative.oneclickamd.ai，MiniMax-H3）走 POST /v2/video_generation 提交、GET /v2/query/video_generation/{任务号} 轮询（4–15 秒，画幅跟节点走，扣积分：5 秒约 6 分）；智谱走 /videos/generations。连着的图片参考以像素传入当首帧 / 尾帧。其他地址走 lk888 这类网关的 /media/generate 异步媒体通道，参数按模型自己的参数表拼。视频参考需要公网直链、传不了像素；提交失败的原因会如实写在节点上。勾选清单里的每个模型都是节点下拉里的一个选项，随时切换。",
     modelPlaceholder: "例如 minimax-h3，或服务商的视频模型 ID",
   },
   voice: {
@@ -12443,6 +13532,569 @@ function ExtChannelForm({ info }: { info: ExtChannelInfo }) {
   );
 }
 
+/* 多供应商管理（2026-12-31）：每通道多个供应商按顺序故障转移。
+   预置模板只填名称/地址/模型与额度说明，不预填 Key；未核实的
+   第三方模板默认停用，填 Key 并手动启用后才参与转移。 */
+const PROVIDER_TEMPLATES: {
+  name: string;
+  channel: ExtChannelKey;
+  baseUrl: string;
+  model: string;
+  note: string;
+  link?: string;
+  unverified?: boolean;
+}[] = [
+  {
+    name: "NVIDIA NIM（免费开源模型）",
+    channel: "chat",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    model: "",
+    note: "注册后免费调用开源模型，模型名在控制台模型页复制。",
+    link: "https://build.nvidia.com",
+  },
+  {
+    name: "Google AI Studio Gemini（免费层）",
+    channel: "chat",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "",
+    note: "Gemini 免费层有速率限额，模型名以 AI Studio 为准。",
+    link: "https://aistudio.google.com",
+  },
+  {
+    name: "阿里云百炼（新号免费额度）",
+    channel: "chat",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "",
+    note: "新号约 100 万 token / 90 天；先在百炼控制台开启「免费额度用完即停」，防超额扣费。",
+    link: "https://bailian.console.aliyun.com",
+  },
+  {
+    name: "A6API（注册送 token）",
+    channel: "chat",
+    baseUrl: "",
+    model: "",
+    note: "第三方中转，未核实：据羊毛雷达记录注册送约 1000 万 token，入口/地址/模型以其站内说明为准，填好再启用。",
+    unverified: true,
+  },
+  {
+    name: "Dahl Inference（注册送 token）",
+    channel: "chat",
+    baseUrl: "",
+    model: "",
+    note: "第三方，未核实：据羊毛雷达记录注册送约 1 亿 token，入口/地址/模型以其站内说明为准，填好再启用。",
+    unverified: true,
+  },
+  {
+    name: "keyruo 公益站（Linux.do 登录送额度）",
+    channel: "chat",
+    baseUrl: "",
+    model: "",
+    note: "公益站，未核实：据羊毛雷达记录 Linux.do 登录送约 100 额度，入口/地址/模型以站内说明为准，填好再启用。",
+    unverified: true,
+  },
+  {
+    name: "GPT 生图 CDK",
+    channel: "image",
+    baseUrl: "",
+    model: "",
+    note: "CDK 兑换类，未核实：入口/地址/模型以兑换说明为准，填好再启用。",
+    unverified: true,
+  },
+];
+
+function ProvidersSection() {
+  const queryClient = useQueryClient();
+  const providers = useQuery({
+    queryKey: ["jj-providers"],
+    queryFn: () => api.jjListProviders({}),
+  });
+  const [note, setNote] = useState("");
+  const [zhipuKey, setZhipuKey] = useState("");
+  /* 每行供应商的展开区（填 Key / 换默认模型）与各自的测试结果。 */
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [keyDraft, setKeyDraft] = useState("");
+  const [modelDraft, setModelDraft] = useState("");
+  const [testNotes, setTestNotes] = useState<Record<number, string>>({});
+  const [testingId, setTestingId] = useState<number | null>(null);
+  const [draft, setDraft] = useState<{
+    channel: ExtChannelKey;
+    name: string;
+    baseUrl: string;
+    model: string;
+    apiKey: string;
+    enabled: boolean;
+  } | null>(null);
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["jj-providers"] });
+    void queryClient.invalidateQueries({ queryKey: ["jj-api-settings"] });
+  };
+  const save = useMutation({
+    mutationFn: (args: Parameters<typeof api.jjSaveProvider>[0]) =>
+      api.jjSaveProvider(args),
+    onSuccess: () => {
+      setDraft(null);
+      setNote("供应商已保存。");
+      invalidate();
+    },
+    onError: (e) =>
+      setNote(`保存失败：${e instanceof Error ? e.message : String(e)}`),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.jjDeleteProvider({ id }),
+    onSuccess: invalidate,
+    onError: (e) =>
+      setNote(`删除失败：${e instanceof Error ? e.message : String(e)}`),
+  });
+  const move = useMutation({
+    mutationFn: (args: { id: number; direction: "up" | "down" }) =>
+      api.jjMoveProvider(args),
+    onSuccess: invalidate,
+  });
+  const toggle = useMutation({
+    mutationFn: (p: NonNullable<typeof providers.data>["providers"][number]) =>
+      api.jjSaveProvider({
+        id: p.id,
+        channel: p.channel,
+        name: p.name,
+        baseUrl: p.baseUrl,
+        model: p.model,
+        models: p.models,
+        enabled: !p.enabled,
+      }),
+    onSuccess: invalidate,
+  });
+  const zhipu = useMutation({
+    mutationFn: () => api.jjAddZhipuPreset({ apiKey: zhipuKey.trim() }),
+    onSuccess: (r) => {
+      setZhipuKey("");
+      setNote(
+        `智谱预置完成：新增 ${r.added.join("、") || "无"}${r.skipped.length > 0 ? `；已有智谱跳过 ${r.skipped.join("、")}` : ""}。`,
+      );
+      invalidate();
+    },
+    onError: (e) =>
+      setNote(`智谱预置失败：${e instanceof Error ? e.message : String(e)}`),
+  });
+  const testProvider = useMutation({
+    mutationFn: (p: NonNullable<typeof providers.data>["providers"][number]) =>
+      api.jjTestApiConnection({ channel: p.channel, providerId: p.id }),
+    onMutate: (p) => setTestingId(p.id),
+    onSuccess: (r, p) =>
+      setTestNotes((prev) => ({ ...prev, [p.id]: r.note })),
+    onError: (e, p) =>
+      setTestNotes((prev) => ({
+        ...prev,
+        [p.id]: `测试失败：${e instanceof Error ? e.message : String(e)}`,
+      })),
+    onSettled: () => setTestingId(null),
+  });
+  const channelLabel: Record<ExtChannelKey, string> = {
+    chat: "对话",
+    image: "生图",
+    video: "生视频",
+    voice: "配音",
+  };
+  const inputCls =
+    "w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 text-sm text-[var(--text)] outline-none";
+  return (
+    <section
+      aria-label="多供应商故障转移"
+      className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-4"
+    >
+      <h2 className="text-base font-semibold">多供应商 · 自动故障转移</h2>
+      <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+        每条通道可存多个供应商，按下面的顺序请求；某个返回
+        429/5xx 或超时，自动切下一个。上面的单通道表单是首选配置的历史入口，这里的顺序为准。预置供应商（如
+        AMD 两家）Key
+        留空待你粘贴：点该行的「填 Key」填好保存即自动参与故障转移，没填时自动跳过、不挡后面的供应商；每行都有自己的「测试连接」。
+      </p>
+      {note ? <p className="mt-2 text-sm text-[var(--text)]">{note}</p> : null}
+      <div className="mt-3 flex flex-col gap-3">
+        {(Object.keys(channelLabel) as ExtChannelKey[]).map((ch) => {
+          const rows = (providers.data?.providers ?? []).filter(
+            (p) => p.channel === ch,
+          );
+          return (
+            <div key={ch}>
+              <h3 className="text-sm font-medium">{channelLabel[ch]}通道</h3>
+              {rows.length === 0 ? (
+                <p className="mt-1 text-xs text-[var(--dim)]">
+                  还没有供应商，用上面的表单保存后会自动成为首选，或从下面模板添加。
+                </p>
+              ) : (
+                <ul className="mt-1 flex flex-col gap-1.5">
+                  {rows.map((p, i) => (
+                    <li
+                      key={p.id}
+                      className="rounded border border-[var(--border)] px-2.5 py-2 text-sm"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs text-[var(--dim)]">{i + 1}.</span>
+                        <span className="font-medium">{p.name || "未命名"}</span>
+                        <span className="order-last w-full min-w-0 truncate text-xs text-[var(--dim)] sm:order-none sm:w-auto sm:flex-1">
+                          {p.model || "未填模型"} · {p.baseUrl}
+                          {p.hasKey ? ` · Key …${p.keyTail}` : " · 没填 Key（填好后自动参与）"}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`上移供应商 ${p.name}`}
+                          disabled={i === 0}
+                          onClick={() => move.mutate({ id: p.id, direction: "up" })}
+                          className="rounded border border-[var(--border)] px-2 py-0.5 text-xs disabled:opacity-40"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`下移供应商 ${p.name}`}
+                          disabled={i === rows.length - 1}
+                          onClick={() =>
+                            move.mutate({ id: p.id, direction: "down" })
+                          }
+                          className="rounded border border-[var(--border)] px-2 py-0.5 text-xs disabled:opacity-40"
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`${p.enabled ? "停用" : "启用"}供应商 ${p.name}`}
+                          onClick={() => toggle.mutate(p)}
+                          className="rounded border border-[var(--border)] px-2 py-0.5 text-xs"
+                        >
+                          {p.enabled ? "启用中" : "已停用"}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`${p.hasKey ? "更换" : "填写"}供应商 ${p.name} 的 API Key`}
+                          onClick={() => {
+                            if (editingId === p.id) {
+                              setEditingId(null);
+                            } else {
+                              setEditingId(p.id);
+                              setKeyDraft("");
+                              setModelDraft(p.model);
+                            }
+                          }}
+                          className="rounded border border-[var(--border)] px-2 py-0.5 text-xs"
+                        >
+                          {p.hasKey ? "换 Key" : "填 Key"}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`测试供应商 ${p.name} 的连接`}
+                          disabled={testingId === p.id}
+                          onClick={() => testProvider.mutate(p)}
+                          className="rounded border border-[var(--border)] px-2 py-0.5 text-xs disabled:opacity-40"
+                        >
+                          {testingId === p.id ? "测试中…" : "测试连接"}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`删除供应商 ${p.name}`}
+                          onClick={() => del.mutate(p.id)}
+                          className="rounded border border-[var(--border)] px-2 py-0.5 text-xs"
+                        >
+                          删除
+                        </button>
+                      </div>
+                      {p.models.length > 1 ? (
+                        <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+                          模型清单（故障转移按此顺序试）：{p.models.join("、")}
+                        </p>
+                      ) : null}
+                      {p.note ? (
+                        <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+                          备注：{p.note}
+                        </p>
+                      ) : null}
+                      {testNotes[p.id] ? (
+                        <p className="mt-1 text-xs leading-5 text-[var(--text)]">
+                          {testNotes[p.id]}
+                        </p>
+                      ) : null}
+                      {editingId === p.id ? (
+                        <form
+                          className="mt-2 flex flex-col gap-2"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            save.mutate(
+                              {
+                                id: p.id,
+                                channel: p.channel,
+                                name: p.name,
+                                baseUrl: p.baseUrl,
+                                model: modelDraft.trim() || p.model,
+                                models: p.models,
+                                enabled: p.enabled,
+                                apiKey: keyDraft.trim() || undefined,
+                              },
+                              { onSuccess: () => setEditingId(null) },
+                            );
+                          }}
+                        >
+                          <input
+                            aria-label={`供应商 ${p.name} 的 API Key`}
+                            {...FIELDS.jjSaveProvider.apiKey}
+                            type="password"
+                            value={keyDraft}
+                            onChange={(e) => setKeyDraft(e.target.value)}
+                            placeholder={
+                              p.hasKey
+                                ? "粘贴新 Key 更换（留空保持已存 Key）"
+                                : "粘贴这家供应商的 API Key（只存服务端）"
+                            }
+                            className={inputCls}
+                          />
+                          {p.models.length > 1 ? (
+                            <label className="text-xs text-[var(--dim)]">
+                              默认模型（先试这个，失败再按清单顺序换）
+                              <select
+                                aria-label={`供应商 ${p.name} 的默认模型`}
+                                value={modelDraft}
+                                onChange={(e) => setModelDraft(e.target.value)}
+                                className={inputCls}
+                              >
+                                {p.models.map((m) => (
+                                  <option key={m} value={m}>
+                                    {m}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          ) : null}
+                          <div className="flex gap-2">
+                            <button
+                              type="submit"
+                              aria-label={`保存供应商 ${p.name} 的 Key`}
+                              disabled={save.isPending}
+                              className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-1.5 text-sm font-medium disabled:opacity-40"
+                            >
+                              保存
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`取消填写供应商 ${p.name} 的 Key`}
+                              onClick={() => setEditingId(null)}
+                              className="rounded border border-[var(--border)] px-4 py-1.5 text-sm"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </form>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="mt-4 rounded border border-[var(--border)] px-3 py-3">
+        <h3 className="text-sm font-medium">智谱一把 Key 接三通道（免费档）</h3>
+        <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+          对话 glm-4.7-flash、生图 cogview-3-flash（自动关水印）、生视频
+          cogvideox-flash（自动关水印）。填 Key
+          后生成三条供应商配置，排在现有供应商之后参与故障转移；已有智谱的通道跳过。
+        </p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <input
+            aria-label="智谱 API Key"
+            {...FIELDS.jjAddZhipuPreset.apiKey}
+            type="password"
+            value={zhipuKey}
+            onChange={(e) => setZhipuKey(e.target.value)}
+            placeholder="智谱 API Key"
+            className={`${inputCls} min-w-52 flex-1`}
+          />
+          <button
+            type="button"
+            aria-label="用智谱预置生成三通道供应商"
+            disabled={!zhipuKey.trim() || zhipu.isPending}
+            onClick={() => zhipu.mutate()}
+            className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-1.5 text-sm font-medium disabled:opacity-40"
+          >
+            生成智谱三通道
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-4">
+        <h3 className="text-sm font-medium">免费 API 预置模板</h3>
+        <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+          点模板填入下面的表单，补上 Key（和模型名）保存即可；标注未核实的是第三方中转，默认停用，确认可用后再启用。OpenRouter
+          15 个免费模型与智谱已在上面接好，不重复列。
+        </p>
+        <ul className="mt-2 flex flex-col gap-1.5">
+          {PROVIDER_TEMPLATES.map((t) => (
+            <li
+              key={t.name}
+              className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)] px-2.5 py-2 text-sm"
+            >
+              <span className="font-medium">{t.name}</span>
+              {t.unverified ? (
+                <span className="rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] text-[var(--dim)]">
+                  未核实
+                </span>
+              ) : null}
+              <span className="min-w-0 flex-1 text-xs leading-5 text-[var(--dim)]">
+                {t.note}
+                {t.link ? (
+                  <>
+                    {" "}
+                    <a
+                      href={t.link}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label={`打开 ${t.name} 官方入口`}
+                      className="underline"
+                    >
+                      官方入口
+                    </a>
+                  </>
+                ) : null}
+              </span>
+              <button
+                type="button"
+                aria-label={`用模板 ${t.name} 添加供应商`}
+                onClick={() =>
+                  setDraft({
+                    channel: t.channel,
+                    name: t.name,
+                    baseUrl: t.baseUrl,
+                    model: t.model,
+                    apiKey: "",
+                    enabled: !t.unverified,
+                  })
+                }
+                className="rounded border border-[var(--border)] px-2 py-0.5 text-xs"
+              >
+                用此模板
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      {draft ? (
+        <form
+          className="mt-4 flex flex-col gap-2 rounded border border-[var(--border)] px-3 py-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate({
+              channel: draft.channel,
+              name: draft.name,
+              baseUrl: draft.baseUrl,
+              model: draft.model,
+              models: draft.model.trim() ? [draft.model.trim()] : [],
+              enabled: draft.enabled,
+              apiKey: draft.apiKey || undefined,
+            });
+          }}
+        >
+          <h3 className="text-sm font-medium">添加供应商</h3>
+          <label className="text-xs text-[var(--dim)]">
+            通道
+            <select
+              aria-label="供应商通道"
+              value={draft.channel}
+              onChange={(e) =>
+                setDraft({ ...draft, channel: e.target.value as ExtChannelKey })
+              }
+              className={inputCls}
+            >
+              {(Object.keys(channelLabel) as ExtChannelKey[]).map((ch) => (
+                <option key={ch} value={ch}>
+                  {channelLabel[ch]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <input
+            aria-label="供应商名称"
+            {...FIELDS.jjSaveProvider.name}
+            value={draft.name}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+            placeholder="名称"
+            className={inputCls}
+          />
+          <input
+            aria-label="供应商接口地址"
+            {...FIELDS.jjSaveProvider.baseUrl}
+            value={draft.baseUrl}
+            onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
+            placeholder="接口地址 https://…/v1"
+            className={inputCls}
+          />
+          <input
+            aria-label="供应商模型名"
+            {...FIELDS.jjSaveProvider.model}
+            value={draft.model}
+            onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+            placeholder="模型名"
+            className={inputCls}
+          />
+          <input
+            aria-label="供应商 API Key"
+            {...FIELDS.jjSaveProvider.apiKey}
+            type="password"
+            value={draft.apiKey}
+            onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
+            placeholder="API Key（只存服务端）"
+            className={inputCls}
+          />
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              aria-label="保存后启用该供应商"
+              checked={draft.enabled}
+              onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+            />
+            保存后启用（参与故障转移）
+          </label>
+          <div className="flex gap-2">
+            <button
+              type="submit"
+              aria-label="保存供应商"
+              disabled={save.isPending}
+              className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-1.5 text-sm font-medium disabled:opacity-40"
+            >
+              保存供应商
+            </button>
+            <button
+              type="button"
+              aria-label="取消添加供应商"
+              onClick={() => setDraft(null)}
+              className="rounded border border-[var(--border)] px-4 py-1.5 text-sm"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      ) : (
+        <button
+          type="button"
+          aria-label="手动添加供应商"
+          onClick={() =>
+            setDraft({
+              channel: "chat",
+              name: "",
+              baseUrl: "",
+              model: "",
+              apiKey: "",
+              enabled: true,
+            })
+          }
+          className="mt-4 rounded border border-[var(--border)] px-4 py-1.5 text-sm"
+        >
+          + 手动添加供应商
+        </button>
+      )}
+    </section>
+  );
+}
+
 function ApiSettingsPage({ onBack }: { onBack: () => void }) {
   const settings = useQuery({
     queryKey: ["jj-api-settings"],
@@ -12491,6 +14143,7 @@ function ApiSettingsPage({ onBack }: { onBack: () => void }) {
             {settings.data.channels.map((c) => (
               <ExtChannelForm key={c.channel} info={c} />
             ))}
+            <ProvidersSection />
           </div>
         )}
       </div>
@@ -12709,6 +14362,10 @@ export function JinjieApp({
   rotateControl?: ReactNode;
 }) {
   const [currentProjectId, setCurrentProjectId] = useState<number | null>(null);
+  const [focusNode, setFocusNode] = useState<{
+    projectId: number;
+    nodeId: number;
+  } | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const projects = useQuery({
     queryKey: ["jj-projects"],
@@ -12729,12 +14386,24 @@ export function JinjieApp({
       ) : (
         <>
           <div className="relative flex min-h-0 flex-1 flex-col">
-            <Canvas projectId={currentProjectId} rotated={rotated} />
+            <Canvas
+              projectId={currentProjectId}
+              rotated={rotated}
+              focusNodeId={
+                focusNode?.projectId === currentProjectId
+                  ? focusNode.nodeId
+                  : null
+              }
+              onOpenProject={(pid, nodeId) => {
+                setFocusNode({ projectId: pid, nodeId });
+                setCurrentProjectId(pid);
+              }}
+            />
             {/* 品牌条去掉后，画布内回项目列表的唯一出口：悬浮在画布
                 右上角的一组按键（项目名 + 项目列表 + 返回首页 +
                 使用说明），不占画布高度、不挡左侧工具栏。 */}
-            <div className="absolute right-3 top-3 z-50 flex max-w-[calc(100vw-1.5rem)] flex-wrap items-center justify-end gap-2">
-              <span className="max-w-20 truncate rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--text)] shadow sm:max-w-56">
+            <div className="absolute right-3 top-3 z-50 flex max-w-[calc(100vw-1.5rem)] items-center justify-end gap-2">
+              <span className="hidden max-w-56 truncate rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--text)] shadow sm:block">
                 {currentName}
               </span>
               <button
