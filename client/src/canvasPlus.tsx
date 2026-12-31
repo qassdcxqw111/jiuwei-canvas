@@ -17,7 +17,7 @@ const FIELDS = actionFields<typeof Actions>();
 
 export interface PlusNode {
   id: number;
-  kind: "text" | "image" | "video" | "audio" | "stage3d";
+  kind: "text" | "image" | "video" | "audio" | "stage3d" | "search";
   title: string;
   prompt: string;
   content: string;
@@ -35,6 +35,7 @@ const KIND_LABEL: Record<string, string> = {
   video: "视频",
   audio: "音频",
   stage3d: "导演台",
+  search: "搜索",
 };
 const KIND_DOT: Record<string, string> = {
   text: "#94a3b8",
@@ -42,6 +43,7 @@ const KIND_DOT: Record<string, string> = {
   video: "#b06a86",
   audio: "#d9a441",
   stage3d: "#8b7fd4",
+  search: "#4fae7d",
 };
 const STATUS_LABEL: Record<string, string> = {
   idle: "未生成",
@@ -157,7 +159,7 @@ export function TimelinePanel({
   const tracks: { key: string; name: string; kinds: string[] }[] = [
     { key: "visual", name: "画面轨", kinds: ["image", "video"] },
     { key: "voice", name: "配音轨", kinds: ["audio"] },
-    { key: "text", name: "文本轨", kinds: ["text"] },
+    { key: "text", name: "文本轨", kinds: ["text", "search"] },
   ];
   /* 在整体顺序里与同轨相邻节点交换，再把整表顺序持久化。 */
   const move = (id: number, dir: -1 | 1) => {
@@ -315,7 +317,7 @@ export function AssetLibraryPanel({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
-  const [kind, setKind] = useState<"all" | "text" | "image" | "video" | "audio">("all");
+  const [kind, setKind] = useState<"all" | "text" | "image" | "video" | "audio" | "search">("all");
   const [projectId, setProjectId] = useState<number | null>(null);
   const [status, setStatus] = useState<"all" | "idle" | "generating" | "done" | "error">("all");
   const [query, setQuery] = useState("");
@@ -394,6 +396,7 @@ export function AssetLibraryPanel({
             <option value="video">视频</option>
             <option value="audio">音频</option>
             <option value="text">文本</option>
+            <option value="search">搜索</option>
           </select>
           <select
             aria-label="按项目筛选资产"

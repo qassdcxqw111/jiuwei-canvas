@@ -3,7 +3,7 @@
 // 导演台的数据表（dd_ 前缀）见 directorSchema.ts，由本文件一并导出。
 
 
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const jjProjects = sqliteTable("jj_projects", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -26,7 +26,7 @@ export const jjNodes = sqliteTable("jj_nodes", {
     .notNull()
     .references(() => jjProjects.id),
   kind: text("kind", {
-    enum: ["text", "image", "video", "audio", "stage3d"],
+    enum: ["text", "image", "video", "audio", "stage3d", "search"],
   }).notNull(),
   x: real("x").notNull().default(0),
   y: real("y").notNull().default(0),
@@ -335,3 +335,101 @@ export const jjApiProviders = sqliteTable("jj_api_providers", {
     .notNull()
     .default(new Date(0)),
 });
+
+/* 搜索通道（2026-12-31 使用者要求「接成九尾搜索通道，真调用」）：
+   第五条通道，与对话/生图/生视频/配音四条 OpenAI 兼容通道分开存，
+   不进 jj_api_providers（那 22 家供应商的顺序与 Key 一律不动）。
+   整表只用一行（id=1）：Keenable 预设地址 + 使用者本人粘贴的 Key。
+   Key 只存服务端，读取动作只回 hasKey + 末 4 位，永不回传全文、
+   不写日志。Key 为空时搜索走免 Key 公共端点（限速档）。 */
+export const jjSearchSettings = sqliteTable("jj_search_settings", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  baseUrl: text("base_url").notNull().default("https://api.keenable.ai"),
+  apiKey: text("api_key").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+});
+
+/* 懒人模式 / 一键漫剧托管（2027-01-01）：只存流水线编排状态，
+   剧本、资产、分镜、图片、视频、配音与成片全部仍是原有
+   jj_projects / jj_nodes / jj_edges 节点，画布与懒人模式共用同一份
+   数据。status/stage/progress 供关页面后回来续看；两个审核关分别
+   落 waiting_image_review 与 waiting_publish_review，绝不自动发布。 */
+export const jjLazyRuns = sqliteTable("jj_lazy_runs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  projectId: integer("project_id")
+    .notNull()
+    .references(() => jjProjects.id),
+  title: text("title").notNull().default(""),
+  story: text("story").notNull().default(""),
+  configJson: text("config_json").notNull().default("{}"),
+  status: text("status", {
+    enum: [
+      "draft",
+      "running",
+      "waiting_image_review",
+      "waiting_publish_review",
+      "completed",
+      "failed",
+      "paused",
+    ],
+  })
+    .notNull()
+    .default("draft"),
+  stage: text("stage", {
+    enum: [
+      "outline",
+      "script",
+      "assets",
+      "storyboard",
+      "images",
+      "image_review",
+      "video",
+      "voice",
+      "subtitle",
+      "compose",
+      "compliance",
+      "publish",
+      "done",
+    ],
+  })
+    .notNull()
+    .default("outline"),
+  progress: integer("progress").notNull().default(0),
+  message: text("message").notNull().default(""),
+  error: text("error").notNull().default(""),
+  currentEpisode: integer("current_episode").notNull().default(1),
+  totalEpisodes: integer("total_episodes").notNull().default(1),
+  skillIdsJson: text("skill_ids_json").notNull().default("[]"),
+  costJson: text("cost_json").notNull().default("{}"),
+  complianceJson: text("compliance_json").notNull().default("[]"),
+  publishJson: text("publish_json").notNull().default("{}"),
+  stateJson: text("state_json").notNull().default("{}"),
+  finalNodeId: integer("final_node_id"),
+  taskId: text("task_id").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/* 懒人合成素材缓存（迁移 0030）：特权调用的文件系统互不共享
+   （沙箱实测写完下一调用 ENOENT），逐镜视频/配音字节改存这里
+   分块 base64，合成时一次传给 ffmpeg 特权调用、成片字节直接
+   回传。生成完成时顺手缓存，页面「补传素材」也写这里。 */
+export const jjLazyMediaCache = sqliteTable(
+  "jj_lazy_media_cache",
+  {
+    nodeId: integer("node_id").notNull(),
+    offset: integer("offset").notNull(),
+    dataBase64: text("data_base64").notNull(),
+    mimeType: text("mime_type").notNull().default(""),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .default(new Date(0)),
+  },
+  (t) => [primaryKey({ columns: [t.nodeId, t.offset] })],
+);

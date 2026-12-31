@@ -124,7 +124,7 @@ type DB = ReturnType<Ctx["db"]>;
 const nodeShape = z.object({
   id: z.number(),
   projectId: z.number(),
-  kind: z.enum(["text", "image", "video", "audio", "stage3d"]),
+  kind: z.enum(["text", "image", "video", "audio", "stage3d", "search"]),
   x: z.number(),
   y: z.number(),
   w: z.number(),
@@ -806,9 +806,11 @@ async function referenceChecklist(
   for (const up of ups) {
     n += 1;
     const label = up.title.trim() || `节点 ${up.id}`;
-    if (up.kind === "text") {
+    if (up.kind === "text" || up.kind === "search") {
       const body = up.content.trim() || up.prompt.trim();
-      lines.push(`参考${n}（文本「${label}」）：${body || "（空）"}`);
+      lines.push(
+        `参考${n}（${up.kind === "search" ? "搜索结果" : "文本"}「${label}」）：${body || "（空）"}`,
+      );
     } else if (up.kind === "stage3d") {
       /* A desk node has no media file; its reference value is the
        * staging itself, summarised as text (never "missing"). The
@@ -1510,6 +1512,288 @@ async function extHttpErrorText(res: Response): Promise<string> {
     detail = "";
   }
   return `外部接口返回 HTTP ${res.status}${detail ? `：${detail}` : ""}`;
+}
+
+/* ------------------------------------------------------------------
+   搜索通道（2026-12-31 使用者要求「接成九尾搜索通道，真调用」）：
+   第五条通道，真调用 Keenable（keenable.ai）搜索服务，不塞进
+   对话/生图/生视频/配音四条 OpenAI 兼容通道，设置单独存
+   jj_search_settings（Key 只存服务端、只回 hasKey+末4位、不写
+   日志）。字段按官方文档 docs.keenable.ai 并于 2026-12-31 免 Key
+   实测核实：
+   - 搜索 POST {base}/v1/search，JSON {query, max_results,
+     objective?}，请求头 X-API-Key: <key>；免 Key 公共端点
+     POST {base}/v1/search/public，必须带 X-Keenable-Title 应用
+     标识头（实测缺了回 400 missing_app_title），按 IP 限速。
+   - 抓正文 POST {base}/v1/fetch（免 Key /v1/fetch/public），
+     JSON {urls: [...]}，返回每页 Markdown 正文。
+   - 搜索响应 {id, query, mode, results:[{title, url, snippet,
+     published_at, acquired_at}]}；抓取响应 {id, status,
+     results:[{url, title, content, description, truncated,
+     total_chars, status}]}；Keyed 响应可能带 usage/balance，
+     原样摘出给测试连接报额度，没有就不编。
+   - 错误响应 {error, message, type, code, fix, request_id}，
+     401/403/429/余额不足一律如实显示，不冒充成功。
+   ------------------------------------------------------------------ */
+const KEENABLE_DEFAULT_BASE = "https://api.keenable.ai";
+const KEENABLE_APP_TITLE = "jiuwei-canvas";
+
+interface SearchConfig {
+  baseUrl: string;
+  apiKey: string;
+}
+
+async function loadSearchConfig(db: DB): Promise<SearchConfig> {
+  const rows = await db
+    .select()
+    .from(schema.jjSearchSettings)
+    .orderBy(asc(schema.jjSearchSettings.id))
+    .limit(1);
+  const row = rows[0];
+  return {
+    baseUrl: normalizeExtBaseUrl(row?.baseUrl ?? "") || KEENABLE_DEFAULT_BASE,
+    apiKey: (row?.apiKey ?? "").trim(),
+  };
+}
+
+interface KeenableSearchItem {
+  title: string;
+  url: string;
+  snippet: string;
+  publishedAt: string;
+}
+
+interface KeenableFetchItem {
+  url: string;
+  title: string;
+  content: string;
+  description: string;
+  truncated: boolean;
+  totalChars: number;
+  status: string;
+}
+
+interface KeenableResult<T> {
+  items: T[];
+  /* true = 没填 Key、走免 Key 公共端点（限速档） */
+  keyless: boolean;
+  /* Keyed 响应里若带 usage/balance，摘成一行人话；没有就空串 */
+  usageNote: string;
+}
+
+function keenableUsageNote(data: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const usage = data["usage"];
+  if (usage && typeof usage === "object") {
+    for (const [k, v] of Object.entries(usage as Record<string, unknown>)) {
+      if (typeof v === "number" || typeof v === "string")
+        parts.push(`${k}=${v}`);
+      if (parts.length >= 6) break;
+    }
+  }
+  for (const k of ["balance", "credits", "remaining", "quota_remaining"]) {
+    const v = data[k];
+    if (typeof v === "number" || typeof v === "string")
+      parts.push(`${k}=${v}`);
+  }
+  return parts.length > 0 ? `usage：${parts.join("，")}` : "";
+}
+
+/* 一次 Keenable 调用：有 Key 走 Keyed 端点（X-API-Key 头），
+   没 Key 走 /public 公共端点（X-Keenable-Title 头、限速档）。
+   HTTP 错误把状态码与服务端 message/code/fix 原样带出。 */
+async function keenablePost(
+  cfg: SearchConfig,
+  path: "/v1/search" | "/v1/fetch",
+  body: Record<string, unknown>,
+): Promise<{ data: Record<string, unknown>; keyless: boolean }> {
+  const keyless = !cfg.apiKey;
+  const url = `${cfg.baseUrl}${path}${keyless ? "/public" : ""}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60_000);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(keyless
+          ? { "X-Keenable-Title": KEENABLE_APP_TITLE }
+          : { "X-API-Key": cfg.apiKey }),
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError")
+      throw new Error(
+        `Keenable 搜索接口（POST ${path}${keyless ? "/public" : ""}）60 秒内没有响应（超时），请稍后重试`,
+      );
+    throw new Error(
+      `连不上 Keenable 搜索接口（POST ${path}${keyless ? "/public" : ""}）：${e instanceof Error ? e.message : String(e)}。请检查搜索通道接口地址与网络。`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = await res.text().catch(() => "");
+  let data: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object")
+      data = parsed as Record<string, unknown>;
+  } catch {
+    /* 非 JSON 响应：下面按 HTTP 状态如实报 */
+  }
+  if (!res.ok) {
+    const msg =
+      typeof data["message"] === "string"
+        ? data["message"]
+        : typeof data["error"] === "string"
+          ? data["error"]
+          : text.slice(0, 200);
+    const code = typeof data["code"] === "string" ? `（${data["code"]}）` : "";
+    const fix = typeof data["fix"] === "string" ? `。${data["fix"]}` : "";
+    const hint =
+      res.status === 401 || res.status === 403
+        ? "。多半是搜索通道的 API Key 不对或没权限，去首页「外部模型」的搜索通道检查 Key"
+        : res.status === 429
+          ? keyless
+            ? "。免 Key 限速档被限流了，等一会儿再试，或在搜索通道填上 Key 走每月免费额度"
+            : "。触发限流或额度不足，等一会儿再试，或去 Keenable 控制台看余额"
+          : "";
+    throw new Error(
+      `Keenable 返回 HTTP ${res.status}${code}${msg ? `：${msg}` : ""}${fix}${hint}`,
+    );
+  }
+  return { data, keyless };
+}
+
+async function keenableSearch(
+  cfg: SearchConfig,
+  query: string,
+  maxResults: number,
+  objective?: string,
+): Promise<KeenableResult<KeenableSearchItem>> {
+  const { data, keyless } = await keenablePost(cfg, "/v1/search", {
+    query,
+    max_results: maxResults,
+    ...(objective?.trim() ? { objective: objective.trim() } : {}),
+  });
+  const raw = Array.isArray(data["results"]) ? data["results"] : [];
+  const items: KeenableSearchItem[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    const url = typeof o["url"] === "string" ? o["url"] : "";
+    if (!url) continue;
+    items.push({
+      title: typeof o["title"] === "string" ? o["title"] : url,
+      url,
+      snippet: typeof o["snippet"] === "string" ? o["snippet"] : "",
+      publishedAt:
+        typeof o["published_at"] === "string"
+          ? o["published_at"]
+          : typeof o["published"] === "string"
+            ? o["published"]
+            : "",
+    });
+  }
+  return { items, keyless, usageNote: keenableUsageNote(data) };
+}
+
+async function keenableFetch(
+  cfg: SearchConfig,
+  urls: string[],
+): Promise<KeenableResult<KeenableFetchItem>> {
+  const { data, keyless } = await keenablePost(cfg, "/v1/fetch", { urls });
+  const raw = Array.isArray(data["results"]) ? data["results"] : [];
+  const items: KeenableFetchItem[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    items.push({
+      url: typeof o["url"] === "string" ? o["url"] : "",
+      title: typeof o["title"] === "string" ? o["title"] : "",
+      content: typeof o["content"] === "string" ? o["content"] : "",
+      description:
+        typeof o["description"] === "string" ? o["description"] : "",
+      truncated: o["truncated"] === true,
+      totalChars:
+        typeof o["total_chars"] === "number" ? o["total_chars"] : 0,
+      status: typeof o["status"] === "string" ? o["status"] : "",
+    });
+  }
+  return { items, keyless, usageNote: keenableUsageNote(data) };
+}
+
+/* 搜索结果落节点正文 / 进对话上下文的统一文本形状：编号、标题、
+   链接、发布时间、摘要，来源链接原样保留可点。 */
+function formatSearchResults(
+  query: string,
+  items: KeenableSearchItem[],
+  keyless: boolean,
+): string {
+  const head = `【联网搜索】${query}（Keenable ${keyless ? "免 Key 限速档" : "已填 Key"}，共 ${items.length} 条）`;
+  if (items.length === 0)
+    return `${head}\n没有搜到结果，换个查询词再试。`;
+  const lines = items.map((it, i) => {
+    const when = it.publishedAt ? `（${it.publishedAt.slice(0, 10)}）` : "";
+    const snip = it.snippet.trim().replace(/\s+/g, " ").slice(0, 600);
+    return `[${i + 1}] ${it.title}${when}\n${it.url}${snip ? `\n${snip}` : ""}`;
+  });
+  return `${head}\n\n${lines.join("\n\n")}`;
+}
+
+function formatFetchResults(
+  items: KeenableFetchItem[],
+  keyless: boolean,
+): string {
+  const head = `【抓取正文】Keenable ${keyless ? "免 Key 限速档" : "已填 Key"}，共 ${items.length} 页`;
+  if (items.length === 0) return `${head}\n没有抓到内容。`;
+  const lines = items.map((it) => {
+    const body = it.content.trim();
+    const note = it.truncated
+      ? `\n（正文较长已截断，原文约 ${it.totalChars} 字）`
+      : "";
+    return `## ${it.title || it.url}\n${it.url}\n\n${body || "（这一页没抓到正文）"}${note}`;
+  });
+  return `${head}\n\n${lines.join("\n\n---\n\n")}`;
+}
+
+/* 对话里「要求查资料」的识别：明确的搜索/查资料/联网措辞才触发，
+   普通创作闲聊不劫持。返回要搜的查询词（剥掉触发措辞），
+   不触发返回 null。消息里带网址且要求抓/看原文时走抓正文。 */
+function parseChatSearchIntent(text: string): {
+  mode: "search" | "fetch";
+  query: string;
+  urls: string[];
+} | null {
+  const t = text.trim();
+  if (!t) return null;
+  const urls = [...t.matchAll(/https?:\/\/[^\s，。；、）)」"']+/gi)].map(
+    (m) => m[0],
+  );
+  const wantsFetch =
+    urls.length > 0 &&
+    /抓|打开|看一下|看看|读一下|原文|正文|这个链接|这篇文章|fetch/i.test(t);
+  if (wantsFetch)
+    return { mode: "fetch", query: t.slice(0, 200), urls: urls.slice(0, 3) };
+  const trigger =
+    /^\/?(搜索|搜一下|检索)[:：\s]|帮我查|查一下|查查|查资料|上网查|联网查|联网搜|搜索一下|搜一下|最新消息|最新政策|最新规定|最新动态|现在.*(怎么样|如何|多少)|查一查/.test(
+      t,
+    );
+  if (!trigger) return null;
+  const query = t
+    .replace(
+      /^\/?(搜索|搜一下|检索)[:：\s]*/,
+      "",
+    )
+    .replace(/^(请)?(帮我|帮忙)?(上网|联网)?(查一下|查查|查一查|搜索一下|搜一下|查资料|查|搜)[:：\s]*/,
+      "")
+    .replace(/[？?。！!]+$/g, "")
+    .trim()
+    .slice(0, 200);
+  return { mode: "search", query: query || t.slice(0, 200), urls: [] };
 }
 
 /* 对话通道单次请求：POST {base}/chat/completions，取第一条回复
@@ -3683,6 +3967,7 @@ async function advanceExtVideoNode(
     }
     const key = `videos/node-${row.id}-${Date.now()}`;
     await ctx.blobs.put(key, out.bytes, { contentType: out.mime });
+    await cacheLazyMedia(ctx, fresh, out.bytes, out.mime);
     const res = probeMp4Resolution(out.bytes);
     const noteParts: string[] = [];
     const startNote = settings["extStartNote"] ?? "";
@@ -4026,6 +4311,7 @@ async function estimateBatchNode(
   else if (node.kind === "video") channel = "生视频";
   else if (node.kind === "audio") channel = "配音";
   else if (node.kind === "text") channel = "文本";
+  else if (node.kind === "search") channel = "搜索";
   if (modelSetting === "外部模型" || node.kind === "audio") {
     const ch: ExtChannel =
       node.kind === "image" ? "image" : node.kind === "video" ? "video" : "voice";
@@ -4033,6 +4319,7 @@ async function estimateBatchNode(
     model = (st["extModel"] ?? "").trim() || cfg.model || "外部模型（未配置）";
     channel = `外部${channel}`;
   }
+  if (node.kind === "search" && !model) model = "Keenable 搜索";
   if (!model) {
     model =
       node.kind === "image"
@@ -4107,6 +4394,2535 @@ async function estimateBatchNode(
     priceNote: `¥${rule.priceYuan}/千字符 × ${chars} 字`,
   };
 }
+
+/* ============ 懒人模式 / 一键漫剧（2027-01-01） ============
+   学习画境AI式工作流（生图/生视频/配音/无限画布/漫剧/智能助手/
+   多模型/自动归档）的功能流程并做懒人优化，只借鉴流程、不复制
+   代码或界面。编排状态存 jj_lazy_runs，全部产物仍落原有项目/
+   节点/连线/角色包，画布可继续精修。只留两个审核关：出图审核、
+   发布确认；付费/未知价通道未确认不调用，优先免费/内置。 */
+type LazyRunRow = typeof schema.jjLazyRuns.$inferSelect;
+type LazyProviderRow = typeof schema.jjApiProviders.$inferSelect;
+
+const lazyConfigIn = z.object({
+  story: z.string().trim().min(1).max(20000),
+  title: z.string().trim().max(60).default(""),
+  style: z
+    .enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"])
+    .default("3D国漫"),
+  episodes: z.number().int().min(1).max(60).default(12),
+  durationSec: z.number().int().min(30).max(300).default(120),
+  aspect: z.enum(["9:16", "16:9", "1:1"]).default("9:16"),
+  region: z.string().trim().max(40).default("中国大陆"),
+  channelMode: z
+    .enum(["free-first", "builtin", "external"])
+    .default("free-first"),
+  paidConfirmed: z.boolean().default(false),
+  negative: z.string().trim().max(500).default("文字、水印、logo、畸形手指、脸部漂移"),
+  promptStrength: z.number().int().min(0).max(100).default(70),
+  hd: z.boolean().default(true),
+  musicMood: z.string().trim().max(40).default("古风"),
+  voiceId: z.string().trim().max(80).default("female"),
+  skillIds: z.array(z.number()).max(30).default([]),
+  projectId: z.number().nullable().default(null),
+});
+type LazyConfig = z.infer<typeof lazyConfigIn>;
+
+const lazyRunOut = z.object({
+  id: z.number(),
+  projectId: z.number(),
+  projectName: z.string(),
+  title: z.string(),
+  story: z.string(),
+  configJson: z.string(),
+  status: z.string(),
+  stage: z.string(),
+  progress: z.number(),
+  message: z.string(),
+  error: z.string(),
+  currentEpisode: z.number(),
+  totalEpisodes: z.number(),
+  skillIds: z.array(z.number()),
+  costJson: z.string(),
+  complianceJson: z.string(),
+  publishJson: z.string(),
+  stateJson: z.string(),
+  finalNodeId: z.number().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+const lazyEstimateOut = z.object({
+  shotsPerEpisode: z.number(),
+  totalShots: z.number(),
+  assetImages: z.number(),
+  storyboardImages: z.number(),
+  videoClips: z.number(),
+  voiceChars: z.number(),
+  totalYuan: z.number(),
+  hasPaid: z.boolean(),
+  hasUnknown: z.boolean(),
+  needsPaidConfirm: z.boolean(),
+  summary: z.string(),
+  channels: z.array(
+    z.object({
+      channel: z.string(),
+      providerName: z.string(),
+      model: z.string(),
+      kind: z.enum(["free", "quota", "paid", "unknown", "unconfigured"]),
+      estYuan: z.number(),
+      note: z.string(),
+    }),
+  ),
+});
+type LazyEstimate = z.infer<typeof lazyEstimateOut>;
+
+function parseJsonObject(raw: string): Record<string, unknown> {
+  try {
+    const v: unknown = JSON.parse(raw || "{}");
+    return v && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseJsonArray(raw: string): unknown[] {
+  try {
+    const v: unknown = JSON.parse(raw || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function lazyConfigOf(run: LazyRunRow): LazyConfig {
+  const raw = parseJsonObject(run.configJson);
+  const parsed = lazyConfigIn.safeParse({
+    story: run.story || "未命名故事",
+    ...raw,
+    projectId: run.projectId,
+  });
+  return parsed.success
+    ? parsed.data
+    : lazyConfigIn.parse({ story: run.story || "未命名故事" });
+}
+
+function lazyRunToOut(run: LazyRunRow, projectName: string) {
+  return {
+    id: run.id,
+    projectId: run.projectId,
+    projectName,
+    title: run.title,
+    story: run.story,
+    configJson: run.configJson,
+    status: run.status,
+    stage: run.stage,
+    progress: run.progress,
+    message: run.message,
+    error: run.error,
+    currentEpisode: run.currentEpisode,
+    totalEpisodes: run.totalEpisodes,
+    skillIds: parseJsonArray(run.skillIdsJson).filter(
+      (x): x is number => typeof x === "number",
+    ),
+    costJson: run.costJson,
+    complianceJson: run.complianceJson,
+    publishJson: run.publishJson,
+    stateJson: run.stateJson,
+    finalNodeId: run.finalNodeId,
+    createdAt: run.createdAt.toISOString(),
+    updatedAt: run.updatedAt.toISOString(),
+  };
+}
+
+async function getLazyRun(db: DB, id: number): Promise<LazyRunRow> {
+  const rows = await db
+    .select()
+    .from(schema.jjLazyRuns)
+    .where(eq(schema.jjLazyRuns.id, id))
+    .limit(1);
+  const run = rows[0];
+  if (!run) throw new Error("懒人托管记录不存在");
+  return run;
+}
+
+async function updateLazyRun(
+  ctx: Ctx,
+  db: DB,
+  id: number,
+  patch: Partial<typeof schema.jjLazyRuns.$inferInsert>,
+): Promise<LazyRunRow> {
+  await db
+    .update(schema.jjLazyRuns)
+    .set({ ...patch, updatedAt: new Date() })
+    .where(eq(schema.jjLazyRuns.id, id));
+  ctx.invalidateQueries();
+  return getLazyRun(db, id);
+}
+
+function lazyProviderKind(
+  row: LazyProviderRow,
+): "free" | "paid" | "unknown" {
+  const hay = `${row.name} ${row.model} ${row.note}`.toLowerCase();
+  if (
+    /免费|free|资源包|新人福利|体验价|限时免费|kolors|cogview|cogvideo|agnes|腾讯云 tts|百炼.*免费|魔搭.*免费|智谱.*免费/.test(
+      hay,
+    )
+  )
+    return "free";
+  if (/z-image-turbo|qwen-image|minimax-h3|cosyvoice|moss-ttsd/.test(hay))
+    return "paid";
+  return "unknown";
+}
+
+interface LazyChannelPick {
+  channel: string;
+  providerName: string;
+  model: string;
+  kind: "free" | "quota" | "paid" | "unknown" | "unconfigured";
+  providerId: number;
+  note: string;
+}
+
+async function lazyPickChannel(
+  db: DB,
+  channel: ExtChannel,
+  mode: LazyConfig["channelMode"],
+): Promise<LazyChannelPick> {
+  const label = EXT_CHANNEL_LABEL[channel];
+  if (mode === "builtin" && channel === "image") {
+    return {
+      channel: label,
+      providerName: "Muse 内置",
+      model: "Muse 图片 · 高清",
+      kind: "quota",
+      providerId: 0,
+      note: "走 Muse 额度，不走外部付费接口",
+    };
+  }
+  if (mode === "builtin" && channel === "video") {
+    return {
+      channel: label,
+      providerName: "Muse 内置",
+      model: "Muse Video",
+      kind: "quota",
+      providerId: 0,
+      note: "走 Muse 额度，不走外部付费接口",
+    };
+  }
+  const rows = await db
+    .select()
+    .from(schema.jjApiProviders)
+    .where(eq(schema.jjApiProviders.channel, channel))
+    .orderBy(
+      asc(schema.jjApiProviders.sortOrder),
+      asc(schema.jjApiProviders.id),
+    );
+  const ready = rows.filter(
+    (r) => r.enabled === 1 && r.baseUrl.trim() && r.apiKey.trim() && r.model.trim(),
+  );
+  const chosen =
+    mode === "external"
+      ? ready[0]
+      : (ready.find((r) => lazyProviderKind(r) === "free") ?? undefined);
+  if (chosen) {
+    const kind = lazyProviderKind(chosen);
+    return {
+      channel: label,
+      providerName: chosen.name || "外部供应商",
+      model: chosen.model,
+      kind,
+      providerId: chosen.id,
+      note:
+        kind === "free"
+          ? "已配置免费/免费额度通道；额度耗尽会如实报错，不自动转付费"
+          : kind === "paid"
+            ? "付费通道，必须先确认预计费用"
+            : "价格口径未知，必须先确认后才调用",
+    };
+  }
+  if (channel === "image" || channel === "video") {
+    return {
+      channel: label,
+      providerName: "Muse 内置（自动降级）",
+      model: channel === "image" ? "Muse 图片 · 高清" : "Muse Video",
+      kind: "quota",
+      providerId: 0,
+      note:
+        mode === "external"
+          ? "外部通道未配置可用 Key，已降级到 Muse 内置额度"
+          : "没有可用的免费外部通道，已降级到 Muse 内置额度",
+    };
+  }
+  return {
+    channel: label,
+    providerName: "未配置",
+    model: "",
+    kind: "unconfigured",
+    providerId: 0,
+    note: "配音没有内置通道；请到外部模型填免费配音 Key，或先只出字幕版",
+  };
+}
+
+async function lazyEstimate(
+  db: DB,
+  config: LazyConfig,
+  actual?: { assets: number; shots: number; voiceChars: number },
+): Promise<LazyEstimate> {
+  const shotsPerEpisode =
+    actual?.shots ?? Math.max(4, Math.min(24, Math.round(config.durationSec / 7.5)));
+  const assetImages = actual?.assets ?? 6;
+  const voiceChars =
+    actual?.voiceChars ??
+    Math.round(config.durationSec * 4 * config.episodes);
+  const picks = await Promise.all([
+    lazyPickChannel(db, "image", config.channelMode),
+    lazyPickChannel(db, "video", config.channelMode),
+    lazyPickChannel(db, "voice", config.channelMode),
+  ]);
+  const rules = await loadPriceRules(db);
+  const counts = [
+    assetImages + shotsPerEpisode * config.episodes,
+    shotsPerEpisode * config.episodes,
+    voiceChars,
+  ];
+  const channels = picks.map((pick, i) => {
+    let estYuan = 0;
+    let note = pick.note;
+    if (pick.kind === "paid") {
+      const rule = rules.find((r) =>
+        pick.model.toLowerCase().includes(r.modelPattern.toLowerCase()),
+      );
+      if (rule?.unit === "per_image") estYuan = rule.priceYuan * (counts[i] ?? 0);
+      else if (rule?.unit === "per_second")
+        estYuan = rule.priceYuan * config.durationSec * config.episodes;
+      else if (rule?.unit === "per_kchar")
+        estYuan = rule.priceYuan * ((counts[i] ?? 0) / 1000);
+      else note = `${note}；单价表没有真实价，金额未计入，不能当免费`;
+      estYuan = Math.round(estYuan * 100) / 100;
+    }
+    return {
+      channel: pick.channel,
+      providerName: pick.providerName,
+      model: pick.model,
+      kind: pick.kind,
+      estYuan,
+      note,
+    };
+  });
+  const hasPaid = channels.some((c) => c.kind === "paid");
+  const hasUnknown = channels.some((c) => c.kind === "unknown");
+  const totalYuan =
+    Math.round(channels.reduce((sum, c) => sum + c.estYuan, 0) * 100) / 100;
+  return {
+    shotsPerEpisode,
+    totalShots: shotsPerEpisode * config.episodes,
+    assetImages,
+    storyboardImages: shotsPerEpisode * config.episodes,
+    videoClips: shotsPerEpisode * config.episodes,
+    voiceChars,
+    totalYuan,
+    hasPaid,
+    hasUnknown,
+    needsPaidConfirm: (hasPaid || hasUnknown) && !config.paidConfirmed,
+    summary: hasPaid || hasUnknown
+      ? `预计 ${shotsPerEpisode} 镜/集，共 ${shotsPerEpisode * config.episodes} 镜；含付费或未知价通道，未确认不调用。已知单价合计约 ¥${totalYuan}，未知价未计入。`
+      : `预计 ${shotsPerEpisode} 镜/集，共 ${shotsPerEpisode * config.episodes} 镜；当前走免费/免费额度或 Muse 额度，已知费用 ¥0。免费额度耗尽会停下报错，不自动转付费。`,
+    channels,
+  };
+}
+
+interface LazyComplianceItem {
+  level: "red" | "yellow" | "green";
+  title: string;
+  detail: string;
+}
+
+function lazyCompliance(
+  config: LazyConfig,
+  rawText: string,
+): LazyComplianceItem[] {
+  /* 否定语境不是风险：剧本自查与负面词常写「不要未成年感/无军事
+     符号/没有擦边」，先剥掉这些片段再扫，避免误报红灯停工。 */
+  const text = rawText
+    .replace(
+      /(不要|不得|禁止|避免|没有|无|非)[^，。；、\n]{0,12}(未成年|军事|擦边|拜金|迷信|脏话|血腥|军装|军令)/g,
+      "",
+    )
+    .replace(/未成年感/g, "")
+    .replace(/(无|没有)敏感符号/g, "");
+  const items: LazyComplianceItem[] = [];
+  const checks: {
+    level: "red" | "yellow";
+    title: string;
+    pattern: RegExp;
+    detail: string;
+  }[] = [
+    {
+      level: "red",
+      title: "未成年风险",
+      pattern: /未成年|小学生|初中生|高中生|(?<!\d)(?:1[0-7]|[1-9])\s*岁/,
+      detail: "检出未成年或具体低龄表述。漫剧主角应改为成年，改完再继续。",
+    },
+    {
+      level: "red",
+      title: "军事定性风险",
+      pattern: /军装|司令|军令|士兵|部队|枪口|格杀勿论|叛逃|哗变|军事/,
+      detail: "检出军事符号或表述，可能触发特殊题材定性。建议换成中性江湖/职场冲突。",
+    },
+    {
+      level: "red",
+      title: "擦边风险",
+      pattern: /擦边|裸露|床戏|性感诱惑|包养/,
+      detail: "检出擦边表述，建议改成端庄、克制的情感表达。",
+    },
+    {
+      level: "red",
+      title: "拜金/赌博风险",
+      pattern: /拜金|赌博|一夜暴富|豪门继承/,
+      detail: "检出拜金或赌博导向，建议弱化金钱崇拜与投机情节。",
+    },
+    {
+      level: "red",
+      title: "迷信风险",
+      pattern: /算命|风水转运|鬼神附体|招魂|改命/,
+      detail: "检出迷信表述，建议改成民俗氛围或科学解释。",
+    },
+    {
+      level: "yellow",
+      title: "暴力呈现提醒",
+      pattern: /打斗|刀剑|复仇|死亡|鲜血|追杀/,
+      detail: "有冲突或兵器情节。画面以卸械、避让、救人为主，避免血腥特写。",
+    },
+    {
+      level: "yellow",
+      title: "婚恋呈现提醒",
+      pattern: /恋爱|结婚|离婚|前任|暧昧/,
+      detail: "有婚恋情节。保持成年、健康、克制，不做拜金或羞辱表达。",
+    },
+  ];
+  for (const check of checks) {
+    if (check.pattern.test(text)) {
+      items.push({
+        level: check.level,
+        title: check.title,
+        detail: check.detail,
+      });
+    }
+  }
+  items.push(
+    {
+      level: "green",
+      title: "AI 生成标识",
+      detail: "合成时前 4 秒明显显示「AI 生成」，之后保留小标识；发布时仍要勾选平台 AI 声明。",
+    },
+    {
+      level: "green",
+      title: "成片规格",
+      detail:
+        config.aspect === "9:16"
+          ? "默认 1080×1920、25fps 竖屏。"
+          : config.aspect === "16:9"
+            ? "默认 1920×1080、25fps 横屏。"
+            : "默认 1080×1080、25fps 方形。",
+    },
+    {
+      level: "green",
+      title: "双封面",
+      detail: "生成封面图后可下载红果 7:10（1050×1500）与抖音 2:3（960×1440）裁切版。",
+    },
+    {
+      level: "green",
+      title: "发布人工确认",
+      detail: "成片和文案只停在待确认，绝不自动发布到任何平台。",
+    },
+  );
+  return items;
+}
+
+function lazyNodeSettings(
+  run: LazyRunRow,
+  role: string,
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  return {
+    lazyRunId: String(run.id),
+    lazyRole: role,
+    lazyEpisode: String(run.currentEpisode),
+    reviewStatus: "pending",
+    ...extra,
+  };
+}
+
+async function lazyUpsertNode(
+  db: DB,
+  run: LazyRunRow,
+  key: string,
+  values: {
+    kind: NodeRow["kind"];
+    title: string;
+    prompt?: string;
+    content?: string;
+    x: number;
+    y: number;
+    w?: number;
+    h?: number;
+    settings: Record<string, string>;
+    timelineOrder?: number;
+    tags?: string[];
+    preserveMediaPrompt?: boolean;
+  },
+): Promise<NodeRow> {
+  const siblings = await db
+    .select()
+    .from(schema.jjNodes)
+    .where(eq(schema.jjNodes.projectId, run.projectId));
+  const existing = siblings.find((n) => {
+    const s = parseSettings(n);
+    return s["lazyRunId"] === String(run.id) && s["lazyKey"] === key;
+  });
+  const settings = { ...values.settings, lazyKey: key };
+  if (existing) {
+    const oldSettings = parseSettings(existing);
+    const mergedSettings = {
+      ...settings,
+      ...(oldSettings["reviewStatus"]
+        ? { reviewStatus: oldSettings["reviewStatus"] }
+        : {}),
+      ...(oldSettings["genStartedAt"]
+        ? { genStartedAt: oldSettings["genStartedAt"] }
+        : {}),
+    };
+    const keepPrompt =
+      values.preserveMediaPrompt && existing.blobKey
+        ? existing.prompt
+        : (values.prompt ?? existing.prompt);
+    await db
+      .update(schema.jjNodes)
+      .set({
+        title: values.title,
+        prompt: keepPrompt,
+        content: values.content ?? existing.content,
+        settingsJson: JSON.stringify(mergedSettings),
+        timelineOrder: values.timelineOrder ?? existing.timelineOrder,
+        tagsJson: JSON.stringify(values.tags ?? parseTagsJson(existing.tagsJson)),
+      })
+      .where(eq(schema.jjNodes.id, existing.id));
+    return (await getNode(db, existing.id)) ?? existing;
+  }
+  const maxZ = siblings.reduce((m, n) => Math.max(m, n.z), 0);
+  const inserted = await db
+    .insert(schema.jjNodes)
+    .values({
+      projectId: run.projectId,
+      kind: values.kind,
+      x: values.x,
+      y: values.y,
+      w: values.w ?? 320,
+      h: values.h ?? 220,
+      z: maxZ + 1,
+      title: values.title,
+      prompt: values.prompt ?? "",
+      content: values.content ?? "",
+      status:
+        values.kind === "text" && (values.content ?? "").trim()
+          ? "done"
+          : "idle",
+      settingsJson: JSON.stringify(settings),
+      timelineOrder: values.timelineOrder ?? null,
+      favorite: values.tags?.includes("懒人资产") ? 1 : 0,
+      tagsJson: JSON.stringify(values.tags ?? []),
+    })
+    .returning();
+  const row = inserted[0];
+  if (!row) throw new Error("懒人模式节点创建失败");
+  return row;
+}
+
+async function lazyEnsureEdge(
+  db: DB,
+  projectId: number,
+  fromNodeId: number,
+  toNodeId: number,
+): Promise<void> {
+  if (fromNodeId === toNodeId) return;
+  const rows = await db
+    .select()
+    .from(schema.jjEdges)
+    .where(eq(schema.jjEdges.projectId, projectId));
+  if (
+    rows.some((e) => e.fromNodeId === fromNodeId && e.toNodeId === toNodeId)
+  )
+    return;
+  await db.insert(schema.jjEdges).values({ projectId, fromNodeId, toNodeId });
+}
+
+async function lazyRunNodes(db: DB, run: LazyRunRow): Promise<NodeRow[]> {
+  const rows = await db
+    .select()
+    .from(schema.jjNodes)
+    .where(eq(schema.jjNodes.projectId, run.projectId))
+    .orderBy(asc(schema.jjNodes.id));
+  return rows.filter(
+    (n) => parseSettings(n)["lazyRunId"] === String(run.id),
+  );
+}
+
+function lazyPublishCopy(
+  title: string,
+  logline: string,
+  episode: number,
+  style: string,
+): Record<string, { title: string; body: string; tags: string }> {
+  const baseTitle = title || "未命名漫剧";
+  const hook = logline || "一句话开剧，自动托管成片。";
+  return {
+    douyin: {
+      title: `${baseTitle} 第${episode}集｜${hook.slice(0, 28)}`,
+      body: `${hook}\n${style}漫剧更新中，下一集继续。`,
+      tags: "#AI漫剧 #原创漫剧 #漫剧推荐",
+    },
+    xiaohongshu: {
+      title: `${baseTitle} EP${episode}｜${hook.slice(0, 24)}`,
+      body: `${hook}\n画风：${style}。喜欢这种题材的蹲后续。`,
+      tags: "#AI漫剧 #原创故事 #追剧日常",
+    },
+    kuaishou: {
+      title: `${baseTitle} 第${episode}集`,
+      body: `${hook} 看完告诉我想不想追下一集。`,
+      tags: "#AI漫剧 #短剧 #原创漫剧",
+    },
+    bilibili: {
+      title: `【AI漫剧】${baseTitle} 第${episode}集`,
+      body: `${hook}\n本集为 AI 生成漫剧，欢迎交流剧情与画风。`,
+      tags: "AI漫剧,原创漫剧,国漫",
+    },
+  };
+}
+
+const lazyTextSchema = z.object({
+  title: z.string().min(1).max(60),
+  logline: z.string().min(1).max(300),
+  outline: z.string().min(1).max(12000),
+  episodes: z
+    .array(
+      z.object({
+        number: z.number().int().min(1),
+        title: z.string().min(1).max(80),
+        summary: z.string().min(1).max(1000),
+      }),
+    )
+    .min(1)
+    .max(60),
+  script: z.string().min(1).max(20000),
+  assets: z
+    .array(
+      z.object({
+        type: z.enum(["character", "scene", "prop"]),
+        name: z.string().min(1).max(40),
+        description: z.string().min(1).max(1200),
+        face: z.string().max(300).default(""),
+        hair: z.string().max(300).default(""),
+        features: z.string().max(300).default(""),
+        body: z.string().max(300).default(""),
+        outfit: z.string().max(300).default(""),
+        signature: z.string().max(300).default(""),
+        negative: z.string().max(300).default(""),
+        voice: z.string().max(300).default(""),
+      }),
+    )
+    .min(2)
+    .max(10),
+  shots: z
+    .array(
+      z.object({
+        number: z.number().int().min(1),
+        scene: z.string().min(1).max(200),
+        shotSize: z.string().min(1).max(40),
+        camera: z.string().min(1).max(120),
+        action: z.string().min(1).max(1000),
+        dialogue: z.string().max(500).default(""),
+        narration: z.string().max(500).default(""),
+        durationSec: z.number().min(3).max(15),
+        assetNames: z.array(z.string().max(40)).max(6).default([]),
+        imagePrompt: z.string().min(1).max(2000),
+        videoPrompt: z.string().min(1).max(2000),
+      }),
+    )
+    .min(4)
+    .max(24),
+});
+
+async function lazyTextStage(
+  ctx: Ctx,
+  db: DB,
+  runIn: LazyRunRow,
+  force: boolean,
+): Promise<LazyRunRow> {
+  let run = runIn;
+  const config = lazyConfigOf(run);
+  const existing = await lazyRunNodes(db, run);
+  const hasStoryboard = existing.some(
+    (n) =>
+      parseSettings(n)["lazyRole"] === "storyboard" &&
+      Number(parseSettings(n)["lazyEpisode"] ?? 0) === run.currentEpisode &&
+      n.content.trim(),
+  );
+  if (hasStoryboard && !force) {
+    return updateLazyRun(ctx, db, run.id, {
+      status: "waiting_image_review",
+      stage: "image_review",
+      progress: Math.max(run.progress, 45),
+      message: `第 ${run.currentEpisode} 集大纲、剧本、资产和分镜已存在，跳过重复生成，停在出图审核关。`,
+      error: "",
+    });
+  }
+  const estimate = await lazyEstimate(db, config);
+  if (estimate.needsPaidConfirm) {
+    return updateLazyRun(ctx, db, run.id, {
+      status: "paused",
+      stage: "outline",
+      progress: 5,
+      message: "生成前成本预估含付费或未知价通道，未确认前不调用。请确认费用或改免费优先。",
+      costJson: JSON.stringify(estimate),
+      error: "",
+    });
+  }
+  const preliminary = lazyCompliance(config, `${run.story}\n${config.title}`);
+  const state = parseJsonObject(run.stateJson);
+  if (
+    preliminary.some((i) => i.level === "red") &&
+    state["complianceOverride"] !== true
+  ) {
+    return updateLazyRun(ctx, db, run.id, {
+      status: "paused",
+      stage: "compliance",
+      progress: 5,
+      message: "过审预检有红灯，已停下等你改故事或明确确认风险。",
+      complianceJson: JSON.stringify(preliminary),
+      costJson: JSON.stringify(estimate),
+      error: "",
+    });
+  }
+  run = await updateLazyRun(ctx, db, run.id, {
+    status: "running",
+    stage: "outline",
+    progress: 12,
+    message: `正在生成大纲、第 ${run.currentEpisode} 集剧本、资产清单和分镜表…`,
+    error: "",
+    costJson: JSON.stringify(estimate),
+  });
+  const skillIds = parseJsonArray(run.skillIdsJson).filter(
+    (x): x is number => typeof x === "number",
+  );
+  const skillRows = await db
+    .select()
+    .from(schema.jjSkills)
+    .where(eq(schema.jjSkills.enabled, 1));
+  const pickedSkills = skillRows.filter((s) => skillIds.includes(s.id));
+  const skillInfo = buildJjSkillBlock(pickedSkills);
+  const shotsTarget = estimate.shotsPerEpisode;
+  const completeOnce = () =>
+    ctx.inference.complete(
+      [
+      `故事输入：${run.story}`,
+      `剧名偏好：${config.title || "请起一个贴切剧名"}`,
+      `画风：${config.style}；总集数：${config.episodes}；当前集：第 ${run.currentEpisode} 集；单集时长：约 ${config.durationSec} 秒；画幅：${config.aspect}；地区口径：${config.region}`,
+      `目标镜数：${shotsTarget} 镜，每镜 3-15 秒，总时长尽量贴近 ${config.durationSec} 秒。`,
+      skillInfo.block
+        ? `本轮勾选技能（遵循其流程，与合规铁律冲突时以铁律为准）：\n${skillInfo.block}`
+        : "",
+      "请完成：全剧大纲、每集标题与梗概、当前集完整剧本、角色/场景/道具资产清单、当前集分镜表。",
+      "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
+      "资产要能跨集复用：角色写清面部、发型、五官、体型、服装、标志物、负面词和音色；场景写固定布局与光线；道具写形状材质与标志。",
+      "分镜每镜写景别、运镜、动作、台词、旁白、时长、涉及资产名、出图提示词、视频提示词。视频提示词写清动作受力、镜头跟随和承接上一镜，不写隔空比划。",
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
+    {
+      system:
+        "你是九尾懒人漫剧工坊的总编剧与分镜导演。只输出结构化成品，不解释。故事完整、钩子明确、台词口语化，资产与分镜可直接进入生成流水线。",
+        schema: lazyTextSchema,
+        timeout_secs: 240,
+      },
+    );
+  let result: Awaited<ReturnType<typeof completeOnce>>;
+  try {
+    result = await completeOnce();
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/timed out|timeout/i.test(msg)) throw e;
+    /* 推理超时自动重试一次（沙箱实测第二次可成），仍失败如实报错。 */
+    result = await completeOnce();
+  }
+  const title = (config.title || result.title).slice(0, 60);
+  const picks = {
+    image: await lazyPickChannel(db, "image", config.channelMode),
+    video: await lazyPickChannel(db, "video", config.channelMode),
+    voice: await lazyPickChannel(db, "voice", config.channelMode),
+  };
+  const siblings = await db
+    .select()
+    .from(schema.jjNodes)
+    .where(eq(schema.jjNodes.projectId, run.projectId));
+  const baseX =
+    siblings.length === 0
+      ? 60
+      : Math.max(...siblings.map((n) => n.x + n.w)) + 160;
+  const ep = run.currentEpisode;
+  const epY = 80 + (ep - 1) * (Math.max(result.shots.length, result.assets.length) * 250 + 420);
+  const guide = await lazyUpsertNode(db, run, "guide", {
+    kind: "text",
+    title: `懒人托管说明·${title}`,
+    prompt: run.story,
+    content: [
+      `《${title}》懒人模式托管`,
+      `一句话：${result.logline}`,
+      `画风：${config.style}；${config.episodes} 集；单集约 ${config.durationSec} 秒；画幅 ${config.aspect}；地区 ${config.region}`,
+      "两个审核关：①资产图/分镜图/封面生成后先审核，通过才做视频；②成片和发布文案生成后停在待确认，绝不自动发布。",
+      `通道：生图 ${picks.image.providerName} ${picks.image.model}；生视频 ${picks.video.providerName} ${picks.video.model}；配音 ${picks.voice.providerName} ${picks.voice.model}`,
+      skillInfo.usedNames.length
+        ? `本轮技能：${skillInfo.usedNames.join("、")}`
+        : "本轮未勾选技能",
+    ].join("\n"),
+    x: baseX,
+    y: epY,
+    settings: lazyNodeSettings(run, "guide"),
+    tags: ["懒人模式"],
+  });
+  const outline = await lazyUpsertNode(db, run, "outline", {
+    kind: "text",
+    title: `全剧大纲·${title}`,
+    prompt: run.story,
+    content: `${result.outline}\n\n分集梗概：\n${result.episodes
+      .map((e) => `第 ${e.number} 集《${e.title}》：${e.summary}`)
+      .join("\n")}`,
+    x: baseX + 380,
+    y: epY,
+    settings: lazyNodeSettings(run, "outline"),
+    tags: ["懒人模式", "大纲"],
+  });
+  const script = await lazyUpsertNode(db, run, `script-ep${ep}`, {
+    kind: "text",
+    title: `第${ep}集剧本·${result.episodes.find((e) => e.number === ep)?.title ?? title}`,
+    prompt: result.logline,
+    content: result.script,
+    x: baseX + 760,
+    y: epY,
+    settings: lazyNodeSettings(run, "script"),
+    tags: ["懒人模式", "剧本"],
+  });
+  await lazyEnsureEdge(db, run.projectId, guide.id, outline.id);
+  await lazyEnsureEdge(db, run.projectId, outline.id, script.id);
+
+  const assetList = await lazyUpsertNode(db, run, "asset-list", {
+    kind: "text",
+    title: `资产清单·${title}`,
+    prompt: result.logline,
+    content: result.assets
+      .map(
+        (a) =>
+          `${a.type === "character" ? "角色" : a.type === "scene" ? "场景" : "道具"}「${a.name}」：${a.description}${a.voice ? `；音色：${a.voice}` : ""}`,
+      )
+      .join("\n"),
+    x: baseX + 1140,
+    y: epY,
+    settings: lazyNodeSettings(run, "asset-list"),
+    tags: ["懒人模式", "资产"],
+  });
+  await lazyEnsureEdge(db, run.projectId, script.id, assetList.id);
+
+  const assetNodes = new Map<string, NodeRow>();
+  const packNodes = new Map<string, NodeRow>();
+  for (let i = 0; i < result.assets.length; i++) {
+    const asset = result.assets[i] as (typeof result.assets)[number];
+    let packId = 0;
+    if (asset.type === "character") {
+      const packName = `${title}·${asset.name}`.slice(0, 60);
+      const packs = await db.select().from(schema.jjCharacterPacks);
+      const existingPack = packs.find((p) => p.name === packName);
+      const packValues = {
+        name: packName,
+        refType: "subject" as const,
+        lockStrength: "strong" as const,
+        face: asset.face,
+        hair: asset.hair,
+        features: asset.features,
+        body: asset.body,
+        outfit: asset.outfit,
+        signature: asset.signature,
+        negative: asset.negative || config.negative,
+        updatedAt: new Date(),
+      };
+      if (existingPack) {
+        packId = existingPack.id;
+        await db
+          .update(schema.jjCharacterPacks)
+          .set(packValues)
+          .where(eq(schema.jjCharacterPacks.id, packId));
+      } else {
+        const inserted = await db
+          .insert(schema.jjCharacterPacks)
+          .values(packValues)
+          .returning({ id: schema.jjCharacterPacks.id });
+        packId = inserted[0]?.id ?? 0;
+      }
+      const packNode = await lazyUpsertNode(
+        db,
+        run,
+        `pack-${asset.name}`,
+        {
+          kind: "text",
+          title: `角色锁定·${asset.name}`,
+          prompt: asset.description,
+          content: [
+            `角色：${asset.name}`,
+            asset.face ? `面部：${asset.face}` : "",
+            asset.hair ? `发型：${asset.hair}` : "",
+            asset.features ? `五官：${asset.features}` : "",
+            asset.body ? `体型：${asset.body}` : "",
+            asset.outfit ? `服装：${asset.outfit}` : "",
+            asset.signature ? `标志物：${asset.signature}` : "",
+            asset.voice ? `音色：${asset.voice}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          x: baseX + 1140,
+          y: epY + 280 + i * 250,
+          settings: lazyNodeSettings(run, "character-pack", {
+            characterPackId: String(packId),
+            assetName: asset.name,
+            assetType: asset.type,
+          }),
+          tags: ["懒人模式", "角色锁定"],
+        },
+      );
+      packNodes.set(asset.name, packNode);
+    }
+    const imageSettings: Record<string, string> =
+      picks.image.providerId > 0
+        ? {
+            model: "外部模型",
+            extProviderId: String(picks.image.providerId),
+            extModel: picks.image.model,
+          }
+        : { model: config.hd ? "Muse 图片 · 高清" : "Muse 图片" };
+    const assetNode = await lazyUpsertNode(db, run, `asset-${asset.type}-${asset.name}`, {
+      kind: "image",
+      title: `资产·${asset.name}`,
+      prompt: `${config.style}，${asset.description}。统一画风，主体完整清晰，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}。画面无文字、无字幕、无水印、无 logo。`,
+      content: asset.description,
+      x: baseX + 1520,
+      y: epY + i * 250,
+      settings: lazyNodeSettings(run, "asset", {
+        ...imageSettings,
+        aspect: asset.type === "scene" ? config.aspect : "9:16",
+        assetName: asset.name,
+        assetType: asset.type,
+        characterPackId: packId ? String(packId) : "",
+        negative: asset.negative || config.negative,
+        promptStrength: String(config.promptStrength),
+      }),
+      tags: ["懒人模式", "懒人资产", asset.type],
+      preserveMediaPrompt: true,
+    });
+    assetNodes.set(asset.name, assetNode);
+    await lazyEnsureEdge(db, run.projectId, assetList.id, assetNode.id);
+    const packNode = packNodes.get(asset.name);
+    if (packNode) await lazyEnsureEdge(db, run.projectId, packNode.id, assetNode.id);
+  }
+
+  const storyboardText = result.shots
+    .map(
+      (s) =>
+        `镜 ${s.number}｜${s.scene}｜${s.shotSize}｜${s.camera}｜${s.durationSec}秒\n动作：${s.action}\n台词：${s.dialogue || "（无）"}\n旁白：${s.narration || "（无）"}\n资产：${s.assetNames.join("、") || "（无）"}`,
+    )
+    .join("\n\n");
+  const storyboard = await lazyUpsertNode(db, run, `storyboard-ep${ep}`, {
+    kind: "text",
+    title: `第${ep}集分镜表·${title}`,
+    prompt: result.logline,
+    content: storyboardText,
+    x: baseX + 1900,
+    y: epY,
+    settings: lazyNodeSettings(run, "storyboard"),
+    tags: ["懒人模式", "分镜表"],
+  });
+  await lazyEnsureEdge(db, run.projectId, script.id, storyboard.id);
+  for (const assetNode of assetNodes.values()) {
+    await lazyEnsureEdge(db, run.projectId, assetNode.id, storyboard.id);
+  }
+
+  let subtitleCursor = 0;
+  const subtitleLines: string[] = [];
+  const finalNode = await lazyUpsertNode(db, run, `final-ep${ep}`, {
+    kind: "video",
+    title: `第${ep}集成片·${title}`,
+    prompt: `整集合成：逐镜视频+配音+烧录字幕+${config.musicMood}氛围配乐+AI生成标识，${config.aspect === "9:16" ? "1080×1920" : config.aspect === "16:9" ? "1920×1080" : "1080×1080"}，25fps。`,
+    content: "",
+    x: baseX + 3420,
+    y: epY,
+    settings: lazyNodeSettings(run, "final", {
+      aspect: config.aspect,
+      duration: `${config.durationSec}s`,
+      model: "懒人合成",
+    }),
+    tags: ["懒人模式", "成片"],
+    preserveMediaPrompt: true,
+  });
+
+  for (let i = 0; i < result.shots.length; i++) {
+    const shot = result.shots[i] as (typeof result.shots)[number];
+    const y = epY + i * 250;
+    const imageSettings: Record<string, string> =
+      picks.image.providerId > 0
+        ? {
+            model: "外部模型",
+            extProviderId: String(picks.image.providerId),
+            extModel: picks.image.model,
+          }
+        : { model: config.hd ? "Muse 图片 · 高清" : "Muse 图片" };
+    const shotImage = await lazyUpsertNode(
+      db,
+      run,
+      `shot-image-ep${ep}-${shot.number}`,
+      {
+        kind: "image",
+        title: `第${ep}集镜${shot.number}分镜图·${shot.scene.slice(0, 18)}`,
+        prompt: `${config.style}，${shot.imagePrompt}。景别：${shot.shotSize}；运镜参考：${shot.camera}。提示词强度 ${config.promptStrength}。避免：${config.negative}。画面无文字、无字幕、无水印、无 logo。`,
+        content: `${shot.action}\n台词：${shot.dialogue}\n旁白：${shot.narration}`,
+        x: baseX + 2280,
+        y,
+        settings: lazyNodeSettings(run, "shot-image", {
+          ...imageSettings,
+          aspect: config.aspect,
+          shot: String(shot.number),
+          durationSec: String(shot.durationSec),
+          shotSize: shot.shotSize,
+          camera: shot.camera,
+          dialogue: shot.dialogue,
+          narration: shot.narration,
+          assetNames: shot.assetNames.join("、"),
+          negative: config.negative,
+          promptStrength: String(config.promptStrength),
+        }),
+        timelineOrder: ep * 1000 + shot.number,
+        tags: ["懒人模式", "分镜图"],
+        preserveMediaPrompt: true,
+      },
+    );
+    const videoSettings: Record<string, string> =
+      picks.video.providerId > 0
+        ? {
+            model: "外部模型",
+            extProviderId: String(picks.video.providerId),
+            extModel: picks.video.model,
+          }
+        : { model: config.hd ? "Muse Video · 高清" : "Muse Video" };
+    const shotVideo = await lazyUpsertNode(
+      db,
+      run,
+      `shot-video-ep${ep}-${shot.number}`,
+      {
+        kind: "video",
+        title: `第${ep}集镜${shot.number}视频·${shot.scene.slice(0, 18)}`,
+        prompt: `${config.style}，${shot.videoPrompt}。景别：${shot.shotSize}；运镜：${shot.camera}；时长约 ${shot.durationSec} 秒。承接上一镜结尾姿态与场景状态。画面无文字、无字幕、无水印、无 logo。`,
+        content: shot.action,
+        x: baseX + 2660,
+        y,
+        settings: lazyNodeSettings(run, "shot-video", {
+          ...videoSettings,
+          aspect: config.aspect,
+          duration: `${Math.round(shot.durationSec)}s`,
+          shot: String(shot.number),
+          durationSec: String(shot.durationSec),
+          shotSize: shot.shotSize,
+          camera: shot.camera,
+          dialogue: shot.dialogue,
+          narration: shot.narration,
+          assetNames: shot.assetNames.join("、"),
+        }),
+        timelineOrder: ep * 1000 + shot.number,
+        tags: ["懒人模式", "逐镜视频"],
+        preserveMediaPrompt: true,
+      },
+    );
+    const voiceText = [shot.narration, shot.dialogue]
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join("。");
+    const voiceSettings: Record<string, string> =
+      picks.voice.providerId > 0
+        ? {
+            extProviderId: String(picks.voice.providerId),
+            extModel: picks.voice.model,
+            voice: config.voiceId,
+          }
+        : { voice: config.voiceId };
+    const shotAudio = await lazyUpsertNode(
+      db,
+      run,
+      `shot-audio-ep${ep}-${shot.number}`,
+      {
+        kind: "audio",
+        title: `第${ep}集镜${shot.number}配音`,
+        prompt: voiceText,
+        content: voiceText,
+        x: baseX + 3040,
+        y,
+        settings: lazyNodeSettings(run, "shot-audio", {
+          ...voiceSettings,
+          shot: String(shot.number),
+          durationSec: String(shot.durationSec),
+          dialogue: shot.dialogue,
+          narration: shot.narration,
+        }),
+        timelineOrder: ep * 1000 + shot.number,
+        tags: ["懒人模式", "配音"],
+        preserveMediaPrompt: true,
+      },
+    );
+    await lazyEnsureEdge(db, run.projectId, storyboard.id, shotImage.id);
+    await lazyEnsureEdge(db, run.projectId, shotImage.id, shotVideo.id);
+    await lazyEnsureEdge(db, run.projectId, shotAudio.id, shotVideo.id);
+    await lazyEnsureEdge(db, run.projectId, shotVideo.id, finalNode.id);
+    for (const name of shot.assetNames) {
+      const assetNode = assetNodes.get(name);
+      if (assetNode) {
+        await lazyEnsureEdge(db, run.projectId, assetNode.id, shotImage.id);
+        await lazyEnsureEdge(db, run.projectId, assetNode.id, shotVideo.id);
+      }
+      const packNode = packNodes.get(name);
+      if (packNode) {
+        await lazyEnsureEdge(db, run.projectId, packNode.id, shotImage.id);
+        await lazyEnsureEdge(db, run.projectId, packNode.id, shotVideo.id);
+      }
+    }
+    const subtitle = voiceText || shot.action;
+    subtitleLines.push(
+      `${shot.number}\n${subtitleCursor.toFixed(2)} --> ${(subtitleCursor + shot.durationSec).toFixed(2)}\n${subtitle}`,
+    );
+    subtitleCursor += shot.durationSec;
+  }
+
+  const subtitleNode = await lazyUpsertNode(db, run, `subtitle-ep${ep}`, {
+    kind: "text",
+    title: `第${ep}集字幕·${title}`,
+    prompt: "逐镜字幕时间轴，合成时烧录进成片。",
+    content: subtitleLines.join("\n\n"),
+    x: baseX + 3420,
+    y: epY + 280,
+    settings: lazyNodeSettings(run, "subtitle"),
+    tags: ["懒人模式", "字幕"],
+  });
+  await lazyEnsureEdge(db, run.projectId, subtitleNode.id, finalNode.id);
+
+  const coverPrompt = `${config.style}漫剧封面，主角与核心冲突同框，画面有冲击力，竖版构图，标题留白区域干净。故事：${result.logline}。避免：${config.negative}。画面无文字、无字幕、无水印、无 logo。`;
+  for (const cover of [
+    { key: `cover-hongguo-ep${ep}`, title: `红果封面7比10·第${ep}集`, ratio: "7:10" },
+    { key: `cover-douyin-ep${ep}`, title: `抖音封面2比3·第${ep}集`, ratio: "2:3" },
+  ]) {
+    const coverNode = await lazyUpsertNode(db, run, cover.key, {
+      kind: "image",
+      title: cover.title,
+      prompt: coverPrompt,
+      content: `下载时按 ${cover.ratio} 精确裁切：${cover.ratio === "7:10" ? "1050×1500" : "960×1440"}。`,
+      x: baseX + 3800,
+      y: epY + (cover.ratio === "7:10" ? 0 : 280),
+      settings: lazyNodeSettings(run, "cover", {
+        ...(picks.image.providerId > 0
+          ? {
+              model: "外部模型",
+              extProviderId: String(picks.image.providerId),
+              extModel: picks.image.model,
+            }
+          : { model: config.hd ? "Muse 图片 · 高清" : "Muse 图片" }),
+        aspect: "9:16",
+        coverRatio: cover.ratio,
+        negative: config.negative,
+        promptStrength: String(config.promptStrength),
+      }),
+      tags: ["懒人模式", "封面"],
+      preserveMediaPrompt: true,
+    });
+    await lazyEnsureEdge(db, run.projectId, outline.id, coverNode.id);
+  }
+
+  const publish = lazyPublishCopy(title, result.logline, ep, config.style);
+  const publishNode = await lazyUpsertNode(db, run, `publish-ep${ep}`, {
+    kind: "text",
+    title: `第${ep}集发布文案·${title}`,
+    prompt: result.logline,
+    content: Object.entries(publish)
+      .map(([platform, copy]) => `${platform}\n标题：${copy.title}\n简介：${copy.body}\n话题：${copy.tags}`)
+      .join("\n\n"),
+    x: baseX + 3800,
+    y: epY + 560,
+    settings: lazyNodeSettings(run, "publish"),
+    tags: ["懒人模式", "发布文案"],
+  });
+  await lazyEnsureEdge(db, run.projectId, finalNode.id, publishNode.id);
+
+  const compliance = lazyCompliance(
+    config,
+    `${run.story}\n${result.outline}\n${result.script}\n${storyboardText}`,
+  );
+  const complianceNode = await lazyUpsertNode(db, run, `compliance-ep${ep}`, {
+    kind: "text",
+    title: `第${ep}集过审预检·${title}`,
+    prompt: "红黄绿合规清单，红灯停下等用户决定。",
+    content: compliance
+      .map((i) => `${i.level === "red" ? "红灯" : i.level === "yellow" ? "黄灯" : "绿灯"}｜${i.title}：${i.detail}`)
+      .join("\n"),
+    x: baseX + 3800,
+    y: epY + 840,
+    settings: lazyNodeSettings(run, "compliance"),
+    tags: ["懒人模式", "过审预检"],
+  });
+  await lazyEnsureEdge(db, run.projectId, script.id, complianceNode.id);
+
+  const voiceChars = result.shots.reduce(
+    (sum, s) => sum + s.dialogue.length + s.narration.length,
+    0,
+  );
+  const actualEstimate = await lazyEstimate(db, config, {
+    assets: result.assets.length,
+    shots: result.shots.length,
+    voiceChars,
+  });
+  const nextState = {
+    ...state,
+    logline: result.logline,
+    assetCount: result.assets.length,
+    shotCount: result.shots.length,
+    voiceChars,
+    skillNames: skillInfo.usedNames,
+  };
+  /* 只给懒人新建项目改名；接管已有画布项目时保留原项目名。 */
+  const projectRows = await db
+    .select()
+    .from(schema.jjProjects)
+    .where(eq(schema.jjProjects.id, run.projectId))
+    .limit(1);
+  const currentProjectName = projectRows[0]?.name ?? "";
+  await db
+    .update(schema.jjProjects)
+    .set({
+      name:
+        !currentProjectName ||
+        currentProjectName === "懒人漫剧" ||
+        currentProjectName === config.title
+          ? title
+          : currentProjectName,
+      lastOpenedAt: new Date(),
+    })
+    .where(eq(schema.jjProjects.id, run.projectId));
+  return updateLazyRun(ctx, db, run.id, {
+    title,
+    status: "waiting_image_review",
+    stage: "image_review",
+    progress: 45,
+    message: `第 ${ep} 集大纲、剧本、${result.assets.length} 个资产、${result.shots.length} 镜分镜已落到画布。下一步生成资产图/分镜图/封面，生成后停在出图审核关。`,
+    error: "",
+    costJson: JSON.stringify(actualEstimate),
+    complianceJson: JSON.stringify(compliance),
+    publishJson: JSON.stringify(publish),
+    stateJson: JSON.stringify(nextState),
+    finalNodeId: finalNode.id,
+  });
+}
+
+async function lazySpawnAgent(
+  ctx: Ctx,
+  db: DB,
+  run: LazyRunRow,
+  phase: "images" | "media",
+): Promise<LazyRunRow> {
+  const config = lazyConfigOf(run);
+  const estimate = parseJsonObject(run.costJson);
+  const message = [
+    `你是九尾「懒人模式 / 一键漫剧」的后台托管执行者。空间 slug：${ctx.slug}；托管 runId=${run.id}；项目 projectId=${run.projectId}；当前第 ${run.currentEpisode}/${run.totalEpisodes} 集；阶段=${phase === "images" ? "出图" : "视频配音合成"}。`,
+    `配置：${JSON.stringify(config)}`,
+    `成本快照：${JSON.stringify(estimate)}`,
+    "铁律：只动这个 run 的节点（settings.lazyRunId 等于 runId）；已完成且有媒体的节点跳过不重复生成；失败只重试单镜/单步最多一次；付费或未知价通道未在成本快照里确认时停下报告，绝不要求绑卡或身份证；绝不自动发布到任何平台。",
+    "开始前先调用 jjLazyGetRun(runId) 核对状态。若 status=paused/completed/waiting_publish_review，立即用 jjLazyAgentReport 如实报告并停止。若合规有红灯且 state.complianceOverride 不是 true，停下报告。",
+    phase === "images"
+      ? [
+          "本阶段只生成图片：资产图（lazyRole=asset）、分镜图（shot-image）、封面（cover）。逐个调用 jjGenerateImage(nodeId, refImages=[])；外部参考图像素无法由 agent 内联时，靠连线文字清单与角色锁定包，不要谎称像素锁脸。每个节点生成后用 jjGetProject 或 jjLazyGetRun 确认 status；error 只重试该节点一次。",
+          "每完成约 3 张调用 jjLazyAgentReport 更新 progress/message。全部图片 done 后调用 jjLazyAgentReport：status=waiting_image_review，stage=image_review，progress=55，message 说明待审核张数。不要生成视频、配音或成片，必须停在出图审核关。",
+          "若某张图两次失败，继续其他图，最后报告 status=waiting_image_review 并在 error/message 点名失败节点，用户可单张重做；不要整集重跑。",
+        ].join("\n")
+      : [
+          "本阶段先确认资产图/分镜图/封面全部 reviewStatus=approved；没全通过就报告 waiting_image_review 并停止，绝不绕过出图审核关。",
+          "依次生成逐镜视频（shot-video，jjGenerateVideo 后轮询 jjGetProject 直到 done/error）、逐镜配音（shot-audio，jjGenerateAudio；无台词节点跳过）、确认字幕节点存在。已 done 跳过；失败单镜只重试一次。每完成一镜用 jjLazyAgentReport 更新进度。",
+          "视频和配音齐后调用 jjLazyComposeEpisode(runId) 真合成整集（配音、烧录字幕、氛围配乐、AI生成标识、默认1080×1920/25fps）。若合成报素材缓存缺失，报告 status=paused、stage=compose，message 明确让用户打开懒人模式点「补传素材并合成」，不要假装成片完成。",
+          "合成成功后核对发布文案与过审预检节点，调用 jjLazyAgentReport：status=waiting_publish_review，stage=publish，progress=95，message 说明成片和文案待确认。绝不发布到抖音/小红书/快手/B站或任何平台。",
+        ].join("\n"),
+    "最终必须调用 jjLazyAgentReport 回填结果；中途进度也用同一个动作。不要新建独立项目，不要改其他项目、技能、供应商设置或 Key。",
+  ].join("\n\n");
+  const res = await ctx.agent.spawnTask(message, {
+    expectsAction: "jjLazyAgentReport",
+    dedupeKey: `jj-lazy-${run.id}-${phase}-ep${run.currentEpisode}-${Date.now()}`,
+  });
+  if (!res.ok) {
+    return updateLazyRun(ctx, db, run.id, {
+      status: "failed",
+      stage: phase === "images" ? "images" : "video",
+      error: `后台托管没能启动：${res.error}`,
+      message: "后台托管启动失败，可点重试本阶段。",
+    });
+  }
+  return updateLazyRun(ctx, db, run.id, {
+    status: "running",
+    stage: phase === "images" ? "images" : "video",
+    progress: phase === "images" ? 48 : 60,
+    taskId: res.taskId,
+    error: "",
+    message:
+      phase === "images"
+        ? "后台正在生成资产图、分镜图和封面，关页面也会继续；完成后停在出图审核关。"
+        : "后台正在逐镜生成视频、配音并合成整集，关页面也会继续；完成后停在发布确认关。",
+  });
+}
+
+function lazyMediaFileId(node: NodeRow): string {
+  const mime = (node.mimeType ?? "").toLowerCase();
+  const ext = mime.includes("mp4")
+    ? "mp4"
+    : mime.includes("wav")
+      ? "wav"
+      : mime.includes("mpeg") || mime.includes("mp3")
+        ? "mp3"
+        : mime.includes("png")
+          ? "png"
+          : mime.includes("webp")
+            ? "webp"
+            : mime.includes("jpeg") || mime.includes("jpg")
+              ? "jpg"
+              : node.kind === "video"
+                ? "mp4"
+                : node.kind === "audio"
+                  ? "mp3"
+                  : "bin";
+  return `node-${node.id}.${ext}`;
+}
+
+function lazyComposeToken(run: LazyRunRow): string {
+  return `lazy-run-${run.id}-ep${run.currentEpisode}`;
+}
+
+async function cacheLazyMedia(
+  ctx: Ctx,
+  nodeIn: NodeRow,
+  bytes: Uint8Array,
+  mimeType?: string,
+): Promise<void> {
+  const node = mimeType ? { ...nodeIn, mimeType } : nodeIn;
+  const settings = parseSettings(node);
+  const runId = Number(settings["lazyRunId"] ?? 0);
+  if (!runId || bytes.length === 0 || bytes.length > 30 * 1024 * 1024) return;
+  try {
+    const db = ctx.db<typeof schema>();
+    const b64 = bytesToBase64(bytes);
+    await db
+      .delete(schema.jjLazyMediaCache)
+      .where(eq(schema.jjLazyMediaCache.nodeId, node.id));
+    const chunkChars = 1_500_000;
+    for (let i = 0; i < b64.length; i += chunkChars) {
+      await db.insert(schema.jjLazyMediaCache).values({
+        nodeId: node.id,
+        offset: i,
+        dataBase64: b64.slice(i, i + chunkChars),
+        mimeType: node.mimeType ?? "",
+        updatedAt: new Date(),
+      });
+    }
+  } catch {
+    /* 合成缓存是尽力而为：失败不拖垮生成本身，合成时页面端可补传。 */
+  }
+}
+
+async function loadLazyMediaBase64(db: DB, nodeId: number): Promise<string> {
+  const rows = await db
+    .select()
+    .from(schema.jjLazyMediaCache)
+    .where(eq(schema.jjLazyMediaCache.nodeId, nodeId))
+    .orderBy(asc(schema.jjLazyMediaCache.offset));
+  return rows.map((r) => r.dataBase64).join("");
+}
+
+async function composeLazyRun(
+  ctx: Ctx,
+  db: DB,
+  runIn: LazyRunRow,
+): Promise<{ ok: boolean; nodeId: number; message: string; width: number; height: number; durationSec: number }> {
+  const run = runIn;
+  const config = lazyConfigOf(run);
+  const nodes = await lazyRunNodes(db, run);
+  const epNodes = nodes.filter(
+    (n) => Number(parseSettings(n)["lazyEpisode"] ?? 0) === run.currentEpisode,
+  );
+  const videos = epNodes
+    .filter((n) => parseSettings(n)["lazyRole"] === "shot-video")
+    .sort(
+      (a, b) =>
+        Number(parseSettings(a)["shot"] ?? 0) -
+        Number(parseSettings(b)["shot"] ?? 0),
+    );
+  const audios = new Map(
+    epNodes
+      .filter((n) => parseSettings(n)["lazyRole"] === "shot-audio")
+      .map((n) => [Number(parseSettings(n)["shot"] ?? 0), n]),
+  );
+  const finalNode =
+    epNodes.find((n) => parseSettings(n)["lazyRole"] === "final") ??
+    (run.finalNodeId ? await getNode(db, run.finalNodeId) : null);
+  if (!finalNode) throw new Error("成片节点不存在，请先跑完大纲/剧本/分镜阶段");
+  const missing = videos.filter((n) => n.status !== "done" || !n.blobKey);
+  if (videos.length === 0 || missing.length > 0) {
+    const message =
+      videos.length === 0
+        ? "还没有逐镜视频节点，请先跑完分镜和视频阶段。"
+        : `还有 ${missing.length} 镜视频没完成：${missing.map((n) => n.title).join("、")}。只重试这些单镜，不要整集重跑。`;
+    await updateLazyRun(ctx, db, run.id, {
+      status: "paused",
+      stage: "video",
+      message,
+      error: message,
+    });
+    return { ok: false, nodeId: finalNode.id, message, width: 0, height: 0, durationSec: 0 };
+  }
+  await updateLazyRun(ctx, db, run.id, {
+    status: "running",
+    stage: "compose",
+    progress: 88,
+    message: "正在合成整集：逐镜画面、配音、烧录字幕、氛围配乐和 AI 生成标识…",
+    error: "",
+  });
+  const width = config.aspect === "16:9" ? 1920 : 1080;
+  const height =
+    config.aspect === "9:16" ? 1920 : config.aspect === "16:9" ? 1080 : 1080;
+  const clips = await Promise.all(videos.map(async (video) => {
+    const s = parseSettings(video);
+    const shot = Number(s["shot"] ?? 0);
+    const audio = audios.get(shot);
+    const subtitle = [s["narration"], s["dialogue"]]
+      .map((x) => (x ?? "").trim())
+      .filter(Boolean)
+      .join("。");
+    return {
+      videoFileId: lazyMediaFileId(video),
+      voiceFileId:
+        audio && audio.status === "done" && audio.blobKey
+          ? lazyMediaFileId(audio)
+          : "",
+      videoBase64: await loadLazyMediaBase64(db, video.id),
+      voiceBase64:
+        audio && audio.status === "done" && audio.blobKey
+          ? await loadLazyMediaBase64(db, audio.id)
+          : "",
+      durationSec: Math.min(
+        15,
+        Math.max(3, Number(s["durationSec"] ?? 7.5) || 7.5),
+      ),
+      subtitle,
+    };
+  }));
+  try {
+    const composed = await ctx.executePrivileged(
+      privileged.composeLazyEpisode,
+      {
+        token: lazyComposeToken(run),
+        width,
+        height,
+        fps: 25,
+        musicMood: config.musicMood,
+        clips,
+      },
+    );
+    const bytes = base64ToBytes(composed.dataBase64);
+    if (bytes.length === 0) throw new Error("合成产物是空的");
+    const key = `videos/lazy-final-${run.id}-ep${run.currentEpisode}-${Date.now()}`;
+    await ctx.blobs.put(key, bytes, { contentType: "video/mp4" });
+    const oldKey = finalNode.blobKey;
+    await db
+      .update(schema.jjNodes)
+      .set({
+        blobKey: key,
+        mimeType: "video/mp4",
+        status: "done",
+        statusNote: `懒人合成完成：${composed.width}×${composed.height}，25fps，约 ${Math.round(composed.durationSec)} 秒，含配音、烧录字幕、${config.musicMood}氛围配乐与 AI 生成标识。`,
+        settingsJson: JSON.stringify({
+          ...parseSettings(finalNode),
+          videoWidth: String(composed.width),
+          videoHeight: String(composed.height),
+          reviewStatus: "pending",
+        }),
+      })
+      .where(eq(schema.jjNodes.id, finalNode.id));
+    if (
+      oldKey &&
+      oldKey !== key &&
+      !(await blobReferencedElsewhere(db, oldKey, finalNode.id))
+    ) {
+      await ctx.blobs.delete(oldKey).catch(() => undefined);
+    }
+    const message = `第 ${run.currentEpisode} 集成片已合成（${composed.width}×${composed.height}/25fps，约 ${Math.round(composed.durationSec)} 秒）。已停在发布确认关，绝不自动发布。`;
+    await updateLazyRun(ctx, db, run.id, {
+      status: "waiting_publish_review",
+      stage: "publish",
+      progress: 95,
+      message,
+      error: "",
+      finalNodeId: finalNode.id,
+    });
+    return {
+      ok: true,
+      nodeId: finalNode.id,
+      message,
+      width: composed.width,
+      height: composed.height,
+      durationSec: composed.durationSec,
+    };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    await updateLazyRun(ctx, db, run.id, {
+      status: "paused",
+      stage: "compose",
+      progress: 86,
+      message: `合成停在这里：${message}`,
+      error: message,
+    });
+    return { ok: false, nodeId: finalNode.id, message, width: 0, height: 0, durationSec: 0 };
+  }
+}
+
+const lazyActions = {
+  jjLazyHome: defineAction({
+    description:
+      "Lightweight 懒人模式 homepage summary: project/run counts, recent project names, recent lazy runs, channel readiness and the default AI漫剧生产 skill. Does not return skill bodies, nodes or media.",
+    request: z.object({}),
+    response: z.object({
+      projectCount: z.number(),
+      runCount: z.number(),
+      activeRunCount: z.number(),
+      waitingReviewCount: z.number(),
+      recentProjects: z.array(
+        z.object({ id: z.number(), name: z.string(), nodeCount: z.number() }),
+      ),
+      recentRuns: z.array(
+        z.object({
+          id: z.number(),
+          projectId: z.number(),
+          title: z.string(),
+          status: z.string(),
+          stage: z.string(),
+          progress: z.number(),
+          currentEpisode: z.number(),
+          totalEpisodes: z.number(),
+          updatedAt: z.string(),
+        }),
+      ),
+      channels: z.array(
+        z.object({
+          channel: z.string(),
+          ready: z.boolean(),
+          freeReady: z.boolean(),
+          providerCount: z.number(),
+        }),
+      ),
+      defaultSkill: z
+        .object({ id: z.number(), name: z.string(), enabled: z.boolean() })
+        .nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const projects = await db
+        .select()
+        .from(schema.jjProjects)
+        .where(isNull(schema.jjProjects.deletedAt))
+        .orderBy(desc(schema.jjProjects.lastOpenedAt));
+      const nodeProjectIds = await db
+        .select({ projectId: schema.jjNodes.projectId })
+        .from(schema.jjNodes);
+      const counts = new Map<number, number>();
+      for (const n of nodeProjectIds)
+        counts.set(n.projectId, (counts.get(n.projectId) ?? 0) + 1);
+      const runs = await db
+        .select()
+        .from(schema.jjLazyRuns)
+        .orderBy(desc(schema.jjLazyRuns.updatedAt))
+        .limit(30);
+      const providers = await db.select().from(schema.jjApiProviders);
+      const channels = (["chat", "image", "video", "voice"] as ExtChannel[]).map(
+        (channel) => {
+          const rows = providers.filter((p) => p.channel === channel);
+          const ready = rows.filter(
+            (p) => p.enabled === 1 && p.baseUrl.trim() && p.apiKey.trim(),
+          );
+          return {
+            channel: EXT_CHANNEL_LABEL[channel],
+            ready: ready.length > 0,
+            freeReady: ready.some((p) => lazyProviderKind(p) === "free"),
+            providerCount: rows.length,
+          };
+        },
+      );
+      const skills = await db
+        .select({
+          id: schema.jjSkills.id,
+          name: schema.jjSkills.name,
+          enabled: schema.jjSkills.enabled,
+        })
+        .from(schema.jjSkills);
+      const defaultSkill =
+        skills.find((s) => s.name === "AI漫剧生产") ??
+        skills.find((s) => s.name.includes("漫剧")) ??
+        null;
+      return {
+        projectCount: projects.length,
+        runCount: runs.length,
+        activeRunCount: runs.filter((r) => r.status === "running").length,
+        waitingReviewCount: runs.filter(
+          (r) =>
+            r.status === "waiting_image_review" ||
+            r.status === "waiting_publish_review",
+        ).length,
+        recentProjects: projects.slice(0, 3).map((p) => ({
+          id: p.id,
+          name: p.name,
+          nodeCount: counts.get(p.id) ?? 0,
+        })),
+        recentRuns: runs.slice(0, 5).map((r) => ({
+          id: r.id,
+          projectId: r.projectId,
+          title: r.title || "未命名漫剧",
+          status: r.status,
+          stage: r.stage,
+          progress: r.progress,
+          currentEpisode: r.currentEpisode,
+          totalEpisodes: r.totalEpisodes,
+          updatedAt: r.updatedAt.toISOString(),
+        })),
+        channels,
+        defaultSkill: defaultSkill
+          ? {
+              id: defaultSkill.id,
+              name: defaultSkill.name,
+              enabled: defaultSkill.enabled === 1,
+            }
+          : null,
+      };
+    },
+  }),
+
+  jjLazyEstimate: defineAction({
+    description:
+      "Estimates a 懒人漫剧 run before generation: shots, asset/storyboard images, video clips, voice characters, chosen free/quota/paid/unknown channels and known yuan cost. Paid or unknown channels require confirmation and are never called silently.",
+    request: lazyConfigIn,
+    response: lazyEstimateOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      return lazyEstimate(db, args);
+    },
+  }),
+
+  jjLazyCreateRun: defineAction({
+    description:
+      "Creates a 懒人模式 hosted manhua run in a new project, or attaches it to an existing canvas project without overwriting existing nodes. Stores defaults, cost snapshot, compliance precheck and selected skills; generation starts only via jjLazyStartRun.",
+    request: lazyConfigIn,
+    response: z.object({
+      runId: z.number(),
+      projectId: z.number(),
+      estimate: lazyEstimateOut,
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let projectId = args.projectId ?? 0;
+      let projectName = args.title.trim() || "懒人漫剧";
+      if (projectId > 0) {
+        const rows = await db
+          .select()
+          .from(schema.jjProjects)
+          .where(eq(schema.jjProjects.id, projectId))
+          .limit(1);
+        const project = rows[0];
+        if (!project || project.deletedAt) throw new Error("要接管的画布项目不存在");
+        projectName = project.name;
+      } else {
+        const inserted = await db
+          .insert(schema.jjProjects)
+          .values({ name: projectName })
+          .returning({ id: schema.jjProjects.id });
+        projectId = inserted[0]?.id ?? 0;
+        if (!projectId) throw new Error("懒人项目创建失败");
+      }
+      const skills = await db
+        .select()
+        .from(schema.jjSkills)
+        .where(eq(schema.jjSkills.enabled, 1));
+      let skillIds = args.skillIds.filter((id) =>
+        skills.some((s) => s.id === id),
+      );
+      if (skillIds.length === 0) {
+        const fallback = skills.find((s) => s.name === "AI漫剧生产");
+        if (fallback) skillIds = [fallback.id];
+      }
+      const config = { ...args, projectId, skillIds };
+      const estimate = await lazyEstimate(db, config);
+      const compliance = lazyCompliance(config, `${args.story}\n${args.title}`);
+      const inserted = await db
+        .insert(schema.jjLazyRuns)
+        .values({
+          projectId,
+          title: args.title.trim() || projectName,
+          story: args.story,
+          configJson: JSON.stringify(config),
+          status: "draft",
+          stage: "outline",
+          progress: 0,
+          message: "已建好托管记录。点「一键托管」后自动跑大纲、剧本、资产和分镜。",
+          currentEpisode: 1,
+          totalEpisodes: args.episodes,
+          skillIdsJson: JSON.stringify(skillIds),
+          costJson: JSON.stringify(estimate),
+          complianceJson: JSON.stringify(compliance),
+          publishJson: "{}",
+          stateJson: "{}",
+        })
+        .returning({ id: schema.jjLazyRuns.id });
+      const runId = inserted[0]?.id ?? 0;
+      if (!runId) throw new Error("懒人托管记录创建失败");
+      const run = await getLazyRun(db, runId);
+      await lazyUpsertNode(db, run, "story-input", {
+        kind: "text",
+        title: "懒人故事输入",
+        prompt: args.story,
+        content: args.story,
+        x: 60,
+        y: 80,
+        settings: lazyNodeSettings(run, "story"),
+        tags: ["懒人模式", "故事"],
+      });
+      ctx.invalidateQueries();
+      return { runId, projectId, estimate };
+    },
+  }),
+
+  jjLazyListRuns: defineAction({
+    description:
+      "Lists 懒人模式 hosted runs with their project names and pipeline state, newest first. Existing canvas projects without a run can be attached from the workshop UI.",
+    request: z.object({}),
+    response: z.object({ runs: z.array(lazyRunOut) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const runs = await db
+        .select()
+        .from(schema.jjLazyRuns)
+        .orderBy(desc(schema.jjLazyRuns.updatedAt))
+        .limit(50);
+      const projects = await db.select().from(schema.jjProjects);
+      const names = new Map(projects.map((p) => [p.id, p.name]));
+      return {
+        runs: runs.map((r) => lazyRunToOut(r, names.get(r.projectId) ?? "项目")),
+      };
+    },
+  }),
+
+  jjLazyGetRun: defineAction({
+    description:
+      "Returns one 懒人模式 run plus its canvas nodes/edges and character-pack summaries, so progress, assets, storyboard, review gates, final video, compliance and publish copy can be shown and resumed after refresh.",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      run: lazyRunOut,
+      nodes: z.array(nodeShape),
+      edges: z.array(
+        z.object({
+          id: z.number(),
+          fromNodeId: z.number(),
+          toNodeId: z.number(),
+        }),
+      ),
+      packs: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          imageCount: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const projectRows = await db
+        .select()
+        .from(schema.jjProjects)
+        .where(eq(schema.jjProjects.id, run.projectId))
+        .limit(1);
+      const nodes = await lazyRunNodes(db, run);
+      const nodeIds = new Set(nodes.map((n) => n.id));
+      const edgeRows = await db
+        .select()
+        .from(schema.jjEdges)
+        .where(eq(schema.jjEdges.projectId, run.projectId));
+      const packIds = new Set(
+        nodes
+          .map((n) => Number(parseSettings(n)["characterPackId"] ?? 0))
+          .filter((id) => id > 0),
+      );
+      const packRows = await db.select().from(schema.jjCharacterPacks);
+      return {
+        run: lazyRunToOut(run, projectRows[0]?.name ?? "项目"),
+        nodes: await Promise.all(nodes.map((n) => nodeOut(ctx, n))),
+        edges: edgeRows
+          .filter((e) => nodeIds.has(e.fromNodeId) && nodeIds.has(e.toNodeId))
+          .map((e) => ({
+            id: e.id,
+            fromNodeId: e.fromNodeId,
+            toNodeId: e.toNodeId,
+          })),
+        packs: packRows
+          .filter((p) => packIds.has(p.id))
+          .map((p) => ({
+            id: p.id,
+            name: p.name,
+            imageCount: parsePackImages(p.imagesJson).length,
+          })),
+      };
+    },
+  }),
+
+  jjLazyStartRun: defineAction({
+    description:
+      "Starts or resumes 一键托管: synchronously creates outline/script/assets/storyboard nodes with inference, then spawns a background agent for image generation and stops at the image review gate. stopAfterText leaves images ungenerated for cost-safe verification.",
+    request: z.object({
+      runId: z.number(),
+      stopAfterText: z.boolean().default(false),
+      overrideCompliance: z.boolean().default(false),
+      forceText: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      status: z.string(),
+      stage: z.string(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let run = await getLazyRun(db, args.runId);
+      if (args.overrideCompliance) {
+        const state = parseJsonObject(run.stateJson);
+        run = await updateLazyRun(ctx, db, run.id, {
+          stateJson: JSON.stringify({ ...state, complianceOverride: true }),
+        });
+      }
+      try {
+        run = await lazyTextStage(ctx, db, run, args.forceText);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        run = await updateLazyRun(ctx, db, run.id, {
+          status: "failed",
+          stage: "outline",
+          error: message,
+          message: `大纲/剧本/资产/分镜阶段失败：${message}`,
+        });
+        return {
+          ok: false,
+          status: run.status,
+          stage: run.stage,
+          message: run.message,
+        };
+      }
+      if (run.status !== "waiting_image_review" || args.stopAfterText) {
+        return {
+          ok: run.status !== "failed",
+          status: run.status,
+          stage: run.stage,
+          message: args.stopAfterText
+            ? `${run.message}（本次按要求停在出图前，未批量烧图片额度。）`
+            : run.message,
+        };
+      }
+      const nodes = await lazyRunNodes(db, run);
+      const imageNodes = nodes.filter((n) =>
+        ["asset", "shot-image", "cover"].includes(
+          parseSettings(n)["lazyRole"] ?? "",
+        ),
+      );
+      if (
+        imageNodes.length > 0 &&
+        imageNodes.every((n) => n.status === "done" && n.blobKey)
+      ) {
+        return {
+          ok: true,
+          status: run.status,
+          stage: run.stage,
+          message: "图片已经生成完，停在出图审核关，不重复生成。",
+        };
+      }
+      run = await lazySpawnAgent(ctx, db, run, "images");
+      return {
+        ok: run.status !== "failed",
+        status: run.status,
+        stage: run.stage,
+        message: run.message,
+      };
+    },
+  }),
+
+  jjLazyUpdateReview: defineAction({
+    description:
+      "Updates one lazy asset/storyboard/cover image review state and optionally edits its description/prompt before single-image regeneration. Approval is required before video generation.",
+    request: z.object({
+      runId: z.number(),
+      nodeId: z.number(),
+      reviewStatus: z.enum(["pending", "approved", "rejected"]).optional(),
+      prompt: z.string().max(4000).optional(),
+      description: z.string().max(4000).optional(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const node = await getNode(db, args.nodeId);
+      if (
+        !node ||
+        node.projectId !== run.projectId ||
+        parseSettings(node)["lazyRunId"] !== String(run.id)
+      )
+        throw new Error("这个节点不属于当前懒人托管");
+      const settings = { ...parseSettings(node) };
+      if (args.reviewStatus) settings["reviewStatus"] = args.reviewStatus;
+      await db
+        .update(schema.jjNodes)
+        .set({
+          settingsJson: JSON.stringify(settings),
+          ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+          ...(args.description !== undefined
+            ? { content: args.description }
+            : {}),
+        })
+        .where(eq(schema.jjNodes.id, node.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjLazyApproveImages: defineAction({
+    description:
+      "Passes the image review gate only when every asset/storyboard/cover image for the current episode is generated and approved, then spawns background video/voice/compose work that stops at publish confirmation.",
+    request: z.object({
+      runId: z.number(),
+      overrideCompliance: z.boolean().default(false),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let run = await getLazyRun(db, args.runId);
+      if (args.overrideCompliance) {
+        const state = parseJsonObject(run.stateJson);
+        run = await updateLazyRun(ctx, db, run.id, {
+          stateJson: JSON.stringify({ ...state, complianceOverride: true }),
+        });
+      }
+      /* 放行前按最新规则重算合规：旧存量清单可能含已修复的误报
+         （如「不要未成年感」），不能拿旧红灯卡住审核关。 */
+      const preNodes = await lazyRunNodes(db, run);
+      const complianceText = [
+        run.story,
+        ...preNodes
+          .filter((n) =>
+            ["outline", "script", "storyboard"].includes(
+              parseSettings(n)["lazyRole"] ?? "",
+            ),
+          )
+          .map((n) => n.content),
+      ].join("\n");
+      const compliance = lazyCompliance(lazyConfigOf(run), complianceText);
+      run = await updateLazyRun(ctx, db, run.id, {
+        complianceJson: JSON.stringify(compliance),
+      });
+      const state = parseJsonObject(run.stateJson);
+      if (
+        compliance.some((i) => i.level === "red") &&
+        state["complianceOverride"] !== true
+      ) {
+        return {
+          ok: false,
+          message: "过审预检有红灯，已停下。请改内容，或明确确认风险后继续。",
+        };
+      }
+      const nodes = await lazyRunNodes(db, run);
+      const images = nodes.filter((n) => {
+        const s = parseSettings(n);
+        return (
+          ["asset", "shot-image", "cover"].includes(s["lazyRole"] ?? "") &&
+          (s["lazyRole"] === "asset" ||
+            Number(s["lazyEpisode"] ?? 0) === run.currentEpisode)
+        );
+      });
+      const notReady = images.filter(
+        (n) =>
+          n.status !== "done" ||
+          !n.blobKey ||
+          parseSettings(n)["reviewStatus"] !== "approved",
+      );
+      if (images.length === 0 || notReady.length > 0) {
+        return {
+          ok: false,
+          message:
+            images.length === 0
+              ? "还没有资产图/分镜图，请先生成图片。"
+              : `还有 ${notReady.length} 张图没生成或没通过审核：${notReady.map((n) => n.title).join("、")}`,
+        };
+      }
+      run = await lazySpawnAgent(ctx, db, run, "media");
+      return { ok: run.status !== "failed", message: run.message };
+    },
+  }),
+
+  jjLazyRetryStage: defineAction({
+    description:
+      "Retries one lazy pipeline stage only (text/images/media/compose) without rerunning completed episodes or approved images.",
+    request: z.object({
+      runId: z.number(),
+      stage: z.enum(["text", "images", "media", "compose"]),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    privileged: [privileged.composeLazyEpisode],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let run = await getLazyRun(db, args.runId);
+      if (args.stage === "text") {
+        try {
+          run = await lazyTextStage(ctx, db, run, false);
+          return { ok: run.status !== "failed", message: run.message };
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          await updateLazyRun(ctx, db, run.id, {
+            status: "failed",
+            error: message,
+            message: `文本阶段重试失败：${message}`,
+          });
+          return { ok: false, message };
+        }
+      }
+      if (args.stage === "images") {
+        run = await lazySpawnAgent(ctx, db, run, "images");
+        return { ok: run.status !== "failed", message: run.message };
+      }
+      if (args.stage === "media") {
+        const nodes = await lazyRunNodes(db, run);
+        const images = nodes.filter((n) =>
+          ["asset", "shot-image", "cover"].includes(
+            parseSettings(n)["lazyRole"] ?? "",
+          ),
+        );
+        if (
+          images.some(
+            (n) => parseSettings(n)["reviewStatus"] !== "approved",
+          )
+        ) {
+          return {
+            ok: false,
+            message: "图片还没全部通过审核，不能绕过出图审核关做视频。",
+          };
+        }
+        run = await lazySpawnAgent(ctx, db, run, "media");
+        return { ok: run.status !== "failed", message: run.message };
+      }
+      const composed = await composeLazyRun(ctx, db, run);
+      return { ok: composed.ok, message: composed.message };
+    },
+  }),
+
+  jjLazyPauseRun: defineAction({
+    description:
+      "Pauses or resumes a lazy hosted run. The background agent checks this state before continuing; resume respawns the current image/media stage without rerunning completed work.",
+    request: z.object({ runId: z.number(), paused: z.boolean() }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let run = await getLazyRun(db, args.runId);
+      if (args.paused) {
+        run = await updateLazyRun(ctx, db, run.id, {
+          status: "paused",
+          message: "已暂停托管。后台任务会在下一步前停下，已完成内容保留。",
+        });
+        return { ok: true, message: run.message };
+      }
+      if (["video", "voice", "subtitle", "compose", "publish"].includes(run.stage)) {
+        run = await lazySpawnAgent(ctx, db, run, "media");
+      } else {
+        run = await lazySpawnAgent(ctx, db, run, "images");
+      }
+      return { ok: run.status !== "failed", message: run.message };
+    },
+  }),
+
+  jjLazyAgentReport: defineAction({
+    description:
+      "Callback for the lazy background agent: updates run status/stage/progress/message and optionally publish/compliance JSON. It never publishes externally.",
+    request: z.object({
+      runId: z.number(),
+      status: z.enum([
+        "running",
+        "waiting_image_review",
+        "waiting_publish_review",
+        "completed",
+        "failed",
+        "paused",
+      ]),
+      stage: z.enum([
+        "outline",
+        "script",
+        "assets",
+        "storyboard",
+        "images",
+        "image_review",
+        "video",
+        "voice",
+        "subtitle",
+        "compose",
+        "compliance",
+        "publish",
+        "done",
+      ]),
+      progress: z.number().int().min(0).max(100),
+      message: z.string().min(1).max(4000),
+      error: z.string().max(4000).default(""),
+      finalNodeId: z.number().nullable().default(null),
+      publishJson: z.string().max(30000).optional(),
+      complianceJson: z.string().max(30000).optional(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      if (run.status === "paused" && args.status === "running") {
+        return { ok: true as const };
+      }
+      await updateLazyRun(ctx, db, run.id, {
+        status: args.status,
+        stage: args.stage,
+        progress: args.progress,
+        message: args.message,
+        error: args.error,
+        ...(args.finalNodeId ? { finalNodeId: args.finalNodeId } : {}),
+        ...(args.publishJson ? { publishJson: args.publishJson } : {}),
+        ...(args.complianceJson
+          ? { complianceJson: args.complianceJson }
+          : {}),
+      });
+      return { ok: true as const };
+    },
+  }),
+
+  jjLazyComposeEpisode: defineAction({
+    description:
+      "Composes the current lazy episode with ffmpeg from cached shot videos/voices: burned subtitles, local ambient music, AI生成 label, 25fps and 1080×1920 for vertical. Stops at publish confirmation and never publishes.",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      ok: z.boolean(),
+      nodeId: z.number(),
+      message: z.string(),
+      width: z.number(),
+      height: z.number(),
+      durationSec: z.number(),
+    }),
+    privileged: [privileged.composeLazyEpisode],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      return composeLazyRun(ctx, db, run);
+    },
+  }),
+
+  jjLazyUploadComposeChunk: defineAction({
+    description:
+      "Uploads one chunk of an existing lazy shot video/voice from the page into the compose cache, for media generated before caching or through built-in image channels. Used by the 补传素材并合成 fallback.",
+    request: z.object({
+      runId: z.number(),
+      nodeId: z.number(),
+      offset: z.number().int().min(0),
+      dataBase64: z.string().min(1).max(4_000_000),
+    }),
+    response: z.object({ ok: z.literal(true), bytesWritten: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const node = await getNode(db, args.nodeId);
+      if (
+        !node ||
+        node.projectId !== run.projectId ||
+        parseSettings(node)["lazyRunId"] !== String(run.id)
+      )
+        throw new Error("这个节点不属于当前懒人托管");
+      if (args.offset === 0) {
+        await db
+          .delete(schema.jjLazyMediaCache)
+          .where(eq(schema.jjLazyMediaCache.nodeId, node.id));
+      }
+      await db
+        .insert(schema.jjLazyMediaCache)
+        .values({
+          nodeId: node.id,
+          offset: args.offset,
+          dataBase64: args.dataBase64,
+          mimeType: node.mimeType ?? "",
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: [schema.jjLazyMediaCache.nodeId, schema.jjLazyMediaCache.offset],
+          set: { dataBase64: args.dataBase64, updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        bytesWritten: base64ToBytes(args.dataBase64).length,
+      };
+    },
+  }),
+
+  jjLazyConfirmPublish: defineAction({
+    description:
+      "Records the user's publish-gate confirmation for the current episode and advances to the next episode or completes the run. It does not publish to any platform.",
+    request: z.object({ runId: z.number() }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      if (run.status !== "waiting_publish_review") {
+        return {
+          ok: false,
+          message: "当前不在发布确认关，不能确认发布准备。",
+        };
+      }
+      const state = parseJsonObject(run.stateJson);
+      const completed = new Set(
+        (Array.isArray(state["completedEpisodes"])
+          ? state["completedEpisodes"]
+          : []
+        ).filter((x): x is number => typeof x === "number"),
+      );
+      completed.add(run.currentEpisode);
+      const nextState = {
+        ...state,
+        completedEpisodes: [...completed].sort((a, b) => a - b),
+        publishConfirmedAt: new Date().toISOString(),
+      };
+      if (run.currentEpisode < run.totalEpisodes) {
+        const updated = await updateLazyRun(ctx, db, run.id, {
+          status: "draft",
+          stage: "outline",
+          progress: Math.round(
+            (completed.size / run.totalEpisodes) * 100,
+          ),
+          currentEpisode: run.currentEpisode + 1,
+          message: `第 ${run.currentEpisode} 集已确认发布准备（未自动发布）。下一集已就绪，点一键托管继续，已完成集不会重复生成。`,
+          stateJson: JSON.stringify(nextState),
+          error: "",
+        });
+        return { ok: true, message: updated.message };
+      }
+      const updated = await updateLazyRun(ctx, db, run.id, {
+        status: "completed",
+        stage: "done",
+        progress: 100,
+        message: "全部集数已完成并停在人工发布口径：成片、封面和文案都在画布里，未自动发布。",
+        stateJson: JSON.stringify(nextState),
+        error: "",
+      });
+      return { ok: true, message: updated.message };
+    },
+  }),
+
+  jjLazyMakeMusic: defineAction({
+    description:
+      "Creates a local ambient music audio node with ffmpeg synthesis for a mood/duration. This is honest local BGM, not a paid music model; uploaded music can still be used as a canvas audio node.",
+    request: z.object({
+      projectId: z.number().nullable().default(null),
+      title: z.string().trim().max(60).default("氛围配乐"),
+      mood: z.string().trim().max(40).default("古风"),
+      durationSec: z.number().int().min(3).max(600).default(60),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      nodeId: z.number(),
+      projectId: z.number(),
+      note: z.string(),
+    }),
+    privileged: [privileged.makeLazyMusic],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let projectId = args.projectId ?? 0;
+      if (!projectId) {
+        const rows = await db
+          .select()
+          .from(schema.jjProjects)
+          .where(eq(schema.jjProjects.name, "懒人单点工具"))
+          .limit(1);
+        if (rows[0] && !rows[0].deletedAt) projectId = rows[0].id;
+        else {
+          const inserted = await db
+            .insert(schema.jjProjects)
+            .values({ name: "懒人单点工具" })
+            .returning({ id: schema.jjProjects.id });
+          projectId = inserted[0]?.id ?? 0;
+        }
+      }
+      const siblings = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, projectId));
+      const inserted = await db
+        .insert(schema.jjNodes)
+        .values({
+          projectId,
+          kind: "audio",
+          x: siblings.length ? Math.max(...siblings.map((n) => n.x + n.w)) + 80 : 60,
+          y: 80,
+          w: 320,
+          h: 220,
+          z: siblings.reduce((m, n) => Math.max(m, n.z), 0) + 1,
+          title: args.title || "氛围配乐",
+          prompt: `${args.mood}氛围配乐，${args.durationSec}秒`,
+          content: "本地 ffmpeg 合成氛围配乐，非付费音乐模型。",
+          status: "generating",
+          settingsJson: JSON.stringify({ lazyTool: "music", mood: args.mood }),
+          tagsJson: JSON.stringify(["懒人模式", "音乐"]),
+        })
+        .returning();
+      const node = inserted[0];
+      if (!node) throw new Error("音乐节点创建失败");
+      try {
+        const musicToken = `lazy-music-${node.id}-${Date.now()}`;
+        const made = await ctx.executePrivileged(privileged.makeLazyMusic, {
+          token: musicToken,
+          durationSec: args.durationSec,
+          mood: args.mood,
+        });
+        const bytes = base64ToBytes(made.dataBase64);
+        const key = `audio/lazy-music-${node.id}-${Date.now()}`;
+        await ctx.blobs.put(key, bytes, { contentType: "audio/mpeg" });
+        await db
+          .update(schema.jjNodes)
+          .set({
+            blobKey: key,
+            mimeType: "audio/mpeg",
+            status: "done",
+            statusNote: `本地氛围配乐已生成：${args.mood}，${args.durationSec}秒。`,
+          })
+          .where(eq(schema.jjNodes.id, node.id));
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          nodeId: node.id,
+          projectId,
+          note: "本地氛围配乐已生成，可播放、下载或连到视频节点。",
+        };
+      } catch (e) {
+        const note = e instanceof Error ? e.message : String(e);
+        await db
+          .update(schema.jjNodes)
+          .set({ status: "error", statusNote: note })
+          .where(eq(schema.jjNodes.id, node.id));
+        ctx.invalidateQueries();
+        return { ok: false, nodeId: node.id, projectId, note };
+      }
+    },
+  }),
+
+  jjLazyTranscribe: defineAction({
+    description:
+      "Transcribes an uploaded audio file through a configured OpenAI-compatible transcription provider (model/name must indicate whisper/SenseVoice/ASR/transcription). If none is configured, stores the audio/text nodes and honestly reports the missing transcription model.",
+    request: z.object({
+      projectId: z.number().nullable().default(null),
+      fileName: z.string().trim().max(200).default("audio"),
+      mimeType: z.string().trim().max(100),
+      dataBase64: z.string().min(1).max(36_000_000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      audioNodeId: z.number(),
+      textNodeId: z.number(),
+      projectId: z.number(),
+      text: z.string(),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (!args.mimeType.startsWith("audio/"))
+        throw new Error("转写只收音频文件");
+      let projectId = args.projectId ?? 0;
+      if (!projectId) {
+        const rows = await db
+          .select()
+          .from(schema.jjProjects)
+          .where(eq(schema.jjProjects.name, "懒人单点工具"))
+          .limit(1);
+        if (rows[0] && !rows[0].deletedAt) projectId = rows[0].id;
+        else {
+          const inserted = await db
+            .insert(schema.jjProjects)
+            .values({ name: "懒人单点工具" })
+            .returning({ id: schema.jjProjects.id });
+          projectId = inserted[0]?.id ?? 0;
+        }
+      }
+      const bytes = base64ToBytes(args.dataBase64);
+      const siblings = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, projectId));
+      const baseX = siblings.length
+        ? Math.max(...siblings.map((n) => n.x + n.w)) + 80
+        : 60;
+      const maxZ = siblings.reduce((m, n) => Math.max(m, n.z), 0);
+      const audioInserted = await db
+        .insert(schema.jjNodes)
+        .values({
+          projectId,
+          kind: "audio",
+          x: baseX,
+          y: 80,
+          w: 320,
+          h: 220,
+          z: maxZ + 1,
+          title: `转写音频·${args.fileName}`.slice(0, 80),
+          prompt: args.fileName,
+          status: "done",
+          settingsJson: JSON.stringify({ lazyTool: "transcribe" }),
+          tagsJson: JSON.stringify(["懒人模式", "转写"]),
+        })
+        .returning();
+      const audioNode = audioInserted[0];
+      if (!audioNode) throw new Error("转写音频节点创建失败");
+      const audioKey = `uploads/lazy-transcribe-${audioNode.id}-${Date.now()}`;
+      await ctx.blobs.put(audioKey, bytes, { contentType: args.mimeType });
+      await db
+        .update(schema.jjNodes)
+        .set({ blobKey: audioKey, mimeType: args.mimeType })
+        .where(eq(schema.jjNodes.id, audioNode.id));
+      const textInserted = await db
+        .insert(schema.jjNodes)
+        .values({
+          projectId,
+          kind: "text",
+          x: baseX + 380,
+          y: 80,
+          w: 360,
+          h: 260,
+          z: maxZ + 2,
+          title: `转写文本·${args.fileName}`.slice(0, 80),
+          prompt: "音频转写结果",
+          content: "",
+          status: "generating",
+          settingsJson: JSON.stringify({ lazyTool: "transcribe" }),
+          tagsJson: JSON.stringify(["懒人模式", "转写"]),
+        })
+        .returning();
+      const textNode = textInserted[0];
+      if (!textNode) throw new Error("转写文本节点创建失败");
+      await lazyEnsureEdge(db, projectId, audioNode.id, textNode.id);
+      const providers = await db
+        .select()
+        .from(schema.jjApiProviders)
+        .orderBy(
+          asc(schema.jjApiProviders.sortOrder),
+          asc(schema.jjApiProviders.id),
+        );
+      const provider = providers.find((p) => {
+        const hay = `${p.name} ${p.model} ${p.note}`.toLowerCase();
+        return (
+          p.enabled === 1 &&
+          p.baseUrl.trim() &&
+          p.apiKey.trim() &&
+          /whisper|sensevoice|asr|transcri|语音识别|转写/.test(hay)
+        );
+      });
+      if (!provider) {
+        const note =
+          "还没有配置转写模型：请到外部模型里添加一个 OpenAI 兼容转写供应商（模型名含 whisper / SenseVoice / ASR），填好 Key 后再转写。音频已存到画布，没有假装转写成功。";
+        await db
+          .update(schema.jjNodes)
+          .set({ status: "error", statusNote: note, content: note })
+          .where(eq(schema.jjNodes.id, textNode.id));
+        ctx.invalidateQueries();
+        return {
+          ok: false,
+          audioNodeId: audioNode.id,
+          textNodeId: textNode.id,
+          projectId,
+          text: "",
+          note,
+        };
+      }
+      try {
+        const form = new FormData();
+        form.append(
+          "file",
+          new Blob([bytes], { type: args.mimeType }),
+          args.fileName || "audio.mp3",
+        );
+        form.append("model", provider.model);
+        const res = await fetch(
+          `${normalizeExtBaseUrl(provider.baseUrl)}/audio/transcriptions`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${provider.apiKey}` },
+            body: form,
+          },
+        );
+        const raw = await res.text();
+        if (!res.ok)
+          throw new Error(`转写接口 HTTP ${res.status}：${raw.slice(0, 500)}`);
+        let text = raw.trim();
+        try {
+          const parsed = JSON.parse(raw) as { text?: unknown };
+          if (typeof parsed.text === "string") text = parsed.text;
+        } catch {
+          /* plain text response */
+        }
+        if (!text) throw new Error("转写接口没有带回文本");
+        await db
+          .update(schema.jjNodes)
+          .set({
+            status: "done",
+            statusNote: `已用 ${provider.name} ${provider.model} 转写。`,
+            content: text,
+          })
+          .where(eq(schema.jjNodes.id, textNode.id));
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          audioNodeId: audioNode.id,
+          textNodeId: textNode.id,
+          projectId,
+          text,
+          note: `已用 ${provider.name} ${provider.model} 转写。`,
+        };
+      } catch (e) {
+        const note = e instanceof Error ? e.message : String(e);
+        await db
+          .update(schema.jjNodes)
+          .set({ status: "error", statusNote: note, content: note })
+          .where(eq(schema.jjNodes.id, textNode.id));
+        ctx.invalidateQueries();
+        return {
+          ok: false,
+          audioNodeId: audioNode.id,
+          textNodeId: textNode.id,
+          projectId,
+          text: "",
+          note,
+        };
+      }
+    },
+  }),
+};
 
 const jinjieActions = {
   jjListProjects: defineAction({
@@ -4552,7 +7368,7 @@ const jinjieActions = {
   }),
 
   jjGetProject: defineAction({
-    description: "Returns one project with all its nodes and edges for the canvas.",
+    description: "Returns one project with all its nodes and edges for the canvas. External video completion also caches lazy-mode shot bytes for episode composition.",
     request: z.object({ id: z.number() }),
     response: z.object({
       project: z.object({ id: z.number(), name: z.string() }),
@@ -4711,10 +7527,10 @@ const jinjieActions = {
   }),
 
   jjCreateNode: defineAction({
-    description: "Creates a text, image, video, audio or 3D director's-desk (stage3d) node on a project's canvas (audio nodes are reference-only, never generated; a stage3d node is born with a completely blank desk scene in its content).",
+    description: "Creates a text, image, video, audio, search or 3D director's-desk (stage3d) node on a project's canvas (audio nodes are reference-only, never generated; a stage3d node is born with a completely blank desk scene in its content; a search node runs the Keenable search channel via jjRunSearchNode — prompt holds the query, or URLs in fetch mode — and its results land in content so downstream text/script nodes can reference them).",
     request: z.object({
       projectId: z.number(),
-      kind: z.enum(["text", "image", "video", "audio", "stage3d"]),
+      kind: z.enum(["text", "image", "video", "audio", "stage3d", "search"]),
       x: z.number(),
       y: z.number(),
     }),
@@ -4739,7 +7555,9 @@ const jinjieActions = {
           ? { aspect: "16:9", duration: "5s", model: "Muse Video" }
           : args.kind === "image"
             ? { aspect: "16:9", model: "Muse 图片" }
-            : {};
+            : args.kind === "search"
+              ? { searchMode: "search", maxResults: "8" }
+              : {};
       const isDesk = args.kind === "stage3d";
       const inserted = await db
         .insert(schema.jjNodes)
@@ -4750,10 +7568,10 @@ const jinjieActions = {
           y: args.y,
           /* Desk nodes are born at the main canvas's desk-node
              footprint so the 3D stage has room to work in. */
-          w: isDesk ? 380 : 300,
-          h: isDesk ? 320 : 200,
+          w: isDesk ? 380 : args.kind === "search" ? 340 : 300,
+          h: isDesk ? 320 : args.kind === "search" ? 260 : 200,
           z: maxZ + 1,
-          title: isDesk ? "导演台" : "",
+          title: isDesk ? "导演台" : args.kind === "search" ? "搜索" : "",
           content: isDesk ? JJ_BLANK_SCENE_JSON : "",
           settingsJson: JSON.stringify(settings),
         })
@@ -5586,6 +8404,7 @@ const jinjieActions = {
           await ctx.blobs.put(resultBlobKey, out.bytes, {
             contentType: resultMime,
           });
+          await cacheLazyMedia(ctx, node, out.bytes, resultMime);
           if (out.viaModelScope) {
             /* 魔搭路径没注入锁词/清单，撤掉前面的注入标注。 */
             for (let i = notes.length - 1; i >= 0; i--) {
@@ -5871,6 +8690,7 @@ const jinjieActions = {
         await ctx.blobs.put(resultBlobKey, out.bytes, {
           contentType: out.mime,
         });
+        await cacheLazyMedia(ctx, node, out.bytes, out.mime);
         /* 取回缓存：blob 无读字节接口，agent 合成成片靠
            jjGetNodeMedia 取这份副本（上限 12MB）。 */
         const cacheCap = 12 * 1024 * 1024;
@@ -6468,6 +9288,7 @@ const jinjieActions = {
         await ctx.blobs.put(key, bytes, {
           contentType: args.mimeType ?? "video/mp4",
         });
+        await cacheLazyMedia(ctx, node, bytes, args.mimeType ?? "video/mp4");
         const oldKey = node.blobKey;
         // Preserve the notes captured when generation started (skipped
         // references, text-checklist disclaimer) — unless the node was
@@ -6662,7 +9483,7 @@ const jinjieActions = {
 
   jjChatSend: defineAction({
     description:
-      "Sends a message in one of the two chat surfaces and stores both sides of the exchange in that surface's own record: scope=canvas (default) is the in-canvas chat panel, scope=portal is the portal homepage 九尾Agent — histories, context and the auto-video options-sheet return path are all scoped, never shared. model=canvas (default): the artifact's built-in Muse （画布 Muse) answers in-call via inference. model=own: an assistant placeholder is stored as pending and the deployer's own assistant writes the reply back through jjSaveChatReply. model=external: the reply comes from the user's own OpenAI-compatible endpoint (jj_api_settings chat channel, configured on the portal's 外部模型 page) via POST /chat/completions — the optional extModel names the specific model picked in the chat dropdown from the channel's checked quick-switch list (falling back to the channel's stored single model name when omitted), with the same system prompt and skill injection as the canvas path; an unconfigured channel or a provider error lands as an honest failure reply naming the real cause. Special route: a production instruction to make a full video from a topic/script （全自动长视频， segment count computed as ceil(total seconds / 10), 60s default) spawns the auto-video pipeline task instead — it builds everything in a NEW 九尾 project and reports progress through jjUpdateChatProgress and the final report through jjSaveChatReply. There is no UI entry for this; the chat instruction is the only trigger. Ask-first rule and pipeline flow: a rough one-liner topic first gets an options sheet （风格/时间段/地点场景/时长， marked 【全自动长视频·待选】) and the user's selection routes back into the pipeline; the pipeline runs this node chain: full-length script master node (「{title}完整剧本」), per-segment script nodes, one asset-prompt text node per segment, one image node per asset prompt (all assets first), one complete storyboard-prompt node wired from ALL asset nodes, split into per-segment storyboard nodes, each pulling a video node wired to the assets it needs; nodes are auto-named from their content （九尾 has no canvas groups, so nodes are laid out in flow order instead); character voice descriptions written into segment 1's video prompts anchor every later segment verbatim, and segments with lines also get an audio node dubbed through jjGenerateAudio (the external voice channel; the same voice_id per character across all segments); the automation ends when every segment video is generated. There is deliberately NO merge/edit route in 九尾： the pipeline ends with segment nodes unstitched on the new project's canvas. Skill library （九尾空间， internal-only): enabled jj_skills act as standing instructions for the 九尾Agent — when skillIds is omitted all enabled skills apply, when provided only the listed (still-enabled) ones do; their content is injected into the reply path (system prompt for canvas, task brief for own / auto-video), capped in total length with truncation honestly reported, and the response's usedSkills plus a note line on the stored reply name the skills that actually took effect this turn.",
+      "Sends a message in one of the two chat surfaces and stores both sides of the exchange in that surface's own record: scope=canvas (default) is the in-canvas chat panel, scope=portal is the portal homepage 九尾Agent — histories, context and the auto-video options-sheet return path are all scoped, never shared. model=canvas (default): the artifact's built-in Muse （画布 Muse) answers in-call via inference. model=own: an assistant placeholder is stored as pending and the deployer's own assistant writes the reply back through jjSaveChatReply. model=external: the reply comes from the user's own OpenAI-compatible endpoint (jj_api_settings chat channel, configured on the portal's 外部模型 page) via POST /chat/completions — the optional extModel names the specific model picked in the chat dropdown from the channel's checked quick-switch list (falling back to the channel's stored single model name when omitted), with the same system prompt and skill injection as the canvas path; an unconfigured channel or a provider error lands as an honest failure reply naming the real cause. Special route: a production instruction to make a full video from a topic/script （全自动长视频， segment count computed as ceil(total seconds / 10), 60s default) spawns the auto-video pipeline task instead — it builds everything in a NEW 九尾 project and reports progress through jjUpdateChatProgress and the final report through jjSaveChatReply. There is no UI entry for this; the chat instruction is the only trigger. Ask-first rule and pipeline flow: a rough one-liner topic first gets an options sheet （风格/时间段/地点场景/时长， marked 【全自动长视频·待选】) and the user's selection routes back into the pipeline; the pipeline runs this node chain: full-length script master node (「{title}完整剧本」), per-segment script nodes, one asset-prompt text node per segment, one image node per asset prompt (all assets first), one complete storyboard-prompt node wired from ALL asset nodes, split into per-segment storyboard nodes, each pulling a video node wired to the assets it needs; nodes are auto-named from their content （九尾 has no canvas groups, so nodes are laid out in flow order instead); character voice descriptions written into segment 1's video prompts anchor every later segment verbatim, and segments with lines also get an audio node dubbed through jjGenerateAudio (the external voice channel; the same voice_id per character across all segments); the automation ends when every segment video is generated. There is deliberately NO merge/edit route in 九尾： the pipeline ends with segment nodes unstitched on the new project's canvas. Web search （九尾搜索通道）: when the user explicitly asks to look something up, search for the latest, or fetch a page's full text, the canvas/external paths first call the Keenable search channel for real (keyed endpoint when a key is stored in 外部模型 settings, otherwise the keyless rate-limited public endpoint, stated in the reply) and answer with source links; a search failure is reported honestly instead of answering from memory. The own-Muse path is instructed to call jjSearch/jjFetchUrls itself. Skill library （九尾空间， internal-only): enabled jj_skills act as standing instructions for the 九尾Agent — when skillIds is omitted all enabled skills apply, when provided only the listed (still-enabled) ones do; their content is injected into the reply path (system prompt for canvas, task brief for own / auto-video), capped in total length with truncation honestly reported, and the response's usedSkills plus a note line on the stored reply name the skills that actually took effect this turn.",
     request: z.object({
       text: z.string().max(2000),
       model: z.enum(["canvas", "own", "external"]).default("canvas"),
@@ -6896,6 +9717,7 @@ const jinjieActions = {
                 `对话记录里列出的附带文件已经存进这个空间的对话附件里，用户在对话气泡里能看到、能打开；但这条对话通道里你打不开文件本体，就按文件名、类型和用户聊，不要假装已经看过或听过文件内容。`,
               ]
             : []),
+          `联网搜索（九尾搜索通道，真调用 Keenable）：用户要求查资料、搜最新消息或抓网页原文时，先调用本空间的 jjSearch 动作真搜（必要时再用 jjFetchUrls 抓原文正文），再带来源链接回答，不许凭记忆编造最新信息。jjSearch 返回 keyless=true 时说明走的是免 Key 限速档；搜索失败就如实说失败原因。`,
           `请以你平时的身份和语气回复（用简体中文）。回复写好后，只调用本空间的 jjSaveChatReply 动作回填：messageId=${pending.id}，text 填你的回复全文。`,
           `这是一次纯对话：不要因为这条消息去修改画布或生成内容，也不要假装已经动手做了。`,
           `题材例外：如果用户这条消息是在给一个视频题材 / 剧情点子——哪怕只有一句大概（例如「一个女孩在雨里等车」），没问问题、也不是闲聊——不要当普通闲聊接话，也不要动手做任何东西：只回一张选项单让用户先选。选项单写法：一句话复述题材，然后逐项列出 风格（4–6 个贴合题材的）、时间段（4–6 个）、地点场景（4–6 个）、时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，并说明回序号或直接说想法都行；选项单最后一行必须一字不差写上「【全自动长视频·待选】」——系统凭这行标记把用户的下一条选择消息送进全自动长视频流水线、合并原题材重新派工。用户若在选项单之后改口取消或问问题，就按普通对话回，不要再提选项单。`,
@@ -6918,11 +9740,46 @@ const jinjieActions = {
         ctx.invalidateQueries();
         return { reply: "", pending: true, usedSkills: skillInfo.usedNames };
       }
+      /* 联网搜索（九尾搜索通道，真调用 Keenable）：用户明确要求查
+         资料/搜最新/抓原文时，先真搜（或抓正文）再把结果注入系统
+         提示，回复必须带来源链接；无 Key 走免 Key 限速档并明示。
+         搜索失败如实注入失败原因，不许模型凭记忆编造最新信息。
+         普通创作闲聊不触发（parseChatSearchIntent 只认明确措辞）。 */
+      let searchBlock = "";
+      let searchSourcesNote = "";
+      const searchIntent = parseChatSearchIntent(args.text);
+      if (searchIntent) {
+        try {
+          const searchCfg = await loadSearchConfig(db);
+          if (searchIntent.mode === "fetch") {
+            const r = await keenableFetch(searchCfg, searchIntent.urls);
+            searchBlock = [
+              `用户要求抓取网页原文，以下是刚通过九尾搜索通道（Keenable ${r.keyless ? "免 Key 限速档" : "已填 Key"}）真抓到的正文。回答只能依据这些正文，引用时带上原文链接；正文里没有的不要编。`,
+              formatFetchResults(r.items, r.keyless).slice(0, 24000),
+            ].join("\n\n");
+            searchSourcesNote = r.items
+              .map((it, i) => `[${i + 1}] ${it.title || it.url} ${it.url}`)
+              .join("\n");
+          } else {
+            const r = await keenableSearch(searchCfg, searchIntent.query, 8);
+            searchBlock = [
+              `用户要求查资料，以下是刚通过九尾搜索通道（Keenable ${r.keyless ? "免 Key 限速档" : "已填 Key"}）真搜到的结果。回答必须依据这些结果并带来源链接（用 [编号] 标注并附链接），结果里没有的不要编造；结果不足就明说没查到确切信息。${r.keyless ? "回复里顺带说明一句：这次走的是免 Key 限速档。" : ""}`,
+              formatSearchResults(searchIntent.query, r.items, r.keyless),
+            ].join("\n\n");
+            searchSourcesNote = r.items
+              .map((it, i) => `[${i + 1}] ${it.title} ${it.url}`)
+              .join("\n");
+          }
+        } catch (e) {
+          searchBlock = `用户要求查资料，但九尾搜索通道（Keenable）这次调用失败了：${e instanceof Error ? e.message : String(e)}。回复时必须如实告诉用户搜索失败及原因，不要凭记忆编造最新信息冒充查到的结果。`;
+        }
+      }
       /* 系统提示两条应用内回复路径共用（画布 Muse 与外部模型），
          保证选哪个模型，技能注入与选项单规矩都一致。 */
       const chatSystem =
         "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
-        (skillBlockForPrompt ? `\n\n${skillBlockForPrompt}` : "");
+        (skillBlockForPrompt ? `\n\n${skillBlockForPrompt}` : "") +
+        (searchBlock ? `\n\n${searchBlock}` : "");
       let reply: string;
       if (args.model === "external") {
         /* 外部模型（OpenAI 兼容）：走使用者在「外部模型」设置里填的
@@ -7007,10 +9864,14 @@ const jinjieActions = {
       }
       /* 本轮用了技能就在回复末尾标注一行（失败回复不标），让用户
          在对话里直接核对本轮生效的技能。 */
+      const replyWithSources =
+        searchSourcesNote && !reply.startsWith("刚才回复失败了")
+          ? `${reply}\n\n搜索来源（Keenable）：\n${searchSourcesNote}`
+          : reply;
       const storedReply =
         skillNote && !reply.startsWith("刚才回复失败了")
-          ? `${reply}\n\n${skillNote}`
-          : reply;
+          ? `${replyWithSources}\n\n${skillNote}`
+          : replyWithSources;
       await db.insert(schema.jjChatMessages).values({
         scope: args.scope,
         role: "assistant",
@@ -8361,6 +11222,293 @@ const jinjieActions = {
     },
   }),
 
+  jjGetSearchSettings: defineAction({
+    description:
+      "Reads the search channel （第五条通道， Keenable) settings: base URL in full, but the API key only as hasKey + its last 4 characters — the full key never leaves the server. keyless=true means no key is stored yet and searches run on Keenable's keyless public endpoint (rate-limited tier).",
+    request: z.object({}),
+    response: z.object({
+      baseUrl: z.string(),
+      hasKey: z.boolean(),
+      keyTail: z.string(),
+      keyless: z.boolean(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const cfg = await loadSearchConfig(db);
+      return {
+        baseUrl: cfg.baseUrl,
+        hasKey: cfg.apiKey.length > 0,
+        keyTail: cfg.apiKey ? cfg.apiKey.slice(-4) : "",
+        keyless: !cfg.apiKey,
+      };
+    },
+  }),
+
+  jjSaveSearchSettings: defineAction({
+    description:
+      "Saves the search channel (Keenable) settings: base URL and, when apiKey is a non-empty string, the user's own Keenable API key (stored server-side only, never returned in full or logged). Omitting apiKey or passing an empty string keeps the stored key; clearKey=true removes it so searches fall back to the keyless public endpoint. Existing providers, projects, nodes, skills and chats are untouched.",
+    request: z.object({
+      baseUrl: z.string().trim().max(300).optional(),
+      apiKey: z.string().max(500).optional(),
+      clearKey: z.boolean().optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      baseUrl: z.string(),
+      hasKey: z.boolean(),
+      keyTail: z.string(),
+      keyless: z.boolean(),
+    }),
+    async handler(ctx, args): Promise<{
+      ok: true;
+      baseUrl: string;
+      hasKey: boolean;
+      keyTail: string;
+      keyless: boolean;
+    }> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjSearchSettings)
+        .orderBy(asc(schema.jjSearchSettings.id))
+        .limit(1);
+      const row = rows[0];
+      const baseUrl =
+        normalizeExtBaseUrl(args.baseUrl ?? "") ||
+        normalizeExtBaseUrl(row?.baseUrl ?? "") ||
+        KEENABLE_DEFAULT_BASE;
+      if (!/^https?:\/\//i.test(baseUrl))
+        throw new Error("搜索通道接口地址要以 http:// 或 https:// 开头");
+      const nextKey = args.clearKey
+        ? ""
+        : args.apiKey?.trim()
+          ? args.apiKey.trim()
+          : (row?.apiKey ?? "");
+      if (row) {
+        await db
+          .update(schema.jjSearchSettings)
+          .set({ baseUrl, apiKey: nextKey, updatedAt: new Date() })
+          .where(eq(schema.jjSearchSettings.id, row.id));
+      } else {
+        await db.insert(schema.jjSearchSettings).values({
+          baseUrl,
+          apiKey: nextKey,
+          updatedAt: new Date(),
+        });
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        baseUrl,
+        hasKey: nextKey.length > 0,
+        keyTail: nextKey ? nextKey.slice(-4) : "",
+        keyless: !nextKey,
+      };
+    },
+  }),
+
+  jjTestSearchConnection: defineAction({
+    description:
+      "Tests the Keenable search channel for real: sends one small live search query (max_results=1) through the stored key when present, or the keyless public endpoint when no key is stored, and reports honestly whether it answered, which tier ran, and any usage/balance fields Keenable returned. Errors (401/403/429/insufficient balance) surface verbatim — never reported as success. Costs one search request.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      keyless: z.boolean(),
+      message: z.string(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const cfg = await loadSearchConfig(db);
+      try {
+        const r = await keenableSearch(cfg, "Keenable", 1);
+        return {
+          ok: true,
+          keyless: r.keyless,
+          message: r.keyless
+            ? `连接正常：免 Key 限速档真实搜到 ${r.items.length} 条。填上 Key 后走每月免费额度、限速更高。`
+            : `连接正常：已填 Key 真实搜到 ${r.items.length} 条${r.usageNote ? `，${r.usageNote}` : "（Keenable 本次响应没带 usage/余额字段，额度去 Keenable 控制台看）"}。`,
+        };
+      } catch (e) {
+        return {
+          ok: false,
+          keyless: !cfg.apiKey,
+          message: `测试失败：${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
+    },
+  }),
+
+  jjSearch: defineAction({
+    description:
+      "Runs a real web search through the Keenable search channel (keyed endpoint when the user stored a key in 外部模型 settings, otherwise the keyless public endpoint, rate-limited) and returns structured results (title/url/snippet/publishedAt) plus a ready-to-cite formatted text. Use this when the user asks to look something up; cite the returned source URLs in the answer. Errors surface honestly.",
+    request: z.object({
+      query: z.string().trim().min(1).max(500),
+      maxResults: z.number().int().min(1).max(20).default(8),
+      objective: z.string().trim().max(500).optional(),
+    }),
+    response: z.object({
+      keyless: z.boolean(),
+      usageNote: z.string(),
+      results: z.array(
+        z.object({
+          title: z.string(),
+          url: z.string(),
+          snippet: z.string(),
+          publishedAt: z.string(),
+        }),
+      ),
+      text: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const cfg = await loadSearchConfig(db);
+      const r = await keenableSearch(
+        cfg,
+        args.query,
+        args.maxResults,
+        args.objective,
+      );
+      return {
+        keyless: r.keyless,
+        usageNote: r.usageNote,
+        results: r.items,
+        text: formatSearchResults(args.query, r.items, r.keyless),
+      };
+    },
+  }),
+
+  jjFetchUrls: defineAction({
+    description:
+      "Fetches full page text as Markdown through the Keenable search channel (keyed endpoint when a key is stored, otherwise the keyless public endpoint) for up to 5 URLs, returning per-page title/url/content plus formatted text. Use after jjSearch when snippets are not enough. Errors surface honestly.",
+    request: z.object({
+      urls: z.array(z.string().trim().min(1).max(2000)).min(1).max(5),
+    }),
+    response: z.object({
+      keyless: z.boolean(),
+      usageNote: z.string(),
+      pages: z.array(
+        z.object({
+          url: z.string(),
+          title: z.string(),
+          content: z.string(),
+          truncated: z.boolean(),
+          totalChars: z.number(),
+          status: z.string(),
+        }),
+      ),
+      text: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const cfg = await loadSearchConfig(db);
+      const r = await keenableFetch(cfg, args.urls);
+      return {
+        keyless: r.keyless,
+        usageNote: r.usageNote,
+        pages: r.items.map((it) => ({
+          url: it.url,
+          title: it.title,
+          content: it.content,
+          truncated: it.truncated,
+          totalChars: it.totalChars,
+          status: it.status,
+        })),
+        text: formatFetchResults(r.items, r.keyless),
+      };
+    },
+  }),
+
+  jjRunSearchNode: defineAction({
+    description:
+      "Runs a search node (kind=search) through the Keenable search channel: in search mode the node's prompt is the query and results (title/link/snippet/published date) are written into the node's content; in fetch mode (settings searchMode=fetch) the prompt holds one URL per line and each page's Markdown lands in content. Downstream text/script nodes connected to it receive the content as reference. Node status/statusNote report running, done (with tier: keyed or keyless rate-limited) and honest failure reasons.",
+    request: z.object({ nodeId: z.number() }),
+    response: z.object({
+      ok: z.boolean(),
+      note: z.string(),
+      keyless: z.boolean(),
+      count: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node || node.kind !== "search")
+        throw new Error("搜索节点不存在");
+      const settings = parseSettings(node);
+      const mode = settings["searchMode"] === "fetch" ? "fetch" : "search";
+      const maxResults = Math.min(
+        20,
+        Math.max(1, Number.parseInt(settings["maxResults"] ?? "8", 10) || 8),
+      );
+      const input = node.prompt.trim();
+      if (!input)
+        throw new Error(
+          mode === "fetch"
+            ? "还没填网址：在搜索节点的提示词框里填要抓正文的网址（一行一个），再点运行"
+            : "还没填查询词：在搜索节点的提示词框里写要搜什么，再点运行",
+        );
+      const started = Date.now();
+      await db
+        .update(schema.jjNodes)
+        .set({
+          status: "generating",
+          statusNote:
+            mode === "fetch" ? "正在抓取正文…" : "正在联网搜索…",
+          settingsJson: JSON.stringify({
+            ...settings,
+            genStartedAt: String(started),
+          }),
+        })
+        .where(eq(schema.jjNodes.id, node.id));
+      ctx.invalidateQueries();
+      try {
+        const cfg = await loadSearchConfig(db);
+        let content: string;
+        let count: number;
+        let keyless: boolean;
+        if (mode === "fetch") {
+          const urls = input
+            .split(/[\n,，\s]+/)
+            .map((u) => u.trim())
+            .filter((u) => /^https?:\/\//i.test(u))
+            .slice(0, 5);
+          if (urls.length === 0)
+            throw new Error(
+              "没找到有效网址：抓正文模式要在提示词框里填 http:// 或 https:// 开头的网址（一行一个）",
+            );
+          const r = await keenableFetch(cfg, urls);
+          content = formatFetchResults(r.items, r.keyless).slice(0, 120_000);
+          count = r.items.length;
+          keyless = r.keyless;
+        } else {
+          const r = await keenableSearch(cfg, input.slice(0, 500), maxResults);
+          content = formatSearchResults(input, r.items, r.keyless);
+          count = r.items.length;
+          keyless = r.keyless;
+        }
+        const note = `${mode === "fetch" ? "抓正文" : "搜索"}完成：${count} ${mode === "fetch" ? "页" : "条结果"}（Keenable ${keyless ? "免 Key 限速档" : "已填 Key"}）。连到文本/脚本节点即可作参考。`;
+        await db
+          .update(schema.jjNodes)
+          .set({
+            status: "done",
+            statusNote: note,
+            content,
+            genSeconds: Math.round((Date.now() - started) / 100) / 10,
+          })
+          .where(eq(schema.jjNodes.id, node.id));
+        ctx.invalidateQueries();
+        return { ok: true, note, keyless, count };
+      } catch (e) {
+        const note = `${mode === "fetch" ? "抓正文" : "搜索"}失败：${e instanceof Error ? e.message : String(e)}`;
+        await db
+          .update(schema.jjNodes)
+          .set({ status: "error", statusNote: note })
+          .where(eq(schema.jjNodes.id, node.id));
+        ctx.invalidateQueries();
+        return { ok: false, note, keyless: false, count: 0 };
+      }
+    },
+  }),
+
   jjListProviders: defineAction({
     description:
       "Lists the multi-provider configs of all four external channels (name, base URL, model, checked models, order, enabled, whether a key is stored and its last 4 chars — never the key itself). Requests try enabled providers in order and fail over on 429/5xx/timeout.",
@@ -8846,7 +11994,7 @@ const jinjieActions = {
     description:
       "Cross-project asset library: paged search over image/video/audio/text nodes by kind, project, status, keyword and favorites; returns thumbnails lazily per page only.",
     request: z.object({
-      kind: z.enum(["all", "text", "image", "video", "audio"]).default("all"),
+      kind: z.enum(["all", "text", "image", "video", "audio", "search"]).default("all"),
       projectId: z.number().nullable().default(null),
       status: z
         .enum(["all", "idle", "generating", "done", "error"])
@@ -8863,7 +12011,7 @@ const jinjieActions = {
           nodeId: z.number(),
           projectId: z.number(),
           projectName: z.string(),
-          kind: z.enum(["text", "image", "video", "audio"]),
+          kind: z.enum(["text", "image", "video", "audio", "search"]),
           title: z.string(),
           status: z.enum(["idle", "generating", "done", "error"]),
           mediaUrl: z.string().nullable(),
@@ -9019,5 +12167,6 @@ const jinjieActions = {
 
 export const Actions = {
   ...jinjieActions,
+  ...lazyActions,
   ...directorActions,
 } satisfies ActionsModule;

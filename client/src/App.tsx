@@ -49,6 +49,11 @@ const HelpPanel = lazy(async () => ({
 const BatchProgressBar = lazy(async () => ({
   default: (await import("./canvasPlus")).BatchProgressBar,
 }));
+/* 懒人模式工坊按需加载：首页只放轻量入口（jjLazyHome 一次请求），
+   点开才拉工坊代码，不拖首屏。 */
+const LazyWorkshop = lazy(async () => ({
+  default: (await import("./lazyWorkshop")).LazyWorkshop,
+}));
 import { ZoomableImage } from "./ZoomableImage";
 import { saveMediaFile } from "./mediaDownload";
 /* 对话体验优化（2026-12-31）：Markdown 渲染、技能菜单折叠、
@@ -77,7 +82,7 @@ type Kind = NodeT["kind"];
    2026-11-24 起可单独新建：写下要念的文本（或连一个文本节点
    进来）就能走外部「配音」通道生成真配音；上传的音频文件也存
    成音频节点（可播放、可连线、可 @）。 */
-const CREATE_KINDS: readonly Kind[] = ["text", "image", "video", "audio", "stage3d"];
+const CREATE_KINDS: readonly Kind[] = ["text", "search", "image", "video", "audio", "stage3d"];
 
 const KIND_LABEL: Record<Kind, string> = {
   text: "文本",
@@ -85,6 +90,7 @@ const KIND_LABEL: Record<Kind, string> = {
   video: "视频",
   audio: "音频",
   stage3d: "导演台",
+  search: "搜索",
 };
 const MODEL_LABEL: Record<Kind, string> = {
   text: "Muse Spark 1.3",
@@ -92,6 +98,7 @@ const MODEL_LABEL: Record<Kind, string> = {
   video: "Muse Video",
   audio: "参考素材（不生成）",
   stage3d: "导演台（不生成）",
+  search: "Keenable 搜索通道",
 };
 
 /* 使用说明：「使用说明」按键（项目列表页与新建项目页在右上角按键组
@@ -134,6 +141,10 @@ const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
   {
     heading: "怎么接外部模型（OpenAI 兼容）",
     body: "想用自己的接口（OpenAI 官方、lk888 这类中转都行）：回首页点「外部模型」卡片，对话、生图、生视频、配音四条通道各填各的接口地址、API Key 和模型名，保存后可以点「测试连接」验一下。地址和 Key 保存后点「加载模型」，能把接口的模型列表拉回来：在列表里勾选几个常用的（可多选）再保存，勾中的模型会逐个出现在各处模型下拉里，在外面点一下就能切换，不用回设置页；点列表里模型名那一行，是把那个名字填进输入框当单个默认模型。填好后，对话下拉里点某个模型名就用它聊，技能照常生效；生图在图片节点的模型里点它，连着的参考图会以像素传入（edits）；个别生图模型不收标准端点（如 lk888 的 tt-image 系列），生成时会自动改走它自家的 /media/generate 异步通道，不用你另行设置。生视频走同一家网关的 /media/generate 异步通道（lk888 这类）：视频节点里选好模型点生成，任务提交后成片好了自动落回节点，一般几分钟；连着的图片参考以像素传入，视频参考需要公网直链、只能以文字说明传入。生视频通道地址填硅基流动（https://api.siliconflow.cn/v1）时自动改走它官方的 /video/submit + /video/status 异步接口（768p、5–15 秒、参考图当首帧 / 尾帧）。一把 Key 接多条通道时，不用逐条粘贴：在已保存的那条通道下面勾选目标通道，点「复制地址和 Key 到所选通道」，服务端直接复制，Key 不经过页面显示，目标通道原有的模型名和勾选清单保留不动。配音也在音频节点里选模型点生成（见下一条）。别家网关的形状不同、不一定接得上，提交失败的原因会如实写在节点上。Key 只存在空间服务端，建议用一把额度受限的 Key，不要发在聊天里。",
+  },
+  {
+    heading: "怎么联网搜索（搜索通道）",
+    body: "九尾有第五条「搜索」通道，真调用 Keenable 联网搜索。画布左上角点「+ 搜索」新建搜索节点：提示词框写查询词、点 ↑，标题/链接/摘要/发布时间就落进节点正文，连到文本或脚本节点即可作参考；节点里切到「抓正文」、填网址（一行一个）点 ↑，抓回整页 Markdown 正文。Key 在首页「外部模型」的「搜索（Keenable）」里粘贴保存（只存服务端、只回显末 4 位）；没填 Key 时走免 Key 限速档，照样能搜、只是限速。对话里直接说「帮我查一下…」，九尾会先真搜再带来源链接回答。",
   },
   {
     heading: "怎么生成配音",
@@ -2138,9 +2149,11 @@ function PromptBox({
         value={value}
         rows={large ? 14 : 3}
         placeholder={
-          node.kind === "text"
-            ? "写下创作要求，输入 @ 引用其他节点…"
-            : node.kind === "audio"
+          node.kind === "search"
+            ? "写查询词点 ↑ 联网搜索；切到「抓正文」时填网址（一行一个）…"
+            : node.kind === "text"
+              ? "写下创作要求，输入 @ 引用其他节点…"
+              : node.kind === "audio"
               ? "给这段音频写个说明（音色、内容），供其他节点参考…"
               : "描述想要的画面，输入 @ 引用其他节点作为参考…"
         }
@@ -3075,7 +3088,9 @@ function NodeCard({
     (videoDuration == null || trimEndNum <= videoDuration + 0.05);
 
   const hasContent =
-    node.kind === "text" ? node.content.trim() !== "" : !!node.mediaUrl;
+    node.kind === "text" || node.kind === "search"
+      ? node.content.trim() !== ""
+      : !!node.mediaUrl;
 
   const handleDownload = async () => {
     if (downloading || !hasContent) return;
@@ -3083,7 +3098,7 @@ function NodeCard({
       node.title,
       `${KIND_LABEL[node.kind]}节点-${node.id}`,
     );
-    if (node.kind === "text") {
+    if (node.kind === "text" || node.kind === "search") {
       const blob = new Blob([node.content], {
         type: "text/plain;charset=utf-8",
       });
@@ -4029,7 +4044,9 @@ function NodeCard({
             </div>
           ) : (
             <div className="grid size-full place-items-center px-4 text-center text-sm text-[var(--dim)]">
-              还没有内容，写下创作要求点 ↑ 生成
+              {node.kind === "search"
+                ? "还没有结果，写查询词点 ↑ 联网搜索（或切抓正文填网址）"
+                : "还没有内容，写下创作要求点 ↑ 生成"}
             </div>
           )}
           {generating ? (
@@ -4202,7 +4219,13 @@ function NodeCard({
             ) : (
               <>
             <div className="mb-1 flex items-center justify-between">
-              <span className="text-xs text-[var(--dim)]">提示词</span>
+              <span className="text-xs text-[var(--dim)]">
+                {node.kind === "search"
+                  ? (settings["searchMode"] ?? "search") === "fetch"
+                    ? "网址（一行一个）"
+                    : "查询词"
+                  : "提示词"}
+              </span>
               <button
                 type="button"
                 aria-label="放大编辑提示词"
@@ -4221,9 +4244,73 @@ function NodeCard({
               onDisconnect={onDisconnectNode}
               onOpenNode={onOpenNode}
             />
-            {node.kind === "text" ? (
+            {node.kind === "search" ? (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <div
+                  className="flex overflow-hidden rounded-[var(--radius)] border border-[var(--border)]"
+                  role="group"
+                  aria-label="搜索节点模式"
+                >
+                  {(
+                    [
+                      ["search", "联网搜索"],
+                      ["fetch", "抓正文"],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-label={`搜索节点切到${label}模式`}
+                      aria-pressed={
+                        (settings["searchMode"] ?? "search") === mode
+                      }
+                      onClick={() =>
+                        onSaveSettings({ ...settings, searchMode: mode })
+                      }
+                      className={`px-3 py-1.5 text-xs font-medium ${
+                        (settings["searchMode"] ?? "search") === mode
+                          ? "bg-[var(--accent)] text-[var(--accent-text)]"
+                          : "bg-[var(--surface)] text-[var(--text)]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {(settings["searchMode"] ?? "search") === "search" ? (
+                  <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+                    结果条数
+                    <select
+                      aria-label="搜索结果条数"
+                      value={settings["maxResults"] ?? "8"}
+                      onChange={(e) =>
+                        onSaveSettings({
+                          ...settings,
+                          maxResults: e.target.value,
+                        })
+                      }
+                      className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-xs text-[var(--text)]"
+                    >
+                      {[5, 8, 10, 15, 20].map((n) => (
+                        <option key={n} value={String(n)}>
+                          {n} 条
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                <span className="text-xs leading-5 text-[var(--dim)]">
+                  {(settings["searchMode"] ?? "search") === "fetch"
+                    ? "提示词框填网址（一行一个，最多 5 个），点 ↑ 抓 Markdown 正文落进下方正文"
+                    : "提示词框写查询词，点 ↑ 真联网搜索，结果（标题/链接/摘要/时间）落进下方正文"}
+                  ；连到文本/脚本节点即可作参考。Key
+                  在首页「外部模型」搜索通道填，没填走免 Key 限速档。
+                </span>
+              </div>
+            ) : null}
+            {node.kind === "text" || node.kind === "search" ? (
               <textarea
-                aria-label="文本正文"
+                aria-label={node.kind === "search" ? "搜索结果正文" : "文本正文"}
                 value={contentDraft}
                 rows={3}
                 placeholder="正文（生成后会出现在这里，也可以直接编辑）"
@@ -4376,7 +4463,7 @@ function NodeCard({
                   秒
                 </span>
               ) : null}
-              {node.kind !== "text" ? (
+              {node.kind !== "text" && node.kind !== "search" ? (
                 <>
                   <input
                     ref={fileRef}
@@ -4449,6 +4536,7 @@ function NodeCard({
             </div>
 
             {node.kind !== "text" &&
+            node.kind !== "search" &&
             node.kind !== "audio" &&
             settings["model"] !== "外部模型" ? (
               <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
@@ -4608,6 +4696,7 @@ const KIND_DOT: Record<Kind, string> = {
   video: "#b06a86",
   audio: "#d9a441",
   stage3d: "#8b7fd4",
+  search: "#4fae7d",
 };
 
 function collapseSummary(s: string, max = 140): string {
@@ -7096,6 +7185,7 @@ function Canvas({
         return api.jjGenerateAudio({ nodeId: node.id });
       }
       if (node.kind === "text") return api.jjGenerateText({ nodeId: node.id });
+      if (node.kind === "search") return api.jjRunSearchNode({ nodeId: node.id });
       if (node.kind === "image") {
         /* 外部模型通道：把连着的参考图（图片节点）在客户端内联成
            base64 随请求带上，服务端才能以像素喂给 edits / 魔搭
@@ -8457,7 +8547,7 @@ function Canvas({
   /* 一键整理：按类型分列、列内按分镜顺序排布。二次确认后执行，
      可撤销。只动位置，不动内容与连线。 */
   const tidyCanvas = () => {
-    const order: Kind[] = ["text", "image", "audio", "video", "stage3d"];
+    const order: Kind[] = ["text", "search", "image", "audio", "video", "stage3d"];
     const storyIndex = new Map(
       storyboardRows(nodes, edges).map((r, i) => [r.node.id, i]),
     );
@@ -12451,8 +12541,15 @@ function PortalChat() {
 function PortalHome({
   onEnter,
 }: {
-  onEnter: (view: "canvas" | "skills" | "data" | "api") => void;
+  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy") => void;
 }) {
+  /* 懒人入口轻量汇总：只发一次 jjLazyHome（计数+最近项目名），
+     不拉技能正文、不初始化 3D、不轮询。 */
+  const lazyHome = useQuery({
+    queryKey: ["jj-lazy-home"],
+    queryFn: () => api.jjLazyHome({}),
+    staleTime: 60_000,
+  });
 
   const cards = [
     {
@@ -12492,6 +12589,29 @@ function PortalHome({
           </h1>
           <p className="mt-3 text-sm text-[var(--dim)]">作者：九尾</p>
         </header>
+        <button
+          type="button"
+          aria-label="进入懒人模式一键漫剧"
+          onClick={() => onEnter("lazy")}
+          className="mb-4 w-full rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-5 py-5 text-left transition-colors hover:border-[var(--accent)]"
+        >
+          <span className="block text-xl font-black text-[var(--accent)] sm:text-2xl">
+            懒人模式 · 一键漫剧
+          </span>
+          <span className="mt-1 block text-sm leading-6 text-[var(--dim)]">
+            一句话开剧：大纲、剧本、资产、分镜、出图、视频、配音、字幕、合成整集全托管，
+            只留出图审核和发布确认两个关。生成前先报成本，优先免费通道。
+          </span>
+          <span className="mt-2 block text-xs text-[var(--dim)]">
+            {lazyHome.data
+              ? `项目 ${lazyHome.data.projectCount} 个 · 托管 ${lazyHome.data.runCount} 条 · 待你审核 ${lazyHome.data.waitingReviewCount} 条${
+                  lazyHome.data.recentProjects[0]
+                    ? ` · 最近项目《${lazyHome.data.recentProjects[0].name}》`
+                    : ""
+                }`
+              : "点开开始一句话开剧"}
+          </span>
+        </button>
         <PortalChat />
         <nav
           aria-label="功能入口"
@@ -13138,6 +13258,180 @@ const EXT_CHANNEL_META: Record<
     modelPlaceholder: "例如 doubao-tts-2.0，或服务商的语音模型 ID",
   },
 };
+
+/* 搜索通道（2026-12-31 使用者要求「接成九尾搜索通道，真调用」）：
+   第五条通道，真调用 Keenable 搜索服务，与四条 OpenAI 兼容通道
+   分开存。Key 由使用者本人在这里粘贴，存服务端、只回显末 4 位；
+   没填 Key 时搜索走免 Key 公共端点（限速档），界面明示。 */
+function SearchChannelForm() {
+  const queryClient = useQueryClient();
+  const settings = useQuery({
+    queryKey: ["jj-search-settings"],
+    queryFn: () => api.jjGetSearchSettings({}),
+  });
+  const info = settings.data;
+  const [baseUrl, setBaseUrl] = useState("https://api.keenable.ai");
+  useEffect(() => {
+    if (info?.baseUrl) setBaseUrl(info.baseUrl);
+  }, [info?.baseUrl]);
+  const [apiKey, setApiKey] = useState("");
+  const [error, setError] = useState("");
+  const [savedNote, setSavedNote] = useState("");
+  const [testNote, setTestNote] = useState("");
+  const save = useMutation({
+    mutationFn: async (clearKey: boolean) =>
+      await api.jjSaveSearchSettings({
+        baseUrl: baseUrl.trim(),
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        clearKey,
+      }),
+    onSuccess: (_res, clearKey) => {
+      setApiKey("");
+      setError("");
+      setSavedNote(
+        clearKey
+          ? "已保存，Key 已清除，搜索回到免 Key 限速档。"
+          : "已保存。",
+      );
+      void queryClient.invalidateQueries({
+        queryKey: ["jj-search-settings"],
+      });
+    },
+    onError: (e) => {
+      setSavedNote("");
+      setError(e instanceof Error ? e.message : String(e));
+    },
+  });
+  const test = useMutation({
+    mutationFn: () => api.jjTestSearchConnection({}),
+    onSuccess: (res) => setTestNote(res.message),
+    onError: (e) =>
+      setTestNote(
+        `测试没跑通：${e instanceof Error ? e.message : String(e)}`,
+      ),
+  });
+  return (
+    <section
+      aria-label="搜索通道设置（Keenable）"
+      className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-base font-semibold">搜索（Keenable）</h2>
+        {info ? (
+          info.hasKey ? (
+            <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
+              已填 Key（末 4 位 {info.keyTail}）· 走每月免费额度
+            </span>
+          ) : (
+            <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
+              免 Key 限速档（还没填 Key）
+            </span>
+          )
+        ) : null}
+      </div>
+      <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+        第五条通道，真调用 Keenable 联网搜索：画布里新建「搜索」节点填查询词就能搜（也能切「抓正文」填网址抓
+        Markdown），结果连到文本/脚本节点作参考；对话里让九尾查资料，它也会先真搜再带来源链接回答。没填
+        Key 时走免 Key 公共端点（按 IP 限速）；在 Keenable
+        控制台复制你的 Key 粘进来保存，就走每月免费 10
+        万次额度。Key 只存服务端、只回显末 4 位，别把 Key 发在聊天里。
+      </p>
+      {settings.isPending ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">加载中…</p>
+      ) : settings.isError || !info ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          搜索通道设置没加载出来。
+          <button
+            type="button"
+            aria-label="重新加载搜索通道设置"
+            onClick={() => void settings.refetch()}
+            className="ml-2 underline"
+          >
+            重试
+          </button>
+        </p>
+      ) : (
+        <div className="mt-3 flex flex-col gap-3">
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="text-[var(--dim)]">接口地址</span>
+            <input
+              aria-label="搜索通道接口地址"
+              {...FIELDS.jjSaveSearchSettings.baseUrl}
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="https://api.keenable.ai"
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--text)]"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="text-[var(--dim)]">
+              API Key
+              {info.hasKey
+                ? `（已保存，末 4 位 ${info.keyTail}；留空不改）`
+                : "（还没填，当前免 Key 限速档）"}
+            </span>
+            <input
+              aria-label="搜索通道 API Key（Keenable）"
+              type="password"
+              autoComplete="off"
+              {...FIELDS.jjSaveSearchSettings.apiKey}
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="在 Keenable 控制台复制 Key 粘到这里"
+              className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--text)]"
+            />
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="保存搜索通道设置"
+              disabled={save.isPending}
+              onClick={() => save.mutate(false)}
+              className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent-text)] disabled:opacity-40"
+            >
+              {save.isPending ? "保存中…" : "保存"}
+            </button>
+            <button
+              type="button"
+              aria-label="测试搜索通道连接（真实发一次小查询）"
+              disabled={test.isPending}
+              onClick={() => test.mutate()}
+              className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm text-[var(--text)] disabled:opacity-40"
+            >
+              {test.isPending ? "测试中…" : "测试连接"}
+            </button>
+            {info.hasKey ? (
+              <button
+                type="button"
+                aria-label="清除搜索通道已保存的 Key"
+                disabled={save.isPending}
+                onClick={() => save.mutate(true)}
+                className="rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm text-[var(--dim)] disabled:opacity-40"
+              >
+                清除 Key
+              </button>
+            ) : null}
+          </div>
+          {error ? (
+            <p role="alert" className="text-sm leading-6 text-[var(--text)]">
+              保存失败：{error}
+            </p>
+          ) : null}
+          {savedNote ? (
+            <p role="status" className="text-sm leading-6 text-[var(--dim)]">
+              {savedNote}
+            </p>
+          ) : null}
+          {testNote ? (
+            <p role="status" className="text-sm leading-6 text-[var(--dim)]">
+              {testNote}
+            </p>
+          ) : null}
+        </div>
+      )}
+    </section>
+  );
+}
 
 function ExtChannelForm({ info }: { info: ExtChannelInfo }) {
   const queryClient = useQueryClient();
@@ -14107,7 +14401,7 @@ function ApiSettingsPage({ onBack }: { onBack: () => void }) {
           <div className="min-w-0">
             <h1 className="text-2xl font-bold">外部模型</h1>
             <p className="mt-1 max-w-2xl text-sm leading-6 text-[var(--dim)]">
-              接 OpenAI 兼容接口：四条通道各填各的接口地址、API Key
+              接 OpenAI 兼容接口：对话、生图、生视频、配音四条通道各填各的接口地址、API Key；另有第五条「搜索」通道（Keenable，真联网搜索）在下面单独填
               和模型名——地址和 Key 保存后点「加载模型」，把接口返回的模型列表拉回来，在列表里勾选几个常用的（可多选）再保存，勾中的会逐个出现在对话与节点的模型下拉里，在外面点一下就能切换，不用手打、也不用回设置页。对话、生图、生视频、配音填好就能用（生视频、配音走异步通道；生视频地址填硅基流动时自动走它官方的 /video/submit 接口）。一把 Key 接多条通道时，在已保存的那条下面勾选目标通道一键复制地址和 Key，不用逐条粘贴。Key
               只存在空间服务端、只用来发你自己的请求，建议用一把额度受限的
               Key，别把 Key 发在聊天里。
@@ -14143,6 +14437,7 @@ function ApiSettingsPage({ onBack }: { onBack: () => void }) {
             {settings.data.channels.map((c) => (
               <ExtChannelForm key={c.channel} info={c} />
             ))}
+            <SearchChannelForm />
             <ProvidersSection />
           </div>
         )}
@@ -14354,14 +14649,19 @@ export function JinjieApp({
   onExit,
   rotated = false,
   rotateControl,
+  initialProjectId = null,
 }: {
   onExit?: () => void;
+  /* 懒人模式「在原画布打开精修」直达指定项目。 */
+  initialProjectId?: number | null;
   /* 手机横屏（根 App 的旋转状态）：传给画布做指针坐标换算。 */
   rotated?: boolean;
   /* 横屏切换按键（仅手机）：摆在「和 Muse 对话」按键左边。 */
   rotateControl?: ReactNode;
 }) {
-  const [currentProjectId, setCurrentProjectId] = useState<number | null>(null);
+  const [currentProjectId, setCurrentProjectId] = useState<number | null>(
+    initialProjectId,
+  );
   const [focusNode, setFocusNode] = useState<{
     projectId: number;
     nodeId: number;
@@ -14433,10 +14733,39 @@ export function JinjieApp({
 /* 空间入口：先到门户首页（九尾），点「九尾画布」才进九尾。 */
 export function App() {
   const [view, setView] = useState<
-    "home" | "canvas" | "skills" | "data" | "api"
+    "home" | "canvas" | "skills" | "data" | "api" | "lazy"
   >("home");
+  const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
+  if (view === "lazy") {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">
+            懒人模式加载中…
+          </div>
+        }
+      >
+        <LazyWorkshop
+          onBack={() => setView("home")}
+          onOpenCanvas={(projectId) => {
+            setCanvasProjectId(projectId);
+            setView("canvas");
+          }}
+        />
+      </Suspense>
+    );
+  }
   if (view === "canvas") {
-    return <JinjieApp onExit={() => setView("home")} />;
+    return (
+      <JinjieApp
+        key={canvasProjectId ?? "list"}
+        initialProjectId={canvasProjectId}
+        onExit={() => {
+          setCanvasProjectId(null);
+          setView("home");
+        }}
+      />
+    );
   }
   if (view === "skills") {
     return <SkillsPage onBack={() => setView("home")} />;
