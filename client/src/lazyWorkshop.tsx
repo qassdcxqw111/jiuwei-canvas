@@ -196,6 +196,7 @@ export function LazyWorkshop({
     }
   });
   const [fullAuto, setFullAuto] = useState(false);
+  const [autoStyleLab, setAutoStyleLab] = useState(true);
   const [thinkStep, setThinkStep] = useState(-1);
   const [decision, setDecision] = useState<null | {
     title: string; genre: string; audience: string; style: StyleName;
@@ -207,6 +208,7 @@ export function LazyWorkshop({
     sources: { title: string; url: string }[];
     sourceNote: string;
     estimateSummary: string;
+    styleLab: { card: string; why: string; decide: string; keep: string; risk: string; anchor: string; anchorWords: number; anchorValid: boolean; abNeeded: boolean; abCard: string; abNote: string };
   }>(null);
   const [disabledAutoSkills, setDisabledAutoSkills] = useState<number[]>([]);
   const [titleDraft, setTitleDraft] = useState("");
@@ -262,9 +264,12 @@ export function LazyWorkshop({
       skillIds: skillIds.filter((id) => !disabledAutoSkills.includes(id)),
       projectId: takeoverProjectId,
       fullAuto,
+      autoStyleLab,
+      styleCard: decision?.styleLab.card ?? "",
+      styleAnchor: decision?.styleLab.anchor ?? "",
       decisionJson: decision ? JSON.stringify(decision) : "",
     }),
-    [storyDraft, titleDraft, styleName, episodeCount, durationSec, aspect, region, channelMode, paidConfirmed, negativeDraft, promptStrength, hd, musicMood, voiceId, skillIds, takeoverProjectId, fullAuto, decision, disabledAutoSkills],
+    [storyDraft, titleDraft, styleName, episodeCount, durationSec, aspect, region, channelMode, paidConfirmed, negativeDraft, promptStrength, hd, musicMood, voiceId, skillIds, takeoverProjectId, fullAuto, autoStyleLab, decision, disabledAutoSkills],
   );
   const estimate = useQuery({
     queryKey: ["jj-lazy-estimate", config],
@@ -350,6 +355,7 @@ export function LazyWorkshop({
           sources: r.sources,
           sourceNote: r.sourceNote,
           estimateSummary: r.estimate.summary,
+          styleLab: r.styleLab,
         });
         setTitleDraft(d.title);
         setStyleName(d.style as StyleName);
@@ -368,7 +374,10 @@ export function LazyWorkshop({
           durationSec: d.durationSec,
           aspect: d.aspect,
           fullAuto,
-          decisionJson: JSON.stringify({ ...d, usedSkills: r.usedSkills, sources: r.sources }),
+          autoStyleLab,
+          styleCard: r.styleLab.card,
+          styleAnchor: r.styleLab.anchor,
+          decisionJson: JSON.stringify({ ...d, usedSkills: r.usedSkills, sources: r.sources, styleLab: r.styleLab }),
         });
         setSelectedRunId(created.runId);
         const started = await api.jjLazyStartRun({
@@ -532,9 +541,19 @@ export function LazyWorkshop({
                   ))}
                 </p>
               ) : null}
+              {autoStyleLab ? (<div aria-label="画风实验室自动调用" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] p-2">
+                <p className="font-semibold">已自动调用画风实验室：{decision.styleLab.card}卡——{decision.styleLab.why}</p>
+                <p>先决定：{decision.styleLab.decide}；重点保住：{decision.styleLab.keep}；常见风险：{decision.styleLab.risk}</p>
+                <p>锚点句（每镜同位置注入）：「{decision.styleLab.anchor}」校验{decision.styleLab.anchorValid ? `✓ 通过（${decision.styleLab.anchorWords}个风格词）` : "未通过"}</p>
+                <p className="text-[var(--dim)]">{decision.styleLab.abNote}。一致性清单将在出图审核关逐镜跑，发布前自动权利核查，复现记录写入画风实验室。</p>
+              </div>) : <p className="mt-2 text-[var(--dim)]">画风实验室自动调用已关（高级设置可开）。</p>}
               <p className="mt-1 text-[var(--dim)]">成本口径：{decision.estimateSummary}。决策可在高级设置改，只影响后续步骤，已完成的不重跑。</p>
             </div>
           ) : null}
+          <label className="mt-3 flex items-start gap-2 text-sm leading-6">
+            <input type="checkbox" aria-label="自动调用画风实验室" checked={autoStyleLab} onChange={(e) => setAutoStyleLab(e.target.checked)} className="mt-1 h-5 w-5" />
+            <span>自动调用画风实验室（默认开）：思考选画风卡、锚点句校验注入、一致性清单、权利核查、复现记录全自动，你不用手动进实验室。</span>
+          </label>
           <details className="mt-4">
             <summary className="cursor-pointer text-sm font-semibold">高级设置（画风/集数/时长/横竖屏/模型/技能，默认不用选）</summary>
           <div className="mt-3 space-y-2">
@@ -946,6 +965,7 @@ function RunDetail({
   onOpenCanvas: (projectId: number) => void;
   setNotice: (s: string) => void;
 }) {
+  const [rightsOk, setRightsOk] = useState(false);
   const ep = run.currentEpisode;
   const byRole = (role: string, currentEpOnly = true) =>
     nodes.filter((n) => {
@@ -1230,6 +1250,7 @@ function RunDetail({
       </h3>
       <p className="mt-1 text-sm text-[var(--dim)]">
         资产图、分镜图、封面先经你审核，全部通过才批量做视频。单张可改描述重做，不重跑整集。
+        画风实验室一致性清单逐镜自查：剪影/识别色/比例/服装结构/关键物品，异常镜驳回重做并回溯负面词（脸部漂移、服装变化等已在负面词里）。
       </p>
       {reviewImages.length === 0 ? (
         <p className="mt-2 text-sm text-[var(--dim)]">还没有图片节点，先开始托管生成大纲与分镜。</p>
@@ -1430,12 +1451,20 @@ function RunDetail({
           );
         })}
       </div>
+      <div aria-label="权利核查" className="mt-3 rounded-[var(--radius)] border border-[var(--border)] p-3 text-sm leading-6">
+        <p className="font-semibold">画风实验室·权利核查（发布前自动）</p>
+        <p className="text-[var(--dim)]">原创剧情与自生成素材；所用模型走已配置通道，商用前核模型/素材条款；未声明许可证的模板已改写使用；发布时勾选平台 AI 生成声明。</p>
+        <label className="mt-1 flex items-center gap-2">
+          <input type="checkbox" aria-label="权利核查已确认" checked={rightsOk} onChange={(e) => setRightsOk(e.target.checked)} className="h-5 w-5" />
+          权利核查已确认（不通过不让发布）
+        </label>
+      </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <button
           type="button"
           aria-label="确认发布准备并推进下一集"
           className={btnPrimary}
-          disabled={run.status !== "waiting_publish_review" || busy !== ""}
+          disabled={run.status !== "waiting_publish_review" || busy !== "" || !rightsOk}
           onClick={() =>
             void runAction("确认发布准备", async () =>
               (await api.jjLazyConfirmPublish({ runId: run.id })).message,

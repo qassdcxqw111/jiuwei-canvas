@@ -4489,6 +4489,9 @@ const lazyConfigIn = z.object({
   fullAuto: z.boolean().default(false),
   /* AI 思考决策卡 JSON（一句话想法自动决策的结论与理由）。 */
   decisionJson: z.string().max(20000).default(""),
+  autoStyleLab: z.boolean().default(true),
+  styleCard: z.string().trim().max(40).default(""),
+  styleAnchor: z.string().trim().max(500).default(""),
 });
 type LazyConfig = z.infer<typeof lazyConfigIn>;
 
@@ -5196,6 +5199,9 @@ async function lazyTextStage(
     ? autoPicked.skills
     : skillRows.filter((s) => skillIds.includes(s.id));
   const skillInfo = buildJjSkillBlock(pickedSkills);
+  const styleAnchorBlock = config.autoStyleLab && config.styleAnchor
+    ? `【画风实验室·锚点句】每镜图片/视频提示词开头原样注入同一锚点句：「${config.styleAnchor}」；画风卡：${config.styleCard}。一致性逐镜自查：剪影/识别色/比例/服装结构/关键物品。`
+    : "";
   if (autoPicked && autoPicked.reasons.length) {
     const st = parseJsonObject(run.stateJson);
     run = await updateLazyRun(ctx, db, run.id, {
@@ -5214,6 +5220,7 @@ async function lazyTextStage(
       skillInfo.block
         ? `本轮勾选技能（遵循其流程，与合规铁律冲突时以铁律为准）：\n${skillInfo.block}`
         : "",
+      styleAnchorBlock,
       "请完成：全剧大纲、每集标题与梗概、当前集完整剧本、角色/场景/道具资产清单、当前集分镜表。",
       "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
       "资产要能跨集复用：角色写清面部、发型、五官、体型、服装、标志物、负面词和音色；场景写固定布局与光线；道具写形状材质与标志。",
@@ -6051,6 +6058,36 @@ async function lazyAutoReviewImages(
   };
 }
 
+
+const JJ_STYLE_CARDS = [
+  { name: "动态漫", keys: ["打斗", "爽文", "逆袭", "快节奏", "战斗"], decide: "分镜节奏与运镜", keep: "剪影清晰、关键帧可读", risk: "帧间漂移", anchor: "动态漫，粗线条，强对比光影，剪影清晰，速度线，饱和色彩，轮廓锐利，关键帧构图" },
+  { name: "二次元", keys: ["校园", "恋爱", "少女", "日常", "治愈"], decide: "线条粗细与上色层数", keep: "大眼比例、发色识别色", risk: "同质化", anchor: "二次元，细线条，柔和光影，大眼比例，清透色彩，发丝分组，瞳孔高光，干净轮廓" },
+  { name: "水墨", keys: ["武侠", "江湖", "古风", "山水", "侠客", "桥"], decide: "留白比例与墨色层次", keep: "笔触方向、宣纸质感", risk: "细节丢失、文字乱入", anchor: "水墨国风，飞白笔触，大面积留白，墨色层次，宣纸质感，淡彩点缀，轮廓写意，远山虚化" },
+  { name: "Q版", keys: ["搞笑", "萌", "可爱", "宠物", "儿童"], decide: "头身比2-3头身", keep: "圆润剪影、夸张表情", risk: "严肃剧情违和", anchor: "Q版画风，三头身比例，圆润轮廓，粗线条，明亮色彩，夸张表情，柔和光影，简化背景" },
+  { name: "日系", keys: ["青春", "奇幻", "魔法", "少年"], decide: "赛璐璐或厚涂", keep: "发丝分组、瞳孔高光", risk: "撞型、背景过细", anchor: "日系动画，赛璐璐上色，细线条，清透光影，发丝分组，瞳孔高光，修长比例，干净背景" },
+  { name: "国漫", keys: ["仙侠", "修仙", "历史", "宫廷", "东方", "夜市", "灯"], decide: "服饰纹样与建筑形制", keep: "东方五官、衣纹走向", risk: "元素堆砌", anchor: "3D国漫，精细建模，暖色光影，东方五官，衣纹清晰，纹样细腻，轮廓立体，饱和色彩" },
+  { name: "韩漫", keys: ["都市", "职场", "言情", "总裁", "现代"], decide: "肤色通透与唇色", keep: "修长比例、精致五官", risk: "人物同脸", anchor: "韩漫画风，修长比例，通透肤色，精致五官，细线条，柔和光影，唇色鲜明，干净轮廓" },
+];
+function pickStyleCard(text: string, style: string) {
+  const scored = JJ_STYLE_CARDS.map((c) => ({
+    card: c,
+    score: c.keys.filter((k) => text.includes(k)).length + (style.includes(c.name) || c.name.includes(style.replace("3D", "").replace("2D", "")) ? 2 : 0),
+  })).sort((a, b) => b.score - a.score);
+  const top = scored[0]!, second = scored[1]!;
+  const words = top.card.anchor.split(/[,，]/).filter(Boolean);
+  return {
+    card: top.card.name, why: `题材关键词与画风「${style}」最匹配${top.score ? `（命中${top.score}项）` : "（默认国漫打底）"}`,
+    decide: top.card.decide, keep: top.card.keep, risk: top.card.risk,
+    anchor: top.card.anchor, anchorWords: words.length,
+    anchorValid: words.length >= 6 && words.length <= 10,
+    abNeeded: top.score - second.score <= 0 && top.score > 0,
+    abCard: second.card.name,
+    abNote: top.score - second.score <= 0 && top.score > 0
+      ? `与「${second.card.name}」接近，建议同场景A/B小样对比后选（不自动烧额度，点画风实验室做）`
+      : "画风判断确定，跳过A/B对比不浪费额度",
+  };
+}
+
 const lazyActions = {
 
   jjLearnStart: defineAction({
@@ -6474,30 +6511,6 @@ const lazyActions = {
       return { ok: true as const };
     },
   }),
-  jjStyleLabBackfillUpgrade1: defineAction({
-    description: "画风实验室上线后回填升级请求1为已完成（内部一次性）。",
-    request: z.object({}),
-    response: z.object({ ok: z.literal(true), message: z.string() }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.jjUpgradeRequests).orderBy(schema.jjUpgradeRequests.id).limit(2);
-      const targets = rows.filter((r) => (r.id === 1 || r.id === 2) && r.status !== "done" && r.request.includes("画风"));
-      if (!targets.length) return { ok: true as const, message: "无待回填" };
-      const c = async () => `项目${(await db.select().from(schema.jjProjects)).length} 节点${(await db.select().from(schema.jjNodes)).length} 连线${(await db.select().from(schema.jjEdges)).length} 技能${(await db.select().from(schema.jjSkills)).length} 供应商${(await db.select().from(schema.jjApiProviders)).length} 对话${(await db.select().from(schema.jjChatMessages)).length}`;
-      const after = await c();
-      for (const t of targets) {
-        await db.update(schema.jjUpgradeRequests).set({
-          status: "done", step: "已完成并发布新版",
-          result: t.id === 2
-            ? "与#1同一需求合并执行：画风实验室六模块已上线，空间内升级改排队接单制。"
-            : "画风实验室六模块已上线：画风卡库、同场景A/B对比、锚点句校验器、一致性清单、模型复现记录、权利核查；空间内升级改排队接单制根治派发受阻。",
-          error: "", countsAfter: after, versionAfter: "v2027.01.01-style-lab", updatedAt: new Date(),
-        }).where(eq(schema.jjUpgradeRequests.id, t.id));
-      }
-      ctx.invalidateQueries();
-      return { ok: true as const, message: "已回填" };
-    },
-  }),
 
   jjLazyHome: defineAction({
     description:
@@ -6618,6 +6631,7 @@ const lazyActions = {
   }),
 
 
+
   jjLazyThink: defineAction({
     description:
       "一句话想法自动决策：AI 理解想法、判断题材受众、起名、选画风、定集数时长、设计主角冲突并给大纲与假设，返回决策卡（每项含理由）与免费优先成本预估。不反问用户，模糊处补全假设并明示。",
@@ -6645,6 +6659,11 @@ const lazyActions = {
         reasons: z.array(z.object({ item: z.string(), choice: z.string(), why: z.string() })),
       }),
       estimate: lazyEstimateOut,
+      styleLab: z.object({
+        card: z.string(), why: z.string(), decide: z.string(), keep: z.string(), risk: z.string(),
+        anchor: z.string(), anchorWords: z.number(), anchorValid: z.boolean(),
+        abNeeded: z.boolean(), abCard: z.string(), abNote: z.string(),
+      }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -6711,7 +6730,7 @@ const lazyActions = {
         aspect: decision.aspect,
         skillIds: args.skillIds,
       }));
-      return { decision, estimate, usedSkills: auto.reasons, sources, sourceNote };
+      return { decision, estimate, usedSkills: auto.reasons, sources, sourceNote, styleLab: pickStyleCard(`${args.idea} ${decision.genre}`, decision.style) };
     },
   }),
 
@@ -6853,6 +6872,13 @@ const lazyActions = {
         settings: lazyNodeSettings(run, "story"),
         tags: ["懒人模式", "故事"],
       });
+      if (args.autoStyleLab && args.styleAnchor) {
+        await db.insert(schema.jjStyleLabRecords).values({
+          kind: "repro", title: `懒人定版：${projectName}·${args.styleCard}`,
+          dataJson: JSON.stringify({ anchor: args.styleAnchor, card: args.styleCard, style: args.style, runId, note: "锚点句每镜同位置注入，跨集复用" }),
+          createdAt: new Date(), updatedAt: new Date(),
+        });
+      }
       ctx.invalidateQueries();
       return { runId, projectId, estimate };
     },
