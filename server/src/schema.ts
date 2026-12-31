@@ -102,6 +102,9 @@ export const jjChatMessages = sqliteTable("jj_chat_messages", {
   scope: text("scope", { enum: ["canvas", "portal"] })
     .notNull()
     .default("canvas"),
+  /* 所属会话（迁移 0031 多会话）：旧消息按 scope 迁入各自的
+     「历史对话」默认会话；新消息恒带 conversation_id。 */
+  conversationId: integer("conversation_id"),
   role: text("role", { enum: ["user", "assistant"] }).notNull(),
   text: text("text").notNull(),
   /* Reply state for the 「自己的 Muse」 path: that reply is written
@@ -130,6 +133,32 @@ export const jjChatMessages = sqliteTable("jj_chat_messages", {
 /* 九尾空间 · 技能存放（2026-11-24 按使用者要求新增）：存放影像制作
    的 skill 条目——名称、分类、简介与正文（提示词 / 流程文本），由
    使用者在「九尾空间」页里自己增删改，首页「九尾数据」只统计条数。 */
+/* 对话会话（2027-01-01 多会话升级）：每个 scope（canvas/portal）
+   下多个会话，严格分开。标题首条用户消息自动生成可改；置顶、
+   每会话独立设置（模型/勾选技能/搜索开关）、长对话摘要压缩
+   （summary + summary_upto_id）都存这里。空会话不落库——新建
+   先是页面本地空白，第一条消息发送时才建行。 */
+export const jjChatConversations = sqliteTable("jj_chat_conversations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  scope: text("scope", { enum: ["canvas", "portal"] })
+    .notNull()
+    .default("canvas"),
+  title: text("title").notNull().default(""),
+  pinned: integer("pinned").notNull().default(0),
+  model: text("model").notNull().default("canvas"),
+  extModel: text("ext_model").notNull().default(""),
+  skillIdsJson: text("skill_ids_json").notNull().default("[]"),
+  searchEnabled: integer("search_enabled").notNull().default(1),
+  summary: text("summary").notNull().default(""),
+  summaryUptoId: integer("summary_upto_id").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+});
+
 export const jjSkills = sqliteTable("jj_skills", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull(),
@@ -433,3 +462,24 @@ export const jjLazyMediaCache = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.nodeId, t.offset] })],
 );
+
+/* 学习中心（2027-01-01）：学过的主题/仓库记录。只读学习公开
+   资料，产出要点/许可证审计/用途/技能草稿/升级方案；列表只拉
+   标题计数，点开才拉正文。 */
+export const jjLearningRecords = sqliteTable("jj_learning_records", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull().default(""),
+  input: text("input").notNull().default(""),
+  sourceUrl: text("source_url").notNull().default(""),
+  sourcesJson: text("sources_json").notNull().default("[]"),
+  pointsJson: text("points_json").notNull().default("[]"),
+  licenseJson: text("license_json").notNull().default("{}"),
+  usageJson: text("usage_json").notNull().default("[]"),
+  skillDraftJson: text("skill_draft_json").notNull().default("{}"),
+  upgradeJson: text("upgrade_json").notNull().default("[]"),
+  savedSkillId: integer("saved_skill_id"),
+  upgradeSaved: integer("upgrade_saved").notNull().default(0),
+  note: text("note").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+});

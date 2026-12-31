@@ -185,7 +185,30 @@ export function LazyWorkshop({
 }) {
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState("");
-  const [storyDraft, setStoryDraft] = useState("");
+  const [storyDraft, setStoryDraft] = useState(() => {
+    try {
+      const raw = window.localStorage.getItem("jiuwei.lazyStoryDraft");
+      const v = raw ? (JSON.parse(raw) as string) : "";
+      if (v) window.localStorage.removeItem("jiuwei.lazyStoryDraft");
+      return v || "";
+    } catch {
+      return "";
+    }
+  });
+  const [fullAuto, setFullAuto] = useState(false);
+  const [thinkStep, setThinkStep] = useState(-1);
+  const [decision, setDecision] = useState<null | {
+    title: string; genre: string; audience: string; style: StyleName;
+    episodes: number; durationSec: number; aspect: "9:16" | "16:9" | "1:1";
+    protagonist: string; conflict: string; logline: string; outline: string;
+    assumptions: string[];
+    reasons: { item: string; choice: string; why: string }[];
+    usedSkills: { id: number; name: string; why: string }[];
+    sources: { title: string; url: string }[];
+    sourceNote: string;
+    estimateSummary: string;
+  }>(null);
+  const [disabledAutoSkills, setDisabledAutoSkills] = useState<number[]>([]);
   const [titleDraft, setTitleDraft] = useState("");
   const [styleName, setStyleName] = useState<StyleName>("3D国漫");
   const [episodeCount, setEpisodeCount] = useState(12);
@@ -236,10 +259,12 @@ export function LazyWorkshop({
       hd,
       musicMood,
       voiceId,
-      skillIds,
+      skillIds: skillIds.filter((id) => !disabledAutoSkills.includes(id)),
       projectId: takeoverProjectId,
+      fullAuto,
+      decisionJson: decision ? JSON.stringify(decision) : "",
     }),
-    [storyDraft, titleDraft, styleName, episodeCount, durationSec, aspect, region, channelMode, paidConfirmed, negativeDraft, promptStrength, hd, musicMood, voiceId, skillIds, takeoverProjectId],
+    [storyDraft, titleDraft, styleName, episodeCount, durationSec, aspect, region, channelMode, paidConfirmed, negativeDraft, promptStrength, hd, musicMood, voiceId, skillIds, takeoverProjectId, fullAuto, decision, disabledAutoSkills],
   );
   const estimate = useQuery({
     queryKey: ["jj-lazy-estimate", config],
@@ -302,6 +327,85 @@ export function LazyWorkshop({
     });
   };
 
+  const THINK_STEPS = ["理解想法", "判断题材与受众", "起名", "选画风", "定集数与单集时长", "设计主角与冲突", "大纲"];
+  const thinkAndGenerate = () => {
+    if (!storyDraft.trim()) {
+      setStoryError("先说一个想法，一句话就行。");
+      return;
+    }
+    setStoryError("");
+    void runAction("一句话生成", async () => {
+      setThinkStep(0);
+      const timer = window.setInterval(
+        () => setThinkStep((v) => Math.min(v + 1, THINK_STEPS.length - 1)),
+        900,
+      );
+      try {
+        const r = await api.jjLazyThink({ idea: storyDraft.trim(), skillIds });
+        const d = r.decision;
+        setDecision({
+          ...d,
+          style: d.style as StyleName,
+          usedSkills: r.usedSkills,
+          sources: r.sources,
+          sourceNote: r.sourceNote,
+          estimateSummary: r.estimate.summary,
+        });
+        setTitleDraft(d.title);
+        setStyleName(d.style as StyleName);
+        setEpisodeCount(d.episodes);
+        setDurationSec(d.durationSec);
+        setAspect(d.aspect);
+        setThinkStep(THINK_STEPS.length);
+        if (r.estimate.needsPaidConfirm && !paidConfirmed) {
+          return `AI 已思考完并给出决策卡。成本预估含付费/未知价通道，先勾选确认再点「一键托管」，未确认不会调用。${r.sourceNote}`;
+        }
+        const created = await api.jjLazyCreateRun({
+          ...config,
+          title: d.title,
+          style: d.style as StyleName,
+          episodes: d.episodes,
+          durationSec: d.durationSec,
+          aspect: d.aspect,
+          fullAuto,
+          decisionJson: JSON.stringify({ ...d, usedSkills: r.usedSkills, sources: r.sources }),
+        });
+        setSelectedRunId(created.runId);
+        const started = await api.jjLazyStartRun({
+          runId: created.runId,
+          stopAfterText: false,
+          overrideCompliance: false,
+          forceText: false,
+        });
+        return `AI 已决策《${d.title}》并自动开始托管。${started.message}`;
+      } finally {
+        window.clearInterval(timer);
+      }
+    });
+  };
+  const voiceIdea = () => {
+    const SR =
+      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+        .SpeechRecognition ??
+      (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
+    if (!SR) {
+      setNotice("这个浏览器不支持语音输入，打字说一个想法也行。");
+      return;
+    }
+    const recog = new (SR as new () => {
+      lang: string;
+      onresult: ((e: { results: { [i: number]: { [j: number]: { transcript: string } } } }) => void) | null;
+      start: () => void;
+    })();
+    recog.lang = "zh-CN";
+    recog.onresult = (e) => {
+      const text = e.results[0]?.[0]?.transcript ?? "";
+      if (text) setStoryDraft(text);
+    };
+    recog.start();
+    setNotice("正在听，说出你的想法…");
+  };
+
   const appendFormula = (text: string) => {
     setStoryDraft((prev) => (prev.trim() ? `${prev.trim()}，${text}` : text));
   };
@@ -325,17 +429,28 @@ export function LazyWorkshop({
         ) : null}
 
         <section aria-label="一句话开剧" className={`${cardCls} mt-5`}>
-          <h2 className="text-lg font-bold">1. 一句话开剧</h2>
+          <h2 className="text-lg font-bold">1. 只说一个想法，AI 自己思考生成</h2>
           <p className="mt-1 text-sm text-[var(--dim)]">
-            写一句话、粘贴小说章节或几个灵感词都行。下面全有推荐默认值，不选也能开始。
+            一句话就行。AI 自动判断题材、起名、选画风、定集数、设计主角冲突并出大纲，不反问你；画风/集数/时长等都在高级设置里，默认不用选。
           </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {["雨夜守桥的修桥匠", "夜市里修旧物的姑娘和灯匠", "失忆剑客在小镇开面馆"].map((idea) => (
+              <button key={idea} type="button" aria-label={`示例想法：${idea}`} className={btn}
+                onClick={() => setStoryDraft(idea)}>
+                {idea}
+              </button>
+            ))}
+            <button type="button" aria-label="语音说出想法" className={btn} onClick={voiceIdea}>
+              🎙 语音说想法
+            </button>
+          </div>
           <label className="mt-3 block text-sm font-semibold" htmlFor="lazy-story">
             故事（一句话 / 小说章节 / 灵感词）
           </label>
           <textarea
             id="lazy-story"
             aria-label="故事一句话或小说章节"
-            {...FIELDS.jjLazyCreateRun.story}
+            {...FIELDS.jjLazyThink.idea}
             value={storyDraft}
             onChange={(e) => { setStoryDraft(e.target.value); setStoryError(""); }}
             rows={4}
@@ -345,6 +460,83 @@ export function LazyWorkshop({
           {storyError ? (
             <p role="alert" className="mt-1 text-sm text-red-300">{storyError}</p>
           ) : null}
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              aria-label="一句话生成：AI思考后自动托管"
+              className={`${btnPrimary} px-8 py-3.5 text-lg`}
+              disabled={busy !== ""}
+              onClick={thinkAndGenerate}
+            >
+              {busy === "一句话生成" ? "AI 思考生成中…" : "一句话生成"}
+            </button>
+            <label className="flex max-w-xl items-start gap-2 text-sm leading-6">
+              <input
+                type="checkbox"
+                aria-label="全自动到底：授权跳过出图审核"
+                checked={fullAuto}
+                onChange={(e) => setFullAuto(e.target.checked)}
+                className="mt-1"
+              />
+              <span>
+                全自动到底（默认关，保留出图审核关）。打开即授权本次跳过出图审核，AI 自动审图（一致性/合规/质量打分，不合格自动停下）一路生成到成片；无论哪种模式都绝不自动发布，停在发布确认关通知你。
+              </span>
+            </label>
+          </div>
+          {thinkStep >= 0 ? (
+            <ol aria-label="AI思考步骤" className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-sm">
+              {THINK_STEPS.map((step, i) => (
+                <li key={step} className={i < thinkStep ? "font-semibold text-[var(--accent)]" : i === thinkStep ? "font-semibold text-[var(--text)]" : "text-[var(--dim)]"}>
+                  {i < thinkStep ? "✓ " : i === thinkStep ? "… " : ""}{step}
+                </li>
+              ))}
+            </ol>
+          ) : null}
+          {decision ? (
+            <div aria-label="AI决策卡" className="mt-3 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--bg)] p-3 text-sm leading-6">
+              <p className="font-bold">AI 决策卡：《{decision.title}》· {decision.genre} · 受众 {decision.audience}</p>
+              <p>{decision.logline}</p>
+              <p>主角：{decision.protagonist}；冲突：{decision.conflict}</p>
+              <ul className="mt-1 list-disc pl-5">
+                {decision.reasons.map((r) => (
+                  <li key={r.item}>{r.item}选「{r.choice}」——{r.why}</li>
+                ))}
+              </ul>
+              {decision.assumptions.length ? (
+                <p className="mt-1">AI 补全的假设：{decision.assumptions.join("；")}</p>
+              ) : null}
+              <p className="mt-1">大纲：{decision.outline}</p>
+              {decision.usedSkills.length ? (
+                <p className="mt-1">
+                  自动调用技能：
+                  {decision.usedSkills.map((sk) => (
+                    <span key={sk.id} className="mr-2">
+                      {sk.name}（{sk.why}）
+                      <button type="button" aria-label={`关掉自动技能${sk.name}`}
+                        className="ml-1 underline"
+                        onClick={() => setDisabledAutoSkills((prev) => [...prev, sk.id])}>
+                        关掉
+                      </button>
+                    </span>
+                  ))}
+                </p>
+              ) : null}
+              {decision.sourceNote ? <p className="mt-1 text-[var(--dim)]">{decision.sourceNote}</p> : null}
+              {decision.sources.length ? (
+                <p className="mt-1">
+                  引用来源：
+                  {decision.sources.map((src) => (
+                    <a key={src.url} href={src.url} target="_blank" rel="noreferrer" className="mr-2 underline">
+                      {src.title}
+                    </a>
+                  ))}
+                </p>
+              ) : null}
+              <p className="mt-1 text-[var(--dim)]">成本口径：{decision.estimateSummary}。决策可在高级设置改，只影响后续步骤，已完成的不重跑。</p>
+            </div>
+          ) : null}
+          <details className="mt-4">
+            <summary className="cursor-pointer text-sm font-semibold">高级设置（画风/集数/时长/横竖屏/模型/技能，默认不用选）</summary>
           <div className="mt-3 space-y-2">
             {FORMULA.map((row) => (
               <div key={row.label} className="flex flex-wrap items-center gap-2">
@@ -594,6 +786,7 @@ export function LazyWorkshop({
             </fieldset>
           </div>
 
+          </details>
           <EstimatePanel estimate={estimate.data} loading={estimate.isLoading} hasStory={storyDraft.trim().length > 0} />
           {estimate.data?.needsPaidConfirm ? (
             <label className="mt-3 flex items-start gap-2 rounded-[var(--radius)] border border-amber-400 bg-[var(--surface)] px-3 py-2 text-sm">
@@ -921,6 +1114,19 @@ function RunDetail({
         </ol>
       </div>
       <p role="status" className="mt-2 text-sm leading-6">{run.message}</p>
+      <p className="mt-1 text-xs text-[var(--dim)]">
+        当前阶段 {STAGE_LABEL[run.stage] ?? run.stage} · 已完成 {run.progress}% ·
+        预计剩余 {run.status === "running" ? `约 ${Math.max(1, Math.round((100 - run.progress) / 8))} 个步骤` : "—"} ·
+        单镜失败自动重试一次
+        {(() => {
+          try {
+            const st = JSON.parse(run.stateJson || "{}") as { autoSkills?: { name: string; why: string }[] };
+            return st.autoSkills?.length
+              ? ` · 自动调用技能：${st.autoSkills.map((x) => `${x.name}（${x.why}）`).join("、")}`
+              : "";
+          } catch { return ""; }
+        })()}
+      </p>
       {run.error ? <p className="mt-1 text-sm text-red-300">错误：{run.error}</p> : null}
       {cost.summary ? <p className="mt-1 text-xs text-[var(--dim)]">成本口径：{cost.summary}</p> : null}
 
@@ -957,6 +1163,21 @@ function RunDetail({
             }
           >
             暂停托管
+          </button>
+        ) : null}
+        {run.status === "running" || run.status === "waiting_image_review" ? (
+          <button
+            type="button"
+            aria-label="取消托管"
+            className={btn}
+            disabled={busy !== ""}
+            onClick={() =>
+              void runAction("取消托管", async () =>
+                (await api.jjLazyCancelRun({ runId: run.id })).message,
+              )
+            }
+          >
+            取消托管
           </button>
         ) : null}
         {run.status === "paused" ? (

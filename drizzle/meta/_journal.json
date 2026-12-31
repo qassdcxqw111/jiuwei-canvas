@@ -211,6 +211,20 @@
       "when": 1798735928799,
       "tag": "0030_lazy_media_cache_chunks",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1798736584713,
+      "tag": "0031_chat_conversations_multi_session",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1798736712535,
+      "tag": "0032_learning_center_records",
+      "breakpoints": true
     }
   ]
 }

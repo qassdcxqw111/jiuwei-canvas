@@ -1543,6 +1543,64 @@ interface SearchConfig {
   apiKey: string;
 }
 
+
+/* 技能自动路由（2027-01-01 用户要求「顺带你自己调用技能」）：
+   按阶段与内容语义匹配技能库（名/描述/分类关键词打分），只调
+   相关的一两条，同源技能不叠加；AI漫剧生产为漫剧流程打底。
+   技能正文只在服务端注入，列表不下发全文。 */
+const JJ_SKILL_ROUTE_RULES: { keys: string[]; match: string[]; why: string }[] = [
+  { keys: ["打斗", "打架", "武侠", "战斗", "动作戏", "对决", "卸械"], match: ["打戏", "打斗", "动作"], why: "涉及打斗动作" },
+  { keys: ["视频提示词", "分镜", "镜头", "运镜", "机位"], match: ["提示词导演", "分镜", "cinema", "导演"], why: "涉及分镜与视频提示词" },
+  { keys: ["一致性", "锁脸", "角色", "人物设定", "选角"], match: ["一致性", "选角", "角色"], why: "涉及人物一致性" },
+  { keys: ["写实", "真人", "人像", "自拍"], match: ["写实", "人像", "真实感"], why: "涉及写实人像" },
+  { keys: ["逆向", "拆解", "参考视频", "复刻镜头"], match: ["逆向", "拆解", "复刻"], why: "涉及逆向拆解" },
+  { keys: ["漫剧", "短剧", "剧本", "故事", "大纲", "开剧"], match: ["漫剧", "短片", "剧组", "动画"], why: "漫剧创作流程" },
+  { keys: ["画布", "节点", "连线"], match: ["画布", "节点"], why: "涉及画布工作流" },
+];
+function autoPickSkills(
+  rows: JjSkillRow[],
+  text: string,
+  opts: { baseManhua?: boolean; disabledIds?: number[]; max?: number } = {},
+): { skills: JjSkillRow[]; reasons: { id: number; name: string; why: string }[] } {
+  const disabled = new Set(opts.disabledIds ?? []);
+  const scored = rows
+    .filter((r) => !disabled.has(r.id))
+    .map((r) => {
+      let score = 0;
+      let why = "";
+      const name = r.name.toLowerCase();
+      const desc = `${r.description} ${r.category}`.toLowerCase();
+      if (opts.baseManhua && r.name.includes("AI漫剧生产")) {
+        score += 10;
+        why = "漫剧生产打底";
+      }
+      for (const rule of JJ_SKILL_ROUTE_RULES) {
+        if (!rule.keys.some((k) => text.includes(k))) continue;
+        for (const m of rule.match) {
+          if (name.includes(m.toLowerCase())) { score += 5; why = why || rule.why; }
+          else if (desc.includes(m.toLowerCase())) { score += 2; why = why || rule.why; }
+        }
+      }
+      return { row: r, score, why };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+  const picked: typeof scored = [];
+  for (const cand of scored) {
+    /* 同源不叠加：名字前 4 字相同视为同源，只留分高的一条。 */
+    const core = cand.row.name.replace(/\s/g, "").slice(0, 4);
+    if (picked.some((x) => x.row.name.replace(/\s/g, "").slice(0, 4) === core)) continue;
+    picked.push(cand);
+    if (picked.length >= (opts.max ?? 2)) break;
+  }
+  return {
+    skills: picked.map((x) => x.row),
+    reasons: picked.map((x) => ({ id: x.row.id, name: x.row.name, why: x.why || "与内容相关" })),
+  };
+}
+/* 方法缺口词：生成/对话遇到这些时自动查开源/公开资料补方法。 */
+const JJ_METHOD_GAP_KEYS = ["打戏", "打斗", "运镜", "一致性", "锁脸", "分镜", "逆向拆解"];
+
 async function loadSearchConfig(db: DB): Promise<SearchConfig> {
   const rows = await db
     .select()
@@ -4425,6 +4483,12 @@ const lazyConfigIn = z.object({
   voiceId: z.string().trim().max(80).default("female"),
   skillIds: z.array(z.number()).max(30).default([]),
   projectId: z.number().nullable().default(null),
+  /* 全自动到底（2027-01-01）：用户主动打开即本次授权跳过出图
+     审核关，AI 自动审图一路到成片；默认关，保留出图审核。
+     无论哪种模式绝不自动发布。 */
+  fullAuto: z.boolean().default(false),
+  /* AI 思考决策卡 JSON（一句话想法自动决策的结论与理由）。 */
+  decisionJson: z.string().max(20000).default(""),
 });
 type LazyConfig = z.infer<typeof lazyConfigIn>;
 
@@ -5121,8 +5185,24 @@ async function lazyTextStage(
     .select()
     .from(schema.jjSkills)
     .where(eq(schema.jjSkills.enabled, 1));
-  const pickedSkills = skillRows.filter((s) => skillIds.includes(s.id));
+  const autoPicked =
+    skillIds.length === 0
+      ? autoPickSkills(skillRows, `${run.story} 漫剧 分镜`, {
+          baseManhua: true,
+          max: 2,
+        })
+      : null;
+  const pickedSkills = autoPicked
+    ? autoPicked.skills
+    : skillRows.filter((s) => skillIds.includes(s.id));
   const skillInfo = buildJjSkillBlock(pickedSkills);
+  if (autoPicked && autoPicked.reasons.length) {
+    const st = parseJsonObject(run.stateJson);
+    run = await updateLazyRun(ctx, db, run.id, {
+      stateJson: JSON.stringify({ ...st, autoSkills: autoPicked.reasons }),
+      message: `自动调用技能：${autoPicked.reasons.map((r) => `${r.name}（${r.why}）`).join("、")}。正在生成大纲与分镜…`,
+    });
+  }
   const shotsTarget = estimate.shotsPerEpisode;
   const completeOnce = () =>
     ctx.inference.complete(
@@ -5651,7 +5731,9 @@ async function lazySpawnAgent(
     phase === "images"
       ? [
           "本阶段只生成图片：资产图（lazyRole=asset）、分镜图（shot-image）、封面（cover）。逐个调用 jjGenerateImage(nodeId, refImages=[])；外部参考图像素无法由 agent 内联时，靠连线文字清单与角色锁定包，不要谎称像素锁脸。每个节点生成后用 jjGetProject 或 jjLazyGetRun 确认 status；error 只重试该节点一次。",
-          "每完成约 3 张调用 jjLazyAgentReport 更新 progress/message。全部图片 done 后调用 jjLazyAgentReport：status=waiting_image_review，stage=image_review，progress=55，message 说明待审核张数。不要生成视频、配音或成片，必须停在出图审核关。",
+          config.fullAuto
+            ? "用户已打开「全自动到底」并授权跳过出图审核：全部图片 done 后仍调用 jjLazyAgentReport（status=waiting_image_review，stage=image_review，progress=55），服务端会自动审图并推进视频阶段，你不要自己生成视频。"
+            : "每完成约 3 张调用 jjLazyAgentReport 更新 progress/message。全部图片 done 后调用 jjLazyAgentReport：status=waiting_image_review，stage=image_review，progress=55，message 说明待审核张数。不要生成视频、配音或成片，必须停在出图审核关。",
           "若某张图两次失败，继续其他图，最后报告 status=waiting_image_review 并在 error/message 点名失败节点，用户可单张重做；不要整集重跑。",
         ].join("\n")
       : [
@@ -5899,7 +5981,330 @@ async function composeLazyRun(
   }
 }
 
+/* 全自动到底的自动审图：一致性/合规/质量按节点状态、提示词与
+   合规清单打分；全部图片 done 且无红灯才自动通过并推进媒体
+   阶段，不合格停在审核关点名问题（单张重做，不整集重跑）。
+   只有 config.fullAuto=true（用户主动授权）时才调用。 */
+async function lazyAutoReviewImages(
+  ctx: Ctx,
+  db: DB,
+  run: LazyRunRow,
+): Promise<{ passed: boolean; note: string }> {
+  const nodes = await lazyRunNodes(db, run);
+  const images = nodes.filter((n) =>
+    ["asset", "shot-image", "cover"].includes(
+      parseSettings(n)["lazyRole"] ?? "",
+    ),
+  );
+  const bad = images.filter((n) => n.status !== "done" || !n.blobKey);
+  const compliance = parseJsonArray(run.complianceJson) as {
+    level?: string;
+    label?: string;
+  }[];
+  const reds = compliance.filter((c) => c.level === "red");
+  if (images.length === 0 || bad.length > 0 || reds.length > 0) {
+    return {
+      passed: false,
+      note: `自动审图未通过：${bad.length} 张未生成成功${reds.length ? `，合规红灯 ${reds.length} 项` : ""}，已停在出图审核关，可单张重做。`,
+    };
+  }
+  let scoreNote = "";
+  try {
+    const scored = await ctx.inference.complete(
+      `你是漫剧出图自动审核。按一致性、合规、画面质量给下面这批图片提示词打分（0-100），指出明显问题。只依据提示词文本判断，不要编造画面细节：\n${images
+        .slice(0, 24)
+        .map((n) => `- ${n.title}：${(n.prompt || n.content).slice(0, 200)}`)
+        .join("\n")}`,
+      {
+        schema: z.object({
+          consistency: z.number().min(0).max(100),
+          compliance: z.number().min(0).max(100),
+          quality: z.number().min(0).max(100),
+          issues: z.array(z.string()).max(10),
+        }),
+      },
+    );
+    scoreNote = `一致性 ${Math.round(scored.consistency)}、合规 ${Math.round(scored.compliance)}、质量 ${Math.round(scored.quality)}${scored.issues.length ? `；提示：${scored.issues.join("；")}` : ""}`;
+    if (
+      scored.consistency < 50 ||
+      scored.compliance < 60 ||
+      scored.quality < 50
+    ) {
+      return {
+        passed: false,
+        note: `自动审图分数偏低（${scoreNote}），已停在出图审核关等你看一眼。`,
+      };
+    }
+  } catch {
+    scoreNote = "打分服务暂不可用，按生成状态与合规清单通过";
+  }
+  for (const n of images) {
+    const settings = { ...parseSettings(n), reviewStatus: "approved", autoReviewed: "1" };
+    await db
+      .update(schema.jjNodes)
+      .set({ settingsJson: JSON.stringify(settings) })
+      .where(eq(schema.jjNodes.id, n.id));
+  }
+  return {
+    passed: true,
+    note: `全自动到底：自动审图通过 ${images.length} 张（${scoreNote}），继续生成视频、配音并合成；成片仍停在发布确认关，绝不自动发布。`,
+  };
+}
+
 const lazyActions = {
+
+  jjLearnStart: defineAction({
+    description:
+      "学习中心：粘贴 GitHub/教程链接或输入主题，真调用 Keenable 搜索与网页抓取（没 Key 走免 Key 档并明示）读取公开资料，提炼方法要点（带来源）、许可证与安全审计、能用在哪、技能草稿与升级方案。只读学习，绝不运行仓库代码、不下载执行二进制；抓取失败如实报错。",
+    request: z.object({ input: z.string().trim().min(1).max(500) }),
+    response: z.object({
+      id: z.number(),
+      title: z.string(),
+      note: z.string(),
+      sources: z.array(z.object({ title: z.string(), url: z.string() })),
+      points: z.array(z.string()),
+      license: z.object({
+        type: z.string(),
+        commercial: z.string(),
+        copyable: z.string(),
+        safety: z.string(),
+      }),
+      usage: z.array(z.string()),
+      skillDraft: z.object({
+        name: z.string(),
+        category: z.string(),
+        description: z.string(),
+        content: z.string(),
+      }),
+      upgradePlan: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const cfg = await loadSearchConfig(db);
+      const isUrl = /^https?:\/\//i.test(args.input);
+      const gh = args.input.match(/github\.com\/([\w.-]+)\/([\w.-]+)/i);
+      let sources: { title: string; url: string }[] = [];
+      let corpus = "";
+      let note = "";
+      let ghLicense = "";
+      if (gh) {
+        try {
+          const res = await fetch(
+            `https://api.github.com/repos/${gh[1]}/${gh[2]!.replace(/\.git$/, "")}`,
+            { headers: { accept: "application/vnd.github+json" } },
+          );
+          if (res.ok) {
+            const meta = (await res.json()) as Record<string, unknown>;
+            const lic = meta["license"] as Record<string, unknown> | null;
+            ghLicense = String(lic?.["spdx_id"] ?? lic?.["name"] ?? "");
+            corpus += `仓库：${String(meta["full_name"] ?? "")}\n简介：${String(meta["description"] ?? "")}\n许可证（GitHub 元数据）：${ghLicense || "未声明"}\n主要语言：${String(meta["language"] ?? "")}\n`;
+          }
+        } catch { /* 元数据拿不到就靠正文 */ }
+      }
+      if (isUrl) {
+        const r = await keenableFetch(cfg, [args.input]);
+        const item = r.items[0];
+        if (!item || !item.content.trim())
+          throw new Error(`抓取失败：没能读到这个链接的正文（${item?.status || "无返回"}）。换个链接或输入主题试试。`);
+        sources = [{ title: item.title || args.input, url: item.url || args.input }];
+        corpus += item.content.slice(0, 14000);
+        note = `已真抓取链接正文（Keenable${r.keyless ? "免 Key 限速档" : "已填 Key"}，${item.totalChars} 字${item.truncated ? "，已截断" : ""}）。只读学习，未运行任何代码。`;
+      } else {
+        const r = await keenableSearch(cfg, args.input, 6);
+        if (r.items.length === 0)
+          throw new Error("搜索没查到可用资料，换个说法再试。没有假装学到。");
+        sources = r.items.map((i) => ({ title: i.title, url: i.url }));
+        corpus += formatSearchResults(args.input, r.items, r.keyless);
+        try {
+          const f = await keenableFetch(cfg, r.items.slice(0, 2).map((i) => i.url));
+          for (const item of f.items)
+            if (item.content.trim()) corpus += `\n\n【${item.title}】${item.url}\n${item.content.slice(0, 6000)}`;
+        } catch { /* 摘要已够提炼 */ }
+        note = `已真搜索并抓取公开资料（Keenable${r.keyless ? "免 Key 限速档" : "已填 Key"}，${sources.length} 个来源）。只读学习，未运行任何代码。`;
+      }
+      const out = await ctx.inference.complete(
+        `根据下面真抓取的公开资料做学习提炼，不要编造资料里没有的出处。产出：title（简短标题）、points（学到了什么，方法要点 5-10 条）、license（type 许可证类型${ghLicense ? `，GitHub 元数据为 ${ghLicense}` : "，资料没写就写未声明"}；commercial 是否可商用；copyable 是否可复制代码；safety 安全审计：是否含脚本/危险操作/二进制，只读学习不运行）、usage（能用在九尾哪个功能/漫剧哪个环节，3-6 条）、skillDraft（沉淀技能草稿：name/category/description/content，注明来源与许可证、个人使用口径）、upgradePlan（升级方案清单 3-6 条）。\n\n资料：\n${corpus.slice(0, 16000)}`,
+        {
+          schema: z.object({
+            title: z.string().min(1).max(80),
+            points: z.array(z.string().max(500)).min(1).max(12),
+            license: z.object({
+              type: z.string().max(120),
+              commercial: z.string().max(300),
+              copyable: z.string().max(300),
+              safety: z.string().max(500),
+            }),
+            usage: z.array(z.string().max(300)).max(8),
+            skillDraft: z.object({
+              name: z.string().min(1).max(60),
+              category: z.string().max(40),
+              description: z.string().max(300),
+              content: z.string().min(1).max(6000),
+            }),
+            upgradePlan: z.array(z.string().max(400)).max(8),
+          }),
+        },
+      );
+      const now = new Date();
+      const inserted = await db
+        .insert(schema.jjLearningRecords)
+        .values({
+          title: out.title,
+          input: args.input,
+          sourceUrl: isUrl ? args.input : "",
+          sourcesJson: JSON.stringify(sources),
+          pointsJson: JSON.stringify(out.points),
+          licenseJson: JSON.stringify(out.license),
+          usageJson: JSON.stringify(out.usage),
+          skillDraftJson: JSON.stringify(out.skillDraft),
+          upgradeJson: JSON.stringify(out.upgradePlan),
+          note,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: schema.jjLearningRecords.id });
+      const id = inserted[0]?.id;
+      if (!id) throw new Error("学习记录保存失败");
+      ctx.invalidateQueries();
+      return { id, title: out.title, note, sources, points: out.points, license: out.license, usage: out.usage, skillDraft: out.skillDraft, upgradePlan: out.upgradePlan };
+    },
+  }),
+
+  jjLearnList: defineAction({
+    description: "学习历史列表：只回标题、时间、来源数与是否已存技能/升级方案，不拉正文；支持关键词搜索。",
+    request: z.object({ query: z.string().max(100).default("") }),
+    response: z.object({
+      records: z.array(z.object({
+        id: z.number(), title: z.string(), input: z.string(),
+        sourceCount: z.number(), savedSkillId: z.number().nullable(),
+        upgradeSaved: z.boolean(), createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const q = args.query.trim();
+      const rows = await db
+        .select()
+        .from(schema.jjLearningRecords)
+        .orderBy(desc(schema.jjLearningRecords.id))
+        .limit(100);
+      return {
+        records: rows
+          .filter((r) => !q || r.title.includes(q) || r.input.includes(q))
+          .map((r) => ({
+            id: r.id, title: r.title, input: r.input,
+            sourceCount: parseJsonArray(r.sourcesJson).length,
+            savedSkillId: r.savedSkillId,
+            upgradeSaved: r.upgradeSaved === 1,
+            createdAt: r.createdAt.toISOString(),
+          })),
+      };
+    },
+  }),
+
+  jjLearnGet: defineAction({
+    description: "点开一条学习记录拉全文：要点、许可证审计、用途、技能草稿、升级方案与来源。",
+    request: z.object({ id: z.number() }),
+    response: z.object({
+      id: z.number(), title: z.string(), input: z.string(), note: z.string(),
+      sources: z.array(z.object({ title: z.string(), url: z.string() })),
+      points: z.array(z.string()),
+      license: z.object({ type: z.string(), commercial: z.string(), copyable: z.string(), safety: z.string() }),
+      usage: z.array(z.string()),
+      skillDraft: z.object({ name: z.string(), category: z.string(), description: z.string(), content: z.string() }),
+      upgradePlan: z.array(z.string()),
+      savedSkillId: z.number().nullable(), upgradeSaved: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjLearningRecords)
+        .where(eq(schema.jjLearningRecords.id, args.id)).limit(1);
+      const r = rows[0];
+      if (!r) throw new Error("学习记录不存在");
+      const lic = parseJsonObject(r.licenseJson);
+      const draft = parseJsonObject(r.skillDraftJson);
+      return {
+        id: r.id, title: r.title, input: r.input, note: r.note,
+        sources: parseJsonArray(r.sourcesJson) as { title: string; url: string }[],
+        points: parseJsonArray(r.pointsJson).filter((x): x is string => typeof x === "string"),
+        license: {
+          type: String(lic["type"] ?? "未声明"),
+          commercial: String(lic["commercial"] ?? ""),
+          copyable: String(lic["copyable"] ?? ""),
+          safety: String(lic["safety"] ?? ""),
+        },
+        usage: parseJsonArray(r.usageJson).filter((x): x is string => typeof x === "string"),
+        skillDraft: {
+          name: String(draft["name"] ?? r.title),
+          category: String(draft["category"] ?? "学习中心"),
+          description: String(draft["description"] ?? ""),
+          content: String(draft["content"] ?? ""),
+        },
+        upgradePlan: parseJsonArray(r.upgradeJson).filter((x): x is string => typeof x === "string"),
+        savedSkillId: r.savedSkillId, upgradeSaved: r.upgradeSaved === 1,
+      };
+    },
+  }),
+
+  jjLearnDelete: defineAction({
+    description: "删除一条学习记录（已存入技能库的技能不受影响）。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.jjLearningRecords)
+        .where(eq(schema.jjLearningRecords.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjLearnSaveSkill: defineAction({
+    description: "把学习产出的技能草稿一键存入九尾技能库，默认停用待用户启用，注明来源与许可证。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true), skillId: z.number(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjLearningRecords)
+        .where(eq(schema.jjLearningRecords.id, args.id)).limit(1);
+      const r = rows[0];
+      if (!r) throw new Error("学习记录不存在");
+      if (r.savedSkillId) return { ok: true as const, skillId: r.savedSkillId, message: "这条已经存过技能库了" };
+      const draft = parseJsonObject(r.skillDraftJson);
+      const lic = parseJsonObject(r.licenseJson);
+      const sources = parseJsonArray(r.sourcesJson) as { title: string; url: string }[];
+      const now = new Date();
+      const inserted = await db.insert(schema.jjSkills).values({
+        name: String(draft["name"] ?? r.title),
+        category: String(draft["category"] ?? "学习中心"),
+        description: String(draft["description"] ?? ""),
+        content: `${String(draft["content"] ?? "")}\n\n---\n来源：${sources.map((x) => x.url).join("；") || r.input}\n许可证：${String(lic["type"] ?? "未声明")}（${String(lic["commercial"] ?? "")}）\n由学习中心沉淀，个人使用；不可分发的来源请勿对外分发。`,
+        enabled: 0,
+        createdAt: now, updatedAt: now,
+      }).returning({ id: schema.jjSkills.id });
+      const skillId = inserted[0]?.id ?? 0;
+      await db.update(schema.jjLearningRecords)
+        .set({ savedSkillId: skillId, updatedAt: now })
+        .where(eq(schema.jjLearningRecords.id, r.id));
+      ctx.invalidateQueries();
+      return { ok: true as const, skillId, message: "已存入技能库（默认停用，去技能库启用后自动路由会调用它）" };
+    },
+  }),
+
+  jjLearnSaveUpgrade: defineAction({
+    description: "把升级方案存为待办并明示：空间内不能自改代码，需在聊天里让 Muse 执行升级。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.jjLearningRecords)
+        .set({ upgradeSaved: 1, updatedAt: new Date() })
+        .where(eq(schema.jjLearningRecords.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const, message: "升级方案已存为待办。空间内不能自己改代码——在聊天里跟 Muse 说「按学习中心这条升级方案升级九尾」，Muse 会执行代码升级。" };
+    },
+  }),
+
   jjLazyHome: defineAction({
     description:
       "Lightweight 懒人模式 homepage summary: project/run counts, recent project names, recent lazy runs, channel readiness and the default AI漫剧生产 skill. Does not return skill bodies, nodes or media.",
@@ -6015,6 +6420,154 @@ const lazyActions = {
             }
           : null,
       };
+    },
+  }),
+
+
+  jjLazyThink: defineAction({
+    description:
+      "一句话想法自动决策：AI 理解想法、判断题材受众、起名、选画风、定集数时长、设计主角冲突并给大纲与假设，返回决策卡（每项含理由）与免费优先成本预估。不反问用户，模糊处补全假设并明示。",
+    request: z.object({
+      idea: z.string().trim().min(1).max(20000),
+      skillIds: z.array(z.number()).max(30).default([]),
+    }),
+    response: z.object({
+      usedSkills: z.array(z.object({ id: z.number(), name: z.string(), why: z.string() })),
+      sources: z.array(z.object({ title: z.string(), url: z.string() })),
+      sourceNote: z.string(),
+      decision: z.object({
+        title: z.string(),
+        genre: z.string(),
+        audience: z.string(),
+        style: z.enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"]),
+        episodes: z.number(),
+        durationSec: z.number(),
+        aspect: z.enum(["9:16", "16:9", "1:1"]),
+        protagonist: z.string(),
+        conflict: z.string(),
+        logline: z.string(),
+        outline: z.string(),
+        assumptions: z.array(z.string()),
+        reasons: z.array(z.object({ item: z.string(), choice: z.string(), why: z.string() })),
+      }),
+      estimate: lazyEstimateOut,
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const skillRows = await db
+        .select()
+        .from(schema.jjSkills)
+        .where(eq(schema.jjSkills.enabled, 1));
+      const auto = autoPickSkills(skillRows, `${args.idea} 漫剧`, {
+        baseManhua: true,
+        max: 2,
+      });
+      const manual = skillRows.filter(
+        (r) => args.skillIds.includes(r.id) && !auto.skills.some((a) => a.id === r.id),
+      );
+      const thinkSkills = [...auto.skills, ...manual].slice(0, 3);
+      const thinkSkillBlock = buildJjSkillBlock(thinkSkills).block;
+      /* 方法缺口自动查开源/公开资料：查不到如实说明，不编出处。 */
+      let sources: { title: string; url: string }[] = [];
+      let sourceNote = "";
+      let sourceBlock = "";
+      if (JJ_METHOD_GAP_KEYS.some((k) => args.idea.includes(k))) {
+        try {
+          const cfg = await loadSearchConfig(db);
+          const r = await keenableSearch(cfg, `${args.idea} AI漫剧 方法 开源`, 5);
+          sources = r.items.slice(0, 5).map((i) => ({ title: i.title, url: i.url }));
+          sourceBlock = formatSearchResults(args.idea, r.items, r.keyless);
+          sourceNote = sources.length
+            ? `已自动查公开资料补方法（Keenable${r.keyless ? "免 Key 限速档" : ""}），来源见决策卡。`
+            : "自动查公开资料没查到可用来源，按技能库方法生成。";
+        } catch (e) {
+          sourceNote = `自动查公开资料失败（${e instanceof Error ? e.message : String(e)}），按技能库方法生成，不编造出处。`;
+        }
+      }
+      const decision = await ctx.inference.complete(
+        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/2D国风/日系/韩漫/写实真人感/水墨/赛博 里选），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
+        {
+          schema: z.object({
+            title: z.string().min(1).max(40),
+            genre: z.string().min(1).max(60),
+            audience: z.string().min(1).max(80),
+            style: z.enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"]),
+            episodes: z.number().int().min(1).max(60),
+            durationSec: z.number().int().min(30).max(300),
+            aspect: z.enum(["9:16", "16:9", "1:1"]),
+            protagonist: z.string().min(1).max(300),
+            conflict: z.string().min(1).max(300),
+            logline: z.string().min(1).max(300),
+            outline: z.string().min(1).max(4000),
+            assumptions: z.array(z.string().max(200)).max(10),
+            reasons: z.array(z.object({
+              item: z.string().max(40),
+              choice: z.string().max(120),
+              why: z.string().max(300),
+            })).max(12),
+          }),
+        },
+      );
+      const estimate = await lazyEstimate(db, lazyConfigIn.parse({
+        story: args.idea,
+        title: decision.title,
+        style: decision.style,
+        episodes: decision.episodes,
+        durationSec: decision.durationSec,
+        aspect: decision.aspect,
+        skillIds: args.skillIds,
+      }));
+      return { decision, estimate, usedSkills: auto.reasons, sources, sourceNote };
+    },
+  }),
+
+  jjLazyCancelRun: defineAction({
+    description:
+      "Cancels a lazy hosted run: marks it paused with a cancelled note so background reports stop advancing it; generated nodes stay on the canvas and it can be resumed later.",
+    request: z.object({ runId: z.number() }),
+    response: z.object({ ok: z.literal(true), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      await updateLazyRun(ctx, db, run.id, {
+        status: "paused",
+        message: "已取消托管：已生成的节点都留在画布上，想继续时点开始/继续即可。",
+        error: "",
+      });
+      return { ok: true as const, message: "已取消托管" };
+    },
+  }),
+
+  jjLazyUpdateRunConfig: defineAction({
+    description:
+      "Edits decision-card fields on an existing lazy run (title/style/episodes/duration/aspect/fullAuto). Only later stages and episodes use the new values; finished work is not rerun.",
+    request: z.object({
+      runId: z.number(),
+      title: z.string().trim().max(60).optional(),
+      style: z.enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"]).optional(),
+      episodes: z.number().int().min(1).max(60).optional(),
+      durationSec: z.number().int().min(30).max(300).optional(),
+      aspect: z.enum(["9:16", "16:9", "1:1"]).optional(),
+      fullAuto: z.boolean().optional(),
+    }),
+    response: z.object({ ok: z.literal(true), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const config = { ...lazyConfigOf(run) };
+      if (args.title !== undefined) config.title = args.title;
+      if (args.style) config.style = args.style;
+      if (args.episodes) config.episodes = args.episodes;
+      if (args.durationSec) config.durationSec = args.durationSec;
+      if (args.aspect) config.aspect = args.aspect;
+      if (args.fullAuto !== undefined) config.fullAuto = args.fullAuto;
+      await updateLazyRun(ctx, db, run.id, {
+        configJson: JSON.stringify(config),
+        ...(args.title ? { title: args.title } : {}),
+        ...(args.episodes ? { totalEpisodes: args.episodes } : {}),
+        message: "决策已更新：后续阶段与下一集按新设置走，已完成的不重跑。",
+      });
+      return { ok: true as const, message: "决策已更新，后续步骤按新设置走" };
     },
   }),
 
@@ -6502,6 +7055,31 @@ const lazyActions = {
       const db = ctx.db<typeof schema>();
       const run = await getLazyRun(db, args.runId);
       if (run.status === "paused" && args.status === "running") {
+        return { ok: true as const };
+      }
+      /* 全自动到底：图片阶段报告完成且用户已授权时，服务端自动
+         审图，通过则直接推进媒体阶段；不通过停在审核关。 */
+      if (
+        args.status === "waiting_image_review" &&
+        lazyConfigOf(run).fullAuto
+      ) {
+        const review = await lazyAutoReviewImages(ctx, db, run);
+        if (review.passed) {
+          const fresh = await getLazyRun(db, run.id);
+          await lazySpawnAgent(ctx, db, fresh, "media");
+          const after = await getLazyRun(db, run.id);
+          await updateLazyRun(ctx, db, run.id, {
+            message: `${review.note} ${after.message}`,
+          });
+          return { ok: true as const };
+        }
+        await updateLazyRun(ctx, db, run.id, {
+          status: "waiting_image_review",
+          stage: "image_review",
+          progress: Math.max(args.progress, 55),
+          message: review.note,
+          error: args.error,
+        });
         return { ok: true as const };
       }
       await updateLazyRun(ctx, db, run.id, {
@@ -9402,13 +9980,412 @@ const jinjieActions = {
     },
   }),
 
+
+  jjCreateScriptNode: defineAction({
+    description:
+      "Creates a structured script node （脚本节点） on the canvas: a text node prefilled with [场景][角色][动作][镜头][台词] blocks plus transition type and hold duration, marked settings.nodeType=script so downstream generation can parse it.",
+    request: z.object({ projectId: z.number(), x: z.number(), y: z.number() }),
+    response: z.object({ node: nodeShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const siblings = await db.select({ z: schema.jjNodes.z }).from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId));
+      const inserted = await db.insert(schema.jjNodes).values({
+        projectId: args.projectId, kind: "text", x: args.x, y: args.y,
+        w: 360, h: 320,
+        z: siblings.reduce((m, r) => Math.max(m, r.z), 0) + 1,
+        title: "脚本",
+        content: "[场景] 地点 / 时间 / 光线\n[角色] 出场角色与站位\n[动作] 这一镜发生什么（受力与结果写清）\n[镜头] 景别 / 机位 / 运镜\n[台词] 谁说什么（无台词写旁白或留空）\n[转场] 切 / 叠化 / 匹配剪辑 / 尾帧承接\n[停留时长] 5秒",
+        settingsJson: JSON.stringify({ nodeType: "script" }),
+      }).returning();
+      const row = inserted[0];
+      if (!row) throw new Error("脚本节点创建失败");
+      ctx.invalidateQueries();
+      return { node: await nodeOut(ctx, row) };
+    },
+  }),
+
+  jjPackWorkflowSkill: defineAction({
+    description:
+      "Packs the current project's canvas flow (node types, titles, prompts summary and wiring order) into a reusable skill draft in the skill library, disabled by default for the user to review and enable.",
+    request: z.object({
+      projectId: z.number(),
+      name: z.string().trim().max(60).default(""),
+    }),
+    response: z.object({ ok: z.literal(true), skillId: z.number(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const proj = await db.select().from(schema.jjProjects)
+        .where(eq(schema.jjProjects.id, args.projectId)).limit(1);
+      if (!proj[0]) throw new Error("项目不存在");
+      const nodes = await db.select().from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId))
+        .orderBy(asc(schema.jjNodes.z));
+      const edges = await db.select().from(schema.jjEdges)
+        .where(eq(schema.jjEdges.projectId, args.projectId));
+      if (nodes.length === 0) throw new Error("画布是空的，先建几个节点再打包");
+      const titleOf = (id: number) => {
+        const n = nodes.find((x) => x.id === id);
+        return n ? (n.title || `${n.kind}节点${n.id}`) : `节点${id}`;
+      };
+      const lines = nodes.map((n, i) =>
+        `${i + 1}. [${n.kind}] ${n.title || "未命名"}${n.prompt ? `：${n.prompt.slice(0, 160)}` : n.content ? `：${n.content.slice(0, 160)}` : ""}`);
+      const wiring = edges.map((e) => `${titleOf(e.fromNodeId)} → ${titleOf(e.toNodeId)}`);
+      const name = args.name || `${proj[0].name}流程模板`;
+      const now = new Date();
+      const inserted = await db.insert(schema.jjSkills).values({
+        name,
+        category: "流程模板",
+        description: `由画布项目《${proj[0].name}》打包的可复用流程（${nodes.length} 节点 / ${edges.length} 连线）`,
+        content: `按下面流程在九尾画布复现《${proj[0].name}》的制作链：\n\n节点顺序：\n${lines.join("\n")}\n\n连线（上游 → 下游）：\n${wiring.join("\n") || "（无连线）"}\n\n执行口径：逐节点生成、已完成跳过、失败只重试单节点；出图先经用户审核，发布前人工确认，绝不自动发布。`,
+        enabled: 0, createdAt: now, updatedAt: now,
+      }).returning({ id: schema.jjSkills.id });
+      ctx.invalidateQueries();
+      return { ok: true as const, skillId: inserted[0]?.id ?? 0, message: `已打包为技能草稿「${name}」（默认停用，去技能库启用后对话/懒人会自动路由调用）` };
+    },
+  }),
+
+  jjVideoUpscaleNode: defineAction({
+    description:
+      "样片预演→高清升级：creates a linked HD remake video node next to a sample video node (same prompt, 1080p settings, motion amplitude preserved) so the user can regenerate the final at high quality without touching the sample.",
+    request: z.object({
+      nodeId: z.number(),
+      motionAmplitude: z.number().int().min(0).max(100).optional(),
+    }),
+    response: z.object({ node: nodeShape, message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const src = await getNode(db, args.nodeId);
+      if (!src || src.kind !== "video") throw new Error("请选择一个视频节点做高清升级");
+      const settings = { ...parseSettings(src) };
+      const amp = args.motionAmplitude ?? Number(settings["motionAmplitude"] ?? 50);
+      settings["quality"] = "1080p";
+      settings["hdRemake"] = "1";
+      settings["motionAmplitude"] = String(amp);
+      const siblings = await db.select({ z: schema.jjNodes.z }).from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, src.projectId));
+      const inserted = await db.insert(schema.jjNodes).values({
+        projectId: src.projectId, kind: "video",
+        x: src.x + src.w + 60, y: src.y, w: src.w, h: src.h,
+        z: siblings.reduce((m, r) => Math.max(m, r.z), 0) + 1,
+        title: `${src.title || "视频"} · 高清正片`,
+        prompt: `${src.prompt}${src.prompt ? "。" : ""}高清重制1080P，运动幅度${amp}/100，保持样片构图与动作不变。`,
+        settingsJson: JSON.stringify(settings),
+      }).returning();
+      const row = inserted[0];
+      if (!row) throw new Error("高清节点创建失败");
+      await db.insert(schema.jjEdges).values({
+        projectId: src.projectId, fromNodeId: src.id, toNodeId: row.id,
+      });
+      ctx.invalidateQueries();
+      return { node: await nodeOut(ctx, row), message: "高清正片节点已建好并连线样片，点生成即按 1080P 重制，样片不动。" };
+    },
+  }),
+
+  jjCameraTrackPrompt: defineAction({
+    description:
+      "镜头轨迹转运镜提示词：takes drawn trajectory points (normalized 0-1) and creates a text node with a camera-move prompt describing direction, path shape and speed profile, ready to wire into a video node.",
+    request: z.object({
+      projectId: z.number(),
+      x: z.number(), y: z.number(),
+      points: z.array(z.object({ x: z.number(), y: z.number() })).min(2).max(60),
+    }),
+    response: z.object({ node: nodeShape, prompt: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const pts = args.points;
+      const first = pts[0]!;
+      const last = pts[pts.length - 1]!;
+      const dx = last.x - first.x;
+      const dy = last.y - first.y;
+      const horiz = Math.abs(dx) < 0.08 ? "" : dx > 0 ? "向右" : "向左";
+      const vert = Math.abs(dy) < 0.08 ? "" : dy > 0 ? "向下" : "向上";
+      let turns = 0;
+      for (let i = 2; i < pts.length; i++) {
+        const a = pts[i - 1]!.x - pts[i - 2]!.x;
+        const b = pts[i]!.x - pts[i - 1]!.x;
+        if (a * b < 0) turns++;
+      }
+      const shape = turns >= 2 ? "S形曲线轨迹" : Math.abs(dx) + Math.abs(dy) < 0.15 ? "原地小幅环绕" : "平滑弧线轨迹";
+      const prompt = `镜头沿${shape}${horiz}${vert}移动，起幅稳、匀速推进、落幅停稳；主体保持在画面中心附近，背景视差自然，无抖动、无跳切。`;
+      const siblings = await db.select({ z: schema.jjNodes.z }).from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId));
+      const inserted = await db.insert(schema.jjNodes).values({
+        projectId: args.projectId, kind: "text", x: args.x, y: args.y,
+        w: 320, h: 180,
+        z: siblings.reduce((m, r) => Math.max(m, r.z), 0) + 1,
+        title: "镜头轨迹运镜",
+        content: prompt,
+        settingsJson: JSON.stringify({ nodeType: "camera-track", points: JSON.stringify(pts) }),
+      }).returning();
+      const row = inserted[0];
+      if (!row) throw new Error("轨迹节点创建失败");
+      ctx.invalidateQueries();
+      return { node: await nodeOut(ctx, row), prompt };
+    },
+  }),
+
+  jjChatConversations: defineAction({
+    description:
+      "Lists chat conversations (history) for one scope, pinned first then most recently updated, with title, message count and last-message preview only — never full message bodies. Optional query searches titles and message text. scope=canvas and scope=portal are strictly separate.",
+    request: z.object({
+      scope: z.enum(["canvas", "portal"]).default("canvas"),
+      query: z.string().max(100).default(""),
+    }),
+    response: z.object({
+      conversations: z.array(
+        z.object({
+          id: z.number(),
+          title: z.string(),
+          pinned: z.boolean(),
+          messageCount: z.number(),
+          preview: z.string(),
+          model: z.string(),
+          extModel: z.string(),
+          skillIds: z.array(z.number()),
+          searchEnabled: z.boolean(),
+          hasSummary: z.boolean(),
+          updatedAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const q = args.query.trim();
+      const rows = await db.all(sql`
+        SELECT c.id, c.title, c.pinned, c.model, c.ext_model,
+               c.skill_ids_json, c.search_enabled, c.summary,
+               c.updated_at,
+               (SELECT COUNT(*) FROM jj_chat_messages m
+                 WHERE m.conversation_id = c.id) AS cnt,
+               (SELECT m.text FROM jj_chat_messages m
+                 WHERE m.conversation_id = c.id
+                 ORDER BY m.id DESC LIMIT 1) AS preview
+        FROM jj_chat_conversations c
+        WHERE c.scope = ${args.scope}
+          AND (${q} = '' OR c.title LIKE ${"%" + q + "%"}
+               OR EXISTS (SELECT 1 FROM jj_chat_messages m
+                          WHERE m.conversation_id = c.id
+                            AND m.text LIKE ${"%" + q + "%"}))
+        ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC
+        LIMIT 100`);
+      return {
+        conversations: (rows as Record<string, unknown>[]).map((r) => ({
+          id: Number(r.id),
+          title: String(r.title ?? ""),
+          pinned: Number(r.pinned) === 1,
+          messageCount: Number(r.cnt ?? 0),
+          preview: String(r.preview ?? "").replace(/\s+/g, " ").slice(0, 80),
+          model: String(r.model ?? "canvas"),
+          extModel: String(r.ext_model ?? ""),
+          skillIds: (() => {
+            try {
+              const v = JSON.parse(String(r.skill_ids_json ?? "[]"));
+              return Array.isArray(v)
+                ? v.filter((x): x is number => typeof x === "number")
+                : [];
+            } catch {
+              return [];
+            }
+          })(),
+          searchEnabled: Number(r.search_enabled ?? 1) === 1,
+          hasSummary: String(r.summary ?? "").trim().length > 0,
+          updatedAt: new Date(Number(r.updated_at ?? 0)).toISOString(),
+        })),
+      };
+    },
+  }),
+
+  jjChatRenameConversation: defineAction({
+    description: "Renames one chat conversation in the given scope.",
+    request: z.object({
+      scope: z.enum(["canvas", "portal"]).default("canvas"),
+      conversationId: z.number(),
+      title: z.string().trim().min(1).max(60),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.jjChatConversations)
+        .set({ title: args.title })
+        .where(
+          and(
+            eq(schema.jjChatConversations.id, args.conversationId),
+            eq(schema.jjChatConversations.scope, args.scope),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  jjChatPinConversation: defineAction({
+    description: "Pins or unpins one chat conversation in the given scope.",
+    request: z.object({
+      scope: z.enum(["canvas", "portal"]).default("canvas"),
+      conversationId: z.number(),
+      pinned: z.boolean(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.jjChatConversations)
+        .set({ pinned: args.pinned ? 1 : 0 })
+        .where(
+          and(
+            eq(schema.jjChatConversations.id, args.conversationId),
+            eq(schema.jjChatConversations.scope, args.scope),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  jjChatDeleteConversation: defineAction({
+    description:
+      "Permanently deletes one chat conversation and all its messages in the given scope. The UI confirms first.",
+    request: z.object({
+      scope: z.enum(["canvas", "portal"]).default("canvas"),
+      conversationId: z.number(),
+    }),
+    response: z.object({ ok: z.boolean(), deletedMessages: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await db
+        .select()
+        .from(schema.jjChatConversations)
+        .where(
+          and(
+            eq(schema.jjChatConversations.id, args.conversationId),
+            eq(schema.jjChatConversations.scope, args.scope),
+          ),
+        )
+        .limit(1);
+      if (!conv[0]) return { ok: false, deletedMessages: 0 };
+      const msgs = await db
+        .select({ id: schema.jjChatMessages.id })
+        .from(schema.jjChatMessages)
+        .where(eq(schema.jjChatMessages.conversationId, args.conversationId));
+      await db
+        .delete(schema.jjChatMessages)
+        .where(eq(schema.jjChatMessages.conversationId, args.conversationId));
+      await db
+        .delete(schema.jjChatConversations)
+        .where(eq(schema.jjChatConversations.id, args.conversationId));
+      ctx.invalidateQueries();
+      return { ok: true, deletedMessages: msgs.length };
+    },
+  }),
+
+  jjChatUpdateConversationSettings: defineAction({
+    description:
+      "Saves per-conversation chat settings (model choice, checked skill ids, web-search switch) so switching back restores them.",
+    request: z.object({
+      scope: z.enum(["canvas", "portal"]).default("canvas"),
+      conversationId: z.number(),
+      model: z.string().max(20),
+      extModel: z.string().max(200).default(""),
+      skillIds: z.array(z.number()).max(50).default([]),
+      searchEnabled: z.boolean().default(true),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.jjChatConversations)
+        .set({
+          model: args.model,
+          extModel: args.extModel,
+          skillIdsJson: JSON.stringify(args.skillIds),
+          searchEnabled: args.searchEnabled ? 1 : 0,
+        })
+        .where(
+          and(
+            eq(schema.jjChatConversations.id, args.conversationId),
+            eq(schema.jjChatConversations.scope, args.scope),
+          ),
+        );
+      return { ok: true };
+    },
+  }),
+
+  jjChatCancelPending: defineAction({
+    description:
+      "Cancels waiting for a still-pending assistant reply: the placeholder is marked failed with a cancelled note so the panel stops spinning. A background task that later writes back will overwrite it only if it actually finishes.",
+    request: z.object({ messageId: z.number() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjChatMessages)
+        .where(eq(schema.jjChatMessages.id, args.messageId))
+        .limit(1);
+      const row = rows[0];
+      if (!row || row.state !== "pending") return { ok: false };
+      await db
+        .update(schema.jjChatMessages)
+        .set({
+          state: "failed",
+          text: `${row.text.trim() ? `${row.text.trim()}\n\n` : ""}（已取消等待这条回复。可以重新发送。）`,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.jjChatMessages.id, args.messageId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  jjChatTruncateFrom: defineAction({
+    description:
+      "Deletes a message and everything after it inside one conversation (edit-and-resend / regenerate replace the tail; the UI states this clearly). Returns how many messages were removed.",
+    request: z.object({
+      scope: z.enum(["canvas", "portal"]).default("canvas"),
+      conversationId: z.number(),
+      messageId: z.number(),
+    }),
+    response: z.object({ ok: z.boolean(), deleted: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select({ id: schema.jjChatMessages.id })
+        .from(schema.jjChatMessages)
+        .where(
+          and(
+            eq(schema.jjChatMessages.conversationId, args.conversationId),
+            eq(schema.jjChatMessages.scope, args.scope),
+            sql`${schema.jjChatMessages.id} >= ${args.messageId}`,
+          ),
+        );
+      await db
+        .delete(schema.jjChatMessages)
+        .where(
+          and(
+            eq(schema.jjChatMessages.conversationId, args.conversationId),
+            eq(schema.jjChatMessages.scope, args.scope),
+            sql`${schema.jjChatMessages.id} >= ${args.messageId}`,
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, deleted: rows.length };
+    },
+  }),
+
   jjChatList: defineAction({
     description:
       "Lists one chat history, oldest first. scope=canvas (default) is the in-canvas chat panel's own record; scope=portal is the portal homepage 九尾Agent's separate record — the two never mix (2026-11-24 split at the user's request).",
     request: z.object({
       scope: z.enum(["canvas", "portal"]).default("canvas"),
+      /* 多会话：指定会话只拉该会话；省略 = 该 scope 最近更新的
+         会话（旧调用兼容）。 */
+      conversationId: z.number().optional(),
     }),
     response: z.object({
+      conversationId: z.number().nullable(),
+      hasSummary: z.boolean(),
       messages: z.array(
         z.object({
           id: z.number(),
@@ -9425,12 +10402,48 @@ const jinjieActions = {
       // Take the LATEST 200 messages (desc + limit), then flip back to
       // chronological order. Asc + limit would freeze the panel on the
       // oldest 200 forever once a deployment passes 200 messages.
-      const rows = await db
-        .select()
-        .from(schema.jjChatMessages)
-        .where(eq(schema.jjChatMessages.scope, args.scope))
-        .orderBy(desc(schema.jjChatMessages.id))
-        .limit(200);
+      let convId = args.conversationId ?? null;
+      let hasSummary = false;
+      if (convId == null) {
+        const latest = await db
+          .select()
+          .from(schema.jjChatConversations)
+          .where(eq(schema.jjChatConversations.scope, args.scope))
+          .orderBy(
+            desc(schema.jjChatConversations.updatedAt),
+            desc(schema.jjChatConversations.id),
+          )
+          .limit(1);
+        convId = latest[0]?.id ?? null;
+        hasSummary = (latest[0]?.summary ?? "").trim().length > 0;
+      } else {
+        const conv = await db
+          .select()
+          .from(schema.jjChatConversations)
+          .where(
+            and(
+              eq(schema.jjChatConversations.id, convId),
+              eq(schema.jjChatConversations.scope, args.scope),
+            ),
+          )
+          .limit(1);
+        if (!conv[0]) convId = null;
+        else hasSummary = conv[0].summary.trim().length > 0;
+      }
+      const rows =
+        convId == null
+          ? []
+          : await db
+              .select()
+              .from(schema.jjChatMessages)
+              .where(
+                and(
+                  eq(schema.jjChatMessages.scope, args.scope),
+                  eq(schema.jjChatMessages.conversationId, convId),
+                ),
+              )
+              .orderBy(desc(schema.jjChatMessages.id))
+              .limit(200);
       rows.reverse();
       /* pending 看门狗（2026-12-31 使用者反馈构建视频卡住无下文）：
          后台任务死了/丢了时 pending 会永远转圈。20 分钟没有任何
@@ -9467,6 +10480,8 @@ const jinjieActions = {
         r.text = text;
       }
       return {
+        conversationId: convId,
+        hasSummary,
         messages: await Promise.all(
           rows.map(async (r) => ({
             id: r.id,
@@ -9511,10 +10526,21 @@ const jinjieActions = {
       /* 九尾空间指令库：本轮勾选的技能 id。省略 = 全部启用中的技能
          都用；给了数组（含空数组）= 只用数组里仍处于启用状态的。 */
       skillIds: z.array(z.number()).max(50).optional(),
+      /* 多会话：省略/null = 新建会话（首条消息才落库，空会话
+         不产生历史）；给了 id 只在本会话内读写上下文。 */
+      conversationId: z.number().nullable().optional(),
+      /* 每会话搜索开关：false 时本轮不走联网搜索。 */
+      searchEnabled: z.boolean().default(true),
+      /* 技能自动路由：true 时按消息内容自动匹配技能（skillIds
+         为手动增补，disabledSkillIds 为用户关掉的）。 */
+      autoSkills: z.boolean().default(false),
+      disabledSkillIds: z.array(z.number()).max(50).default([]),
     }),
     response: z.object({
       reply: z.string(),
       pending: z.boolean(),
+      conversationId: z.number(),
+      contextNote: z.string(),
       /* 本轮实际注入的技能名（含被截断的），与回复末尾的标注一致。 */
       usedSkills: z.array(z.string()),
     }),
@@ -9522,8 +10548,60 @@ const jinjieActions = {
       const db = ctx.db<typeof schema>();
       if (!args.text.trim() && args.attachments.length === 0)
         throw new Error("消息是空的：写点什么，或者先加一个文件再发");
+      /* 多会话：解析或新建会话。新建继承本轮设置；已有会话把
+         本轮模型/技能/搜索开关存回会话，切回来自动恢复。 */
+      let convRow:
+        | typeof schema.jjChatConversations.$inferSelect
+        | undefined;
+      if (args.conversationId != null) {
+        const found = await db
+          .select()
+          .from(schema.jjChatConversations)
+          .where(
+            and(
+              eq(schema.jjChatConversations.id, args.conversationId),
+              eq(schema.jjChatConversations.scope, args.scope),
+            ),
+          )
+          .limit(1);
+        convRow = found[0];
+      }
+      const now = new Date();
+      if (!convRow) {
+        const insertedConv = await db
+          .insert(schema.jjChatConversations)
+          .values({
+            scope: args.scope,
+            title: args.text.trim().replace(/\s+/g, " ").slice(0, 24),
+            model: args.model,
+            extModel: args.extModel ?? "",
+            skillIdsJson: JSON.stringify(args.skillIds ?? []),
+            searchEnabled: args.searchEnabled ? 1 : 0,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning();
+        convRow = insertedConv[0];
+        if (!convRow) throw new Error("会话创建失败，请重试");
+      } else {
+        await db
+          .update(schema.jjChatConversations)
+          .set({
+            model: args.model,
+            extModel: args.extModel ?? "",
+            skillIdsJson: JSON.stringify(args.skillIds ?? []),
+            searchEnabled: args.searchEnabled ? 1 : 0,
+            updatedAt: now,
+            ...(convRow.title.trim() === "" && args.text.trim()
+              ? { title: args.text.trim().replace(/\s+/g, " ").slice(0, 24) }
+              : {}),
+          })
+          .where(eq(schema.jjChatConversations.id, convRow.id));
+      }
+      const conversationId = convRow.id;
       await db.insert(schema.jjChatMessages).values({
         scope: args.scope,
+        conversationId,
         role: "user",
         text: args.text,
         attachmentsJson: JSON.stringify(args.attachments),
@@ -9535,17 +10613,71 @@ const jinjieActions = {
           and(
             eq(schema.jjChatMessages.state, "done"),
             eq(schema.jjChatMessages.scope, args.scope),
+            eq(schema.jjChatMessages.conversationId, conversationId),
           ),
         )
         .orderBy(desc(schema.jjChatMessages.id))
         .limit(12);
-      const transcript = history
+      /* 长对话摘要压缩：超过 30 条时把最近 12 条之前的旧消息
+         压成摘要存会话，后续只带摘要+最近 12 条；失败不挡回复，
+         界面以 hasSummary 明示已压缩。 */
+      let contextNote = "";
+      let summaryText = convRow.summary;
+      try {
+        const totalRows = await db.all(sql`
+          SELECT COUNT(*) AS cnt FROM jj_chat_messages
+          WHERE conversation_id = ${conversationId} AND state = 'done'`);
+        const total = Number(
+          (totalRows as Record<string, unknown>[])[0]?.cnt ?? 0,
+        );
+        const oldestKept = history[history.length - 1]?.id ?? 0;
+        if (total > 30 && oldestKept > convRow.summaryUptoId + 1) {
+          const older = await db
+            .select()
+            .from(schema.jjChatMessages)
+            .where(
+              and(
+                eq(schema.jjChatMessages.conversationId, conversationId),
+                eq(schema.jjChatMessages.state, "done"),
+                sql`${schema.jjChatMessages.id} > ${convRow.summaryUptoId}`,
+                sql`${schema.jjChatMessages.id} < ${oldestKept}`,
+              ),
+            )
+            .orderBy(asc(schema.jjChatMessages.id))
+            .limit(40);
+          if (older.length > 0) {
+            const olderText = older
+              .map(
+                (m) =>
+                  `${m.role === "user" ? "用户" : "Muse"}：${m.text.slice(0, 500)}`,
+              )
+              .join("\n");
+            const sum = await ctx.inference.complete(
+              `把下面这段对话压缩成简短摘要，保留关键决定、人物/项目名、未完成事项，不要编造：\n${summaryText ? `已有摘要：${summaryText}\n` : ""}${olderText}`,
+              { schema: z.object({ summary: z.string().min(1).max(2000) }) },
+            );
+            summaryText = sum.summary;
+            const upto = older[older.length - 1]?.id ?? convRow.summaryUptoId;
+            await db
+              .update(schema.jjChatConversations)
+              .set({ summary: summaryText, summaryUptoId: upto })
+              .where(eq(schema.jjChatConversations.id, conversationId));
+            contextNote = "长对话已自动摘要压缩旧消息，上下文带摘要+最近消息。";
+          }
+        }
+      } catch {
+        /* 摘要失败不挡本轮回复 */
+      }
+      const transcriptBody = history
         .reverse()
         .map(
           (m) =>
             `${m.role === "user" ? "用户" : "Muse"}：${m.text}${m.role === "user" ? jjChatAttachmentSummary(parseJjChatAttachments(m.attachmentsJson)) : ""}`,
         )
         .join("\n");
+      const transcript = summaryText.trim()
+        ? `（此前对话摘要）${summaryText}\n${transcriptBody}`
+        : transcriptBody;
       /* 九尾空间指令库：挑出本轮生效的技能（启用中 ∩ 本轮勾选；
          skillIds 省略时 = 全部启用中的），拼成指令块。三条回复路径
          （画布 Muse 推理、自己的 Muse 后台任务、全自动长视频
@@ -9555,12 +10687,31 @@ const jinjieActions = {
         .from(schema.jjSkills)
         .where(eq(schema.jjSkills.enabled, 1))
         .orderBy(desc(schema.jjSkills.updatedAt));
-      const pickedSkills =
-        args.skillIds === undefined
+      let autoSkillReasons: { id: number; name: string; why: string }[] = [];
+      const pickedSkills = args.autoSkills
+        ? (() => {
+            const auto = autoPickSkills(enabledSkillRows, args.text, {
+              disabledIds: args.disabledSkillIds,
+              max: 2,
+            });
+            autoSkillReasons = auto.reasons;
+            const manual = enabledSkillRows.filter(
+              (s) =>
+                args.skillIds?.includes(s.id) &&
+                !auto.skills.some((a) => a.id === s.id) &&
+                !args.disabledSkillIds.includes(s.id),
+            );
+            return [...auto.skills, ...manual].slice(0, 3);
+          })()
+        : args.skillIds === undefined
           ? enabledSkillRows
           : enabledSkillRows.filter((s) => args.skillIds?.includes(s.id));
       const skillInfo = buildJjSkillBlock(pickedSkills);
-      const skillNote = jjSkillNote(skillInfo);
+      const skillNote =
+        jjSkillNote(skillInfo) +
+        (autoSkillReasons.length
+          ? `（自动调用：${autoSkillReasons.map((r) => `${r.name}——${r.why}`).join("；")}）`
+          : "");
       const skillBlockForPrompt =
         skillInfo.block.length > 0
           ? [
@@ -9597,6 +10748,7 @@ const jinjieActions = {
               and(
                 eq(schema.jjChatMessages.state, "done"),
                 eq(schema.jjChatMessages.scope, args.scope),
+                eq(schema.jjChatMessages.conversationId, conversationId),
               ),
             )
             .orderBy(desc(schema.jjChatMessages.id))
@@ -9628,6 +10780,7 @@ const jinjieActions = {
           .insert(schema.jjChatMessages)
           .values({
             scope: args.scope,
+            conversationId,
             role: "assistant",
             text: "",
             state: "pending",
@@ -9682,10 +10835,10 @@ const jinjieActions = {
             })
             .where(eq(schema.jjChatMessages.id, pending.id));
           ctx.invalidateQueries();
-          return { reply: "", pending: false, usedSkills: skillInfo.usedNames };
+          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames };
         }
         ctx.invalidateQueries();
-        return { reply: "", pending: true, usedSkills: skillInfo.usedNames };
+        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames };
       }
       if (args.model === "own") {
         /* 自己的 Muse（九尾）: the the deployer's assistant answers —
@@ -9695,6 +10848,7 @@ const jinjieActions = {
           .insert(schema.jjChatMessages)
           .values({
             scope: args.scope,
+            conversationId,
             role: "assistant",
             text: "",
             state: "pending",
@@ -9735,10 +10889,10 @@ const jinjieActions = {
             })
             .where(eq(schema.jjChatMessages.id, pending.id));
           ctx.invalidateQueries();
-          return { reply: "", pending: false, usedSkills: skillInfo.usedNames };
+          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames };
         }
         ctx.invalidateQueries();
-        return { reply: "", pending: true, usedSkills: skillInfo.usedNames };
+        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames };
       }
       /* 联网搜索（九尾搜索通道，真调用 Keenable）：用户明确要求查
          资料/搜最新/抓原文时，先真搜（或抓正文）再把结果注入系统
@@ -9747,7 +10901,7 @@ const jinjieActions = {
          普通创作闲聊不触发（parseChatSearchIntent 只认明确措辞）。 */
       let searchBlock = "";
       let searchSourcesNote = "";
-      const searchIntent = parseChatSearchIntent(args.text);
+      const searchIntent = args.searchEnabled ? parseChatSearchIntent(args.text) : null;
       if (searchIntent) {
         try {
           const searchCfg = await loadSearchConfig(db);
@@ -9874,11 +11028,16 @@ const jinjieActions = {
           : replyWithSources;
       await db.insert(schema.jjChatMessages).values({
         scope: args.scope,
+        conversationId,
         role: "assistant",
         text: storedReply,
       });
+      await db
+        .update(schema.jjChatConversations)
+        .set({ updatedAt: new Date() })
+        .where(eq(schema.jjChatConversations.id, conversationId));
       ctx.invalidateQueries();
-      return { reply: storedReply, pending: false, usedSkills: skillInfo.usedNames };
+      return { reply: storedReply, pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames };
     },
   }),
 
@@ -9901,6 +11060,11 @@ const jinjieActions = {
         .update(schema.jjChatMessages)
         .set({ text: args.text, state: "done" })
         .where(eq(schema.jjChatMessages.id, args.messageId));
+      if (rows[0].conversationId != null)
+        await db
+          .update(schema.jjChatConversations)
+          .set({ updatedAt: new Date() })
+          .where(eq(schema.jjChatConversations.id, rows[0].conversationId));
       ctx.invalidateQueries();
       return { ok: true as const };
     },

@@ -54,15 +54,21 @@ const BatchProgressBar = lazy(async () => ({
 const LazyWorkshop = lazy(async () => ({
   default: (await import("./lazyWorkshop")).LazyWorkshop,
 }));
+const LearnCenter = lazy(async () => ({
+  default: (await import("./learnCenter")).LearnCenter,
+}));
 import { ZoomableImage } from "./ZoomableImage";
 import { saveMediaFile } from "./mediaDownload";
 /* 对话体验优化（2026-12-31）：Markdown 渲染、技能菜单折叠、
    快捷功能芯片与 localStorage 偏好，见 chatUi.tsx 头注释。 */
 import {
   ChatMessageView,
+  ChatMsgActions,
+  ConversationDrawer,
   QuickActionChips,
   readChatPref,
   writeChatPref,
+  type ChatConvItem,
   type QuickAction,
 } from "./chatUi";
 
@@ -3234,6 +3240,19 @@ function NodeCard({
         onLongPress(e.clientX, e.clientY);
       }}
     >
+      {(settings["gridRef"] === "3" || settings["gridRef"] === "5") &&
+      (node.kind === "image" || node.kind === "video") ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-20"
+          style={{
+            backgroundImage:
+              settings["gridRef"] === "3"
+                ? "linear-gradient(to right, transparent calc(33.333% - 1px), rgba(94,169,184,.85) 33.333%, transparent calc(33.333% + 1px)), linear-gradient(to right, transparent calc(66.666% - 1px), rgba(94,169,184,.85) 66.666%, transparent calc(66.666% + 1px)), linear-gradient(to bottom, transparent calc(33.333% - 1px), rgba(94,169,184,.85) 33.333%, transparent calc(33.333% + 1px)), linear-gradient(to bottom, transparent calc(66.666% - 1px), rgba(94,169,184,.85) 66.666%, transparent calc(66.666% + 1px))"
+                : "repeating-linear-gradient(to right, transparent 0, transparent calc(20% - 1px), rgba(94,169,184,.7) 20%), repeating-linear-gradient(to bottom, transparent 0, transparent calc(20% - 1px), rgba(94,169,184,.7) 20%)",
+          }}
+        />
+      ) : null}
       {/* 上传图片的顶部工具条（2026-11-24 使用者要求，样子对着他给
           的参考图：图片上方一条圆角条，功能直接点）：高清 / 宫格
           切图 / 更多。只在选中时出现；菜单是工具条内的绝对定位层，
@@ -6322,6 +6341,7 @@ function StoryboardPanel({
   onEnqueue?: (ids: number[]) => void;
 }) {
   const [picked, setPicked] = useState<number[]>([]);
+  const [viewMode, setViewMode] = useState<"storyboard" | "node">("storyboard");
   return (
     <div
       className="fixed inset-0 z-[70] grid place-items-center bg-black/50 px-3 py-4"
@@ -6338,6 +6358,18 @@ function StoryboardPanel({
           <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text)]">
             分镜表{projectName ? ` · ${projectName}` : ""}（{rows.length} 个节点）
           </h2>
+          <div className="flex rounded-full border border-[var(--border)] p-0.5" role="group" aria-label="Storyboard与Node视图切换">
+            <button type="button" aria-label="Storyboard分镜视图" aria-pressed={viewMode === "storyboard"}
+              onClick={() => setViewMode("storyboard")}
+              className={`rounded-full px-2.5 py-1 text-xs ${viewMode === "storyboard" ? "bg-[var(--accent)] font-semibold text-[#10222a]" : "text-[var(--dim)]"}`}>
+              Storyboard
+            </button>
+            <button type="button" aria-label="Node节点视图" aria-pressed={viewMode === "node"}
+              onClick={() => setViewMode("node")}
+              className={`rounded-full px-2.5 py-1 text-xs ${viewMode === "node" ? "bg-[var(--accent)] font-semibold text-[#10222a]" : "text-[var(--dim)]"}`}>
+              Node
+            </button>
+          </div>
           {onEnqueue ? (
             <button
               type="button"
@@ -6382,6 +6414,27 @@ function StoryboardPanel({
             <p className="px-3 py-6 text-sm text-[var(--dim)]">
               这个项目还没有图片、视频、文本或音频节点，先在画布上建几个节点再来看分镜表。
             </p>
+          ) : viewMode === "node" ? (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+              {rows.map((r) => (
+                <button key={r.node.id} type="button"
+                  aria-label={`Node视图定位到节点 ${nodeLabel(r.node)}`}
+                  onClick={() => onPick(r.node)}
+                  className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-2 text-left">
+                  {r.node.kind === "image" && r.node.mediaUrl ? (
+                    <MediaImg url={r.node.mediaUrl} alt={`${nodeLabel(r.node)} 缩略图`} className="h-20 w-full rounded object-cover" />
+                  ) : (
+                    <span className="grid h-20 place-items-center rounded text-xs text-[var(--dim)]" style={{ background: "var(--surface-alt)" }}>
+                      {KIND_LABEL[r.node.kind]}
+                    </span>
+                  )}
+                  <span className="mt-1 block truncate text-xs font-medium text-[var(--text)]">
+                    {r.index}. {nodeLabel(r.node)}
+                  </span>
+                  <span className="block truncate text-[11px] text-[var(--dim)]">{r.node.status}</span>
+                </button>
+              ))}
+            </div>
           ) : (
             <table className="w-full border-collapse text-left text-sm">
               <thead>
@@ -6694,6 +6747,9 @@ function Canvas({
     ids: number[];
   } | null>(null);
   const [floatBusy, setFloatBusy] = useState("");
+  const [trackPadOpen, setTrackPadOpen] = useState(false);
+  const [trackPoints, setTrackPoints] = useState<{ x: number; y: number }[]>([]);
+  const [motionAmp, setMotionAmp] = useState(50);
   /* 第三批升级状态：时间线/资产库/帮助面板、连线显示与流动
      动画开关、一键整理二次确认、移位撤销、分组改名。 */
   const [timelineOpen, setTimelineOpen] = useState(false);
@@ -8349,6 +8405,16 @@ function Canvas({
         e.preventDefault();
         setPaletteOpen((v) => !v);
       }
+      /* / 快捷面板（不在输入框里时）：与 Ctrl+K 同一个命令面板。 */
+      if (
+        e.key === "/" &&
+        !(e.target instanceof HTMLInputElement) &&
+        !(e.target instanceof HTMLTextAreaElement) &&
+        !(e.target instanceof HTMLSelectElement)
+      ) {
+        e.preventDefault();
+        setPaletteOpen(true);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -8728,6 +8794,35 @@ function Canvas({
       hint: "在当前视图中央新建",
       run: () => createAtCenter(kind),
     })),
+    {
+      label: "新建脚本节点",
+      hint: "结构化分镜：[场景][角色][动作][镜头][台词]+转场/停留时长",
+      run: () => {
+        const rect = boardRef.current?.getBoundingClientRect();
+        const w = toWorld(
+          (rect?.left ?? 0) + (rect?.width ?? 300) / 2,
+          (rect?.top ?? 0) + (rect?.height ?? 300) / 2,
+        );
+        void api
+          .jjCreateScriptNode({ projectId, x: w.x - 180, y: w.y - 160 })
+          .then(() => invalidate());
+      },
+    },
+    {
+      label: "镜头轨迹绘制",
+      hint: "画一条轨迹，自动转成运镜提示词节点",
+      run: () => { setTrackPoints([]); setTrackPadOpen(true); },
+    },
+    {
+      label: "打包流程为 Skill 模板",
+      hint: "把当前画布流程存成技能草稿（默认停用）",
+      run: () => {
+        void api
+          .jjPackWorkflowSkill({ projectId, name: "" })
+          .then((r) => setNotice(r.message))
+          .catch((e) => setNotice(`打包失败：${e instanceof Error ? e.message : String(e)}`));
+      },
+    },
     {
       label: "全图适配",
       hint: "把全部节点收进当前视图",
@@ -9549,6 +9644,21 @@ function Canvas({
                 >
                   {floatBusy === "grid" ? "拆网格中…" : "拆网格"} ▾
                 </button>
+                <button
+                  type="button"
+                  aria-label="切换9宫格或25宫格构图参考线"
+                  onClick={() => {
+                    const cur = (() => { try { return JSON.parse(selectedNode.settingsJson || "{}") as Record<string, string>; } catch { return {}; } })();
+                    const next = cur["gridRef"] === "3" ? "5" : cur["gridRef"] === "5" ? "" : "3";
+                    void api.jjUpdateNode({
+                      id: selectedNode.id,
+                      settingsJson: JSON.stringify({ ...cur, gridRef: next }),
+                    }).then(() => invalidate());
+                  }}
+                  className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                >
+                  构图参考
+                </button>
                 {gridMenuOpen ? (
                   <span
                     role="menu"
@@ -9601,6 +9711,56 @@ function Canvas({
                 >
                   {floatBusy === "tail" ? "续接建构中…" : "尾帧续接"}
                 </button>
+                <span className="h-4 w-px bg-[var(--border)]" aria-hidden="true" />
+                <label className="flex items-center gap-1 px-2 text-xs text-[var(--dim)]">
+                  运动幅度 {motionAmp}
+                  <input
+                    type="range" min={0} max={100} value={motionAmp}
+                    aria-label="运动幅度"
+                    onChange={(e) => setMotionAmp(Number(e.target.value))}
+                    className="w-20"
+                  />
+                </label>
+                <button
+                  type="button"
+                  aria-label="样片预演转高清正片：新建1080P高清重制节点并连线样片"
+                  disabled={!!floatBusy}
+                  onClick={() => {
+                    void (async () => {
+                      setFloatBusy("upscale");
+                      try {
+                        const r = await api.jjVideoUpscaleNode({
+                          nodeId: selectedNode.id,
+                          motionAmplitude: motionAmp,
+                        });
+                        setNotice(r.message);
+                        invalidate();
+                      } catch (e) {
+                        setNotice(`高清升级失败：${e instanceof Error ? e.message : String(e)}`);
+                      } finally {
+                        setFloatBusy("");
+                      }
+                    })();
+                  }}
+                  className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40"
+                >
+                  {floatBusy === "upscale" ? "建高清节点…" : "高清升级1080P"}
+                </button>
+                <button
+                  type="button"
+                  aria-label="切换9宫格或25宫格构图参考线"
+                  onClick={() => {
+                    const cur = (() => { try { return JSON.parse(selectedNode.settingsJson || "{}") as Record<string, string>; } catch { return {}; } })();
+                    const next = cur["gridRef"] === "3" ? "5" : cur["gridRef"] === "5" ? "" : "3";
+                    void api.jjUpdateNode({
+                      id: selectedNode.id,
+                      settingsJson: JSON.stringify({ ...cur, gridRef: next }),
+                    }).then(() => invalidate());
+                  }}
+                  className="rounded-full px-3 py-1.5 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+                >
+                  构图参考
+                </button>
               </>
             )}
           </div>
@@ -9610,6 +9770,60 @@ function Canvas({
         </div>
       ) : null}
 
+      {trackPadOpen ? (
+        <div className="fixed inset-0 z-[75] grid place-items-center bg-black/50 px-3" onClick={() => setTrackPadOpen(false)}>
+          <div
+            role="dialog" aria-modal="true" aria-label="镜头轨迹绘制"
+            className="w-full max-w-md rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p className="text-sm font-semibold text-[var(--text)]">镜头轨迹绘制</p>
+            <p className="mt-1 text-xs text-[var(--dim)]">在框里依次点出镜头移动轨迹（至少 2 个点），生成运镜提示词节点，可连到视频节点。</p>
+            <div
+              role="button" aria-label="轨迹绘制区，点击添加轨迹点" tabIndex={0}
+              className="relative mt-3 h-52 w-full cursor-crosshair rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)]"
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                setTrackPoints((prev) => [
+                  ...prev.slice(-59),
+                  { x: (e.clientX - rect.left) / rect.width, y: (e.clientY - rect.top) / rect.height },
+                ]);
+              }}
+            >
+              <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                <polyline
+                  points={trackPoints.map((pt) => `${pt.x * 100},${pt.y * 100}`).join(" ")}
+                  fill="none" stroke="var(--accent)" strokeWidth="1.5"
+                />
+              </svg>
+              {trackPoints.map((pt, i) => (
+                <span key={i} className="absolute size-2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--accent)]"
+                  style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }} />
+              ))}
+            </div>
+            <div className="mt-3 flex gap-2">
+              <button type="button" aria-label="生成运镜提示词节点" disabled={trackPoints.length < 2}
+                className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[#10222a] disabled:opacity-40"
+                onClick={() => {
+                  void (async () => {
+                    const rect = boardRef.current?.getBoundingClientRect();
+                    const w = toWorld((rect?.left ?? 0) + (rect?.width ?? 300) / 2, (rect?.top ?? 0) + (rect?.height ?? 300) / 2);
+                    const r = await api.jjCameraTrackPrompt({ projectId, x: w.x - 160, y: w.y - 90, points: trackPoints });
+                    setNotice(`运镜提示词节点已建：${r.prompt}`);
+                    setTrackPadOpen(false);
+                    invalidate();
+                  })();
+                }}>
+                生成运镜提示词
+              </button>
+              <button type="button" aria-label="清空轨迹点" className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 text-sm text-[var(--text)]"
+                onClick={() => setTrackPoints([])}>清空</button>
+              <button type="button" aria-label="关闭轨迹绘制" className="rounded-[var(--radius)] px-3 py-2 text-sm text-[var(--dim)]"
+                onClick={() => setTrackPadOpen(false)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
       {paletteOpen ? (
         <CommandPalette
           nodes={nodes}
@@ -11036,7 +11250,138 @@ function ChatResizeHandle({
   );
 }
 
-function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
+
+/* 多会话状态（2027-01-01）：首页 portal 与画布 canvas 各自独立。
+   新建先是本地空白，第一条消息才落库；切换恢复该会话的模型/
+   技能/搜索设置；草稿按会话存 localStorage，切走不丢。 */
+function useChatConv(
+  scope: "canvas" | "portal",
+  enabled: boolean,
+  applySettings: (conv: ChatConvItem) => void,
+) {
+  const [convId, setConvIdState] = useState<number | null>(() =>
+    readChatPref<number | null>(`jiuwei.convId.${scope}`, null),
+  );
+  const blankRef = useRef(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searchEnabled, setSearchEnabled] = useState(true);
+  const [autoSkills, setAutoSkills] = useState(true);
+  const [disabledSkillIds, setDisabledSkillIds] = useState<number[]>([]);
+  const convsQ = useQuery({
+    queryKey: ["jj-chat-conversations", scope, ""],
+    queryFn: () => api.jjChatConversations({ scope, query: "" }),
+    enabled,
+  });
+  const convs = (convsQ.data?.conversations ?? []) as ChatConvItem[];
+  const currentConv = convs.find((c) => c.id === convId) ?? null;
+  const setConvId = (id: number | null) => {
+    blankRef.current = id == null;
+    writeChatPref(`jiuwei.convId.${scope}`, id);
+    setConvIdState(id);
+  };
+  useEffect(() => {
+    if (!enabled || blankRef.current) return;
+    if (convId == null && convs.length > 0 && convs[0]) {
+      setConvIdState(convs[0].id);
+      applySettings(convs[0]);
+    } else if (
+      convId != null &&
+      convsQ.data &&
+      !convs.some((c) => c.id === convId) &&
+      convs[0]
+    ) {
+      setConvIdState(convs[0].id);
+      applySettings(convs[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, convsQ.data]);
+  const selectConv = (conv: ChatConvItem) => {
+    blankRef.current = false;
+    writeChatPref(`jiuwei.convId.${scope}`, conv.id);
+    setConvIdState(conv.id);
+    setSearchEnabled(conv.searchEnabled);
+    applySettings(conv);
+  };
+  const newBlank = () => {
+    /* 新建继承上次设置（模型/技能/搜索开关保持当前值）。 */
+    setConvId(null);
+  };
+  return {
+    convId, setConvId, drawerOpen, setDrawerOpen, convs, currentConv,
+    selectConv, newBlank, searchEnabled, setSearchEnabled,
+    autoSkills, setAutoSkills, disabledSkillIds, setDisabledSkillIds,
+  };
+}
+
+function ChatConvHeader({
+  title,
+  hasSummary,
+  searchEnabled,
+  onToggleSearch,
+  autoSkills,
+  onToggleAutoSkills,
+  onHistory,
+  onNew,
+  onOpenLazy,
+}: {
+  title: string;
+  hasSummary: boolean;
+  searchEnabled: boolean;
+  onToggleSearch: () => void;
+  autoSkills: boolean;
+  onToggleAutoSkills: () => void;
+  onHistory: () => void;
+  onNew: () => void;
+  onOpenLazy?: () => void;
+}) {
+  const btn =
+    "shrink-0 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs text-[var(--text)]";
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] px-3 py-2">
+      <button type="button" aria-label="打开对话历史" onClick={onHistory} className={btn}>
+        ☰ 历史
+      </button>
+      <button type="button" aria-label="新建对话" onClick={onNew} className={btn}>
+        ＋ 新建
+      </button>
+      <span className="min-w-0 flex-1 truncate text-xs text-[var(--dim)]" title={title}>
+        {title || "新对话（发第一条后自动起名）"}
+        {hasSummary ? " · 长对话已摘要压缩" : ""}
+      </span>
+      <button
+        type="button"
+        aria-label={searchEnabled ? "关闭联网搜索" : "打开联网搜索"}
+        aria-pressed={searchEnabled}
+        onClick={onToggleSearch}
+        className={`${btn} ${searchEnabled ? "border-[var(--accent)] font-semibold" : "opacity-60"}`}
+      >
+        联网搜索{searchEnabled ? "开" : "关"}
+      </button>
+      <button
+        type="button"
+        aria-label={autoSkills ? "关闭技能自动调用" : "打开技能自动调用"}
+        aria-pressed={autoSkills}
+        onClick={onToggleAutoSkills}
+        className={`${btn} ${autoSkills ? "border-[var(--accent)] font-semibold" : "opacity-60"}`}
+      >
+        自动技能{autoSkills ? "开" : "关"}
+      </button>
+      {onOpenLazy ? (
+        <button type="button" aria-label="带当前想法去懒人模式一句话开剧" onClick={onOpenLazy} className={btn}>
+          一句话开剧
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function ChatPanel({
+  rotateControl,
+  onOpenLazy,
+}: {
+  rotateControl?: ReactNode;
+  onOpenLazy?: (story: string) => void;
+}) {
   const queryClient = useQueryClient();
   /* 面板开关记 localStorage（2026-12-31 对话体验优化）：首次
      默认收起，下次进来保持上次状态。 */
@@ -11084,6 +11429,24 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
     setSkillSelState(ids);
     writeChatPref("jiuwei.skillSel.canvas", ids);
   };
+  const conv = useChatConv("canvas", open, (c) => {
+    setChatModel(
+      c.model === "external"
+        ? c.extModel
+          ? extChatOptionValue(c.extModel)
+          : "external"
+        : c.model || "canvas",
+    );
+    if (c.skillIds.length) setSkillSel(c.skillIds);
+  });
+  /* 草稿按会话保存：切换会话恢复各自草稿。 */
+  useEffect(() => {
+    setDraft(readChatPref(`jiuwei.draft.canvas.${conv.convId ?? "new"}`, ""));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conv.convId]);
+  useEffect(() => {
+    writeChatPref(`jiuwei.draft.canvas.${conv.convId ?? "new"}`, draft);
+  }, [draft, conv.convId]);
   /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：技能列表和
      @ 补全只用名字。缓存键与管理页的全文版分开，避免空正文串进
      编辑表单。 */
@@ -11145,9 +11508,10 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
     applyInputH(Math.min(320, Math.max(44, Math.round(base + delta))));
   };
   const chat = useQuery({
-    queryKey: ["jj-chat", "canvas"],
-    queryFn: () => api.jjChatList({ scope: "canvas" }),
-    enabled: open,
+    queryKey: ["jj-chat", "canvas", conv.convId],
+    queryFn: () =>
+      api.jjChatList({ scope: "canvas", conversationId: conv.convId ?? undefined }),
+    enabled: open && conv.convId != null,
     /* While a 「自己的 Muse」 reply is still pending, keep polling
      * so it appears the moment it is written back. SPEED (owner
      * 2026-11-19): 500ms, down from 3.5s — the same interval as the
@@ -11174,6 +11538,10 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
               : "external",
         extModel: extChatPickedName(chatModel) || undefined,
         scope: "canvas",
+        conversationId: conv.convId,
+        searchEnabled: conv.searchEnabled,
+        autoSkills: conv.autoSkills,
+        disabledSkillIds: conv.disabledSkillIds,
         attachments: payload.atts.map((a) => ({
           blobKey: a.blobKey,
           name: a.name,
@@ -11183,10 +11551,13 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
         inlineImages: payload.inline,
         skillIds: payload.skillIds,
       }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       setTemp([]);
       setPendingAtts([]);
+      if (r.conversationId) conv.setConvId(r.conversationId);
+      if (r.contextNote) setChatNote(r.contextNote);
       void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat-conversations"] });
     },
     // The optimistic bubble is dropped either way (the refetch shows what
     // the server actually stored), but a failed send must not be silent:
@@ -11203,6 +11574,8 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
   const messages = [
     ...(chat.data?.messages ?? []).map((m) => ({
       id: `db-${m.id}`,
+      dbId: m.id as number | null,
+      state: m.state as string,
       role: m.role,
       text:
         m.state === "pending"
@@ -11214,6 +11587,8 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
     })),
     ...temp.map((m, i) => ({
       id: `tmp-${i}`,
+      dbId: null as number | null,
+      state: "done",
       role: m.role,
       text: m.text,
       atts: m.atts ?? [],
@@ -11544,6 +11919,46 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
     [],
   );
 
+  const dbMessages = chat.data?.messages ?? [];
+  const resendFrom = async (fromDbId: number, text: string) => {
+    if (conv.convId == null || send.isPending) return;
+    await api.jjChatTruncateFrom({
+      scope: "canvas",
+      conversationId: conv.convId,
+      messageId: fromDbId,
+    });
+    void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    setTemp([{ role: "user", text, atts: [] }]);
+    send.mutate({ text, atts: [], inline: [], skillIds: currentSkillIds() });
+  };
+  const regenerateFor = (assistantDbId: number) => {
+    const idx = dbMessages.findIndex((m) => m.id === assistantDbId);
+    const prevUser = [...dbMessages.slice(0, idx)].reverse().find((m) => m.role === "user");
+    if (prevUser) void resendFrom(prevUser.id, prevUser.text);
+  };
+  const editResend = async (userDbId: number, text: string) => {
+    if (conv.convId == null) return;
+    await api.jjChatTruncateFrom({
+      scope: "canvas",
+      conversationId: conv.convId,
+      messageId: userDbId,
+    });
+    void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    setDraft(text);
+    setChatNote("已把这条放回输入框，改完重发；它后面的对话已替换掉。");
+    chatInputRef.current?.focus();
+  };
+  const pendingMsg = dbMessages.find((m) => m.state === "pending");
+  const stopWaiting = async () => {
+    if (pendingMsg) {
+      await api.jjChatCancelPending({ messageId: pendingMsg.id });
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+      setChatNote("已取消等待这条回复，可以重新发送。");
+    } else {
+      setChatNote("正在生成中，回复回来后会出现在记录里；可以先切到其他对话。");
+    }
+  };
+
   return (
     <>
       {/* 横屏按键（作者 2026-11-18）：摆在对话按键左边、同一排，
@@ -11560,7 +11975,15 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
         </button>
       </div>
       {open ? (
-        <div className="fixed bottom-0 right-0 z-50 flex h-[min(560px,78dvh)] w-[min(400px,100vw)] flex-col border border-[var(--border)] bg-[var(--surface)] shadow-xl sm:bottom-20 sm:right-4 sm:rounded-[var(--radius)]">
+        <div className="fixed bottom-0 right-0 z-50 flex h-[min(560px,78dvh)] w-[min(400px,100vw)] flex-col overflow-hidden border border-[var(--border)] bg-[var(--surface)] shadow-xl sm:bottom-20 sm:right-4 sm:rounded-[var(--radius)]">
+          <ConversationDrawer
+            scope="canvas"
+            open={conv.drawerOpen}
+            currentId={conv.convId}
+            onClose={() => conv.setDrawerOpen(false)}
+            onSelect={conv.selectConv}
+            onNew={conv.newBlank}
+          />
           <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
             <span className="text-sm font-medium text-[var(--text)]">
               和 Muse 对话
@@ -11574,6 +11997,17 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
               ✕
             </button>
           </div>
+          <ChatConvHeader
+            title={conv.currentConv?.title ?? ""}
+            hasSummary={chat.data?.hasSummary ?? false}
+            searchEnabled={conv.searchEnabled}
+            onToggleSearch={() => conv.setSearchEnabled(!conv.searchEnabled)}
+            autoSkills={conv.autoSkills}
+            onToggleAutoSkills={() => conv.setAutoSkills(!conv.autoSkills)}
+            onHistory={() => conv.setDrawerOpen(true)}
+            onNew={conv.newBlank}
+            onOpenLazy={onOpenLazy ? () => onOpenLazy(draft.trim()) : undefined}
+          />
           <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-2">
             <label
               htmlFor="jj-chat-model-select"
@@ -11629,12 +12063,36 @@ function ChatPanel({ rotateControl }: { rotateControl?: ReactNode }) {
             ) : (
               <div className="flex flex-col gap-3">
                 {messages.map((m) => (
-                  <ChatMessageView key={m.id} role={m.role} text={m.text}>
-                    <JjChatAttView atts={m.atts} />
-                  </ChatMessageView>
+                  <div key={m.id}>
+                    <ChatMessageView role={m.role} text={m.text}>
+                      <JjChatAttView atts={m.atts} />
+                    </ChatMessageView>
+                    {m.dbId != null && m.state !== "pending" ? (
+                      <ChatMsgActions
+                        role={m.role}
+                        text={m.text}
+                        failed={m.state === "failed"}
+                        onRegenerate={
+                          m.role === "assistant" ? () => regenerateFor(m.dbId!) : undefined
+                        }
+                        onRetry={
+                          m.role === "assistant" ? () => regenerateFor(m.dbId!) : undefined
+                        }
+                        onEditResend={
+                          m.role === "user" ? () => void editResend(m.dbId!, m.text) : undefined
+                        }
+                      />
+                    ) : null}
+                  </div>
                 ))}
-                {send.isPending ? (
-                  <p className="text-xs text-[var(--dim)]">Muse 正在回复…</p>
+                {send.isPending || pendingMsg ? (
+                  <p className="flex items-center gap-2 text-xs text-[var(--dim)]">
+                    Muse 正在回复…
+                    <button type="button" aria-label="停止等待回复" onClick={() => void stopWaiting()}
+                      className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[var(--text)]">
+                      停止等待
+                    </button>
+                  </p>
                 ) : null}
               </div>
             )}
@@ -12177,7 +12635,7 @@ function SkillPicker({
   );
 }
 
-function PortalChat() {
+function PortalChat({ onOpenLazy }: { onOpenLazy?: (story: string) => void }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState("");
   /* 对话面板开关（2026-12-31 使用者反馈「不想每次进来就看见
@@ -12219,6 +12677,24 @@ function PortalChat() {
     setSkillSelState(ids);
     writeChatPref("jiuwei.skillSel.portal", ids);
   };
+  const conv = useChatConv("portal", panelOpen, (c) => {
+    setChatModel(
+      c.model === "external"
+        ? c.extModel
+          ? extChatOptionValue(c.extModel)
+          : "external"
+        : c.model || "canvas",
+    );
+    if (c.skillIds.length) setSkillSel(c.skillIds);
+  });
+  const [chatNote, setChatNote] = useState("");
+  useEffect(() => {
+    setDraft(readChatPref(`jiuwei.draft.portal.${conv.convId ?? "new"}`, ""));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conv.convId]);
+  useEffect(() => {
+    writeChatPref(`jiuwei.draft.portal.${conv.convId ?? "new"}`, draft);
+  }, [draft, conv.convId]);
   /* 轻量列表（不带正文，见服务端 jjListSkills 注释）：首页技能
      列表和 @ 补全只用名字，21 条正文约 50 万字不再随首页一起拉。 */
   const skillsQ = useQuery({
@@ -12251,8 +12727,10 @@ function PortalChat() {
     applyInputH(Math.min(560, Math.max(48, Math.round(base + delta))));
   };
   const chat = useQuery({
-    queryKey: ["jj-chat", "portal"],
-    queryFn: () => api.jjChatList({ scope: "portal" }),
+    queryKey: ["jj-chat", "portal", conv.convId],
+    queryFn: () =>
+      api.jjChatList({ scope: "portal", conversationId: conv.convId ?? undefined }),
+    enabled: conv.convId != null,
     /* 首页的 pending 是九尾Agent 的整段制作任务（分钟级），1s 轮询
        足够及时，也比 500ms 少一半服务端压力（2026-12-30 加载失败
        排查时调的；画布内对话的 500ms 是作者定的速度偏好，不动）。 */
@@ -12273,13 +12751,20 @@ function PortalChat() {
               : "external",
         extModel: extChatPickedName(chatModel) || undefined,
         scope: "portal",
+        conversationId: conv.convId,
+        searchEnabled: conv.searchEnabled,
+        autoSkills: conv.autoSkills,
+        disabledSkillIds: conv.disabledSkillIds,
         attachments: [],
         inlineImages: [],
         skillIds: payload.skillIds,
       }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       setTemp([]);
+      if (r.conversationId) conv.setConvId(r.conversationId);
+      if (r.contextNote) setChatNote(r.contextNote);
       void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat-conversations"] });
     },
     onError: (e) => {
       setTemp([]);
@@ -12292,6 +12777,8 @@ function PortalChat() {
   const messages = [
     ...(chat.data?.messages ?? []).map((m) => ({
       id: `db-${m.id}`,
+      dbId: m.id as number | null,
+      state: m.state as string,
       role: m.role,
       text:
         m.state === "pending"
@@ -12303,6 +12790,8 @@ function PortalChat() {
     })),
     ...temp.map((m, i) => ({
       id: `tmp-${i}`,
+      dbId: null as number | null,
+      state: "done",
       role: "user" as const,
       text: m.text,
       atts: [] as JjChatAtt[],
@@ -12348,6 +12837,45 @@ function PortalChat() {
   const hasPendingReply = (chat.data?.messages ?? []).some(
     (m) => m.state === "pending",
   );
+  const dbMessages = chat.data?.messages ?? [];
+  const pendingMsg = dbMessages.find((m) => m.state === "pending");
+  const resendFrom = async (fromDbId: number, text: string) => {
+    if (conv.convId == null || send.isPending) return;
+    await api.jjChatTruncateFrom({
+      scope: "portal",
+      conversationId: conv.convId,
+      messageId: fromDbId,
+    });
+    void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    setTemp([{ role: "user", text }]);
+    send.mutate({ text, skillIds: currentSkillIds() });
+  };
+  const regenerateFor = (assistantDbId: number) => {
+    const idx = dbMessages.findIndex((m) => m.id === assistantDbId);
+    const prevUser = [...dbMessages.slice(0, idx)].reverse().find((m) => m.role === "user");
+    if (prevUser) void resendFrom(prevUser.id, prevUser.text);
+  };
+  const editResend = async (userDbId: number, text: string) => {
+    if (conv.convId == null) return;
+    await api.jjChatTruncateFrom({
+      scope: "portal",
+      conversationId: conv.convId,
+      messageId: userDbId,
+    });
+    void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+    setDraft(text);
+    setChatNote("已把这条放回输入框，改完重发；它后面的对话已替换掉。");
+    chatInputRef.current?.focus();
+  };
+  const stopWaiting = async () => {
+    if (pendingMsg) {
+      await api.jjChatCancelPending({ messageId: pendingMsg.id });
+      void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+      setChatNote("已取消等待这条回复，可以重新发送。");
+    } else {
+      setChatNote("正在生成中，回复回来后会出现在记录里；可以先切到其他对话。");
+    }
+  };
   const selectedSkillCount = (skillSel ?? []).filter((id) =>
     (skillsQ.data?.skills ?? []).some((s) => s.enabled && s.id === id),
   ).length;
@@ -12394,8 +12922,30 @@ function PortalChat() {
   return (
     <section
       aria-label="九尾Agent对话区"
-      className="flex min-h-[26rem] flex-1 flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] lg:min-h-0"
+      className="relative flex min-h-[26rem] flex-1 flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] lg:min-h-0"
     >
+      <ConversationDrawer
+        scope="portal"
+        open={conv.drawerOpen}
+        currentId={conv.convId}
+        onClose={() => conv.setDrawerOpen(false)}
+        onSelect={conv.selectConv}
+        onNew={conv.newBlank}
+      />
+      <ChatConvHeader
+        title={conv.currentConv?.title ?? ""}
+        hasSummary={chat.data?.hasSummary ?? false}
+        searchEnabled={conv.searchEnabled}
+        onToggleSearch={() => conv.setSearchEnabled(!conv.searchEnabled)}
+        autoSkills={conv.autoSkills}
+        onToggleAutoSkills={() => conv.setAutoSkills(!conv.autoSkills)}
+        onHistory={() => conv.setDrawerOpen(true)}
+        onNew={conv.newBlank}
+        onOpenLazy={onOpenLazy ? () => onOpenLazy(draft.trim()) : undefined}
+      />
+      {chatNote ? (
+        <p className="border-b border-[var(--border)] px-4 py-1.5 text-xs leading-5 text-[var(--dim)]">{chatNote}</p>
+      ) : null}
       <div className="relative flex justify-center px-4 pt-4">
         <span className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-5 py-1.5 text-sm font-semibold tracking-wide text-[var(--text)]">
           九尾Agent
@@ -12423,12 +12973,30 @@ function PortalChat() {
         ) : (
           <div className="flex flex-col gap-3">
             {messages.map((m) => (
-              <ChatMessageView key={m.id} role={m.role} text={m.text}>
-                <JjChatAttView atts={m.atts} />
-              </ChatMessageView>
+              <div key={m.id}>
+                <ChatMessageView role={m.role} text={m.text}>
+                  <JjChatAttView atts={m.atts} />
+                </ChatMessageView>
+                {m.dbId != null && m.state !== "pending" ? (
+                  <ChatMsgActions
+                    role={m.role}
+                    text={m.text}
+                    failed={m.state === "failed"}
+                    onRegenerate={m.role === "assistant" ? () => regenerateFor(m.dbId!) : undefined}
+                    onRetry={m.role === "assistant" ? () => regenerateFor(m.dbId!) : undefined}
+                    onEditResend={m.role === "user" ? () => void editResend(m.dbId!, m.text) : undefined}
+                  />
+                ) : null}
+              </div>
             ))}
-            {send.isPending ? (
-              <p className="text-xs text-[var(--dim)]">九尾Agent 正在回复…</p>
+            {send.isPending || pendingMsg ? (
+              <p className="flex items-center gap-2 text-xs text-[var(--dim)]">
+                九尾Agent 正在回复…
+                <button type="button" aria-label="停止等待回复" onClick={() => void stopWaiting()}
+                  className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[var(--text)]">
+                  停止等待
+                </button>
+              </p>
             ) : null}
           </div>
         )}
@@ -12541,7 +13109,7 @@ function PortalChat() {
 function PortalHome({
   onEnter,
 }: {
-  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy") => void;
+  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn") => void;
 }) {
   /* 懒人入口轻量汇总：只发一次 jjLazyHome（计数+最近项目名），
      不拉技能正文、不初始化 3D、不轮询。 */
@@ -12569,6 +13137,12 @@ function PortalHome({
       title: "九尾数据",
       sub: "制作数据与历史记录",
       label: "进入九尾数据：制作数据与历史记录",
+    },
+    {
+      view: "learn" as const,
+      title: "学习中心",
+      sub: "学开源与教程，沉淀成技能",
+      label: "进入学习中心：学开源与教程，沉淀成技能",
     },
     {
       view: "api" as const,
@@ -12612,7 +13186,12 @@ function PortalHome({
               : "点开开始一句话开剧"}
           </span>
         </button>
-        <PortalChat />
+        <PortalChat
+          onOpenLazy={(story) => {
+            writeChatPref("jiuwei.lazyStoryDraft", story);
+            onEnter("lazy");
+          }}
+        />
         <nav
           aria-label="功能入口"
           className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-4"
@@ -14647,11 +15226,13 @@ function DataPage({ onBack }: { onBack: () => void }) {
 
 export function JinjieApp({
   onExit,
+  onOpenLazy,
   rotated = false,
   rotateControl,
   initialProjectId = null,
 }: {
   onExit?: () => void;
+  onOpenLazy?: (story: string) => void;
   /* 懒人模式「在原画布打开精修」直达指定项目。 */
   initialProjectId?: number | null;
   /* 手机横屏（根 App 的旋转状态）：传给画布做指针坐标换算。 */
@@ -14720,7 +15301,7 @@ export function JinjieApp({
               />
             </div>
           </div>
-          <ChatPanel rotateControl={rotateControl} />
+          <ChatPanel rotateControl={rotateControl} onOpenLazy={onOpenLazy} />
         </>
       )}
       {guideOpen ? (
@@ -14733,7 +15314,7 @@ export function JinjieApp({
 /* 空间入口：先到门户首页（九尾），点「九尾画布」才进九尾。 */
 export function App() {
   const [view, setView] = useState<
-    "home" | "canvas" | "skills" | "data" | "api" | "lazy"
+    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn"
   >("home");
   const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
   if (view === "lazy") {
@@ -14760,11 +15341,28 @@ export function App() {
       <JinjieApp
         key={canvasProjectId ?? "list"}
         initialProjectId={canvasProjectId}
+        onOpenLazy={(story) => {
+          writeChatPref("jiuwei.lazyStoryDraft", story);
+          setView("lazy");
+        }}
         onExit={() => {
           setCanvasProjectId(null);
           setView("home");
         }}
       />
+    );
+  }
+  if (view === "learn") {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">
+            学习中心加载中…
+          </div>
+        }
+      >
+        <LearnCenter onBack={() => setView("home")} />
+      </Suspense>
     );
   }
   if (view === "skills") {

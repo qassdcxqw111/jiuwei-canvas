@@ -16,6 +16,12 @@
    功能都记住，下次进来保持上次状态；首次进来默认收起。 */
 
 import { Fragment, useState, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
 
 /* ---------- localStorage 偏好（读不到/被禁时静默回落默认值） ---------- */
 
@@ -472,6 +478,268 @@ export function QuickActionChips({
           </button>
         );
       })}
+    </div>
+  );
+}
+
+/* ---------- 多会话：历史抽屉（2027-01-01） ----------
+   首页与画布面板共用。列表只拉标题/计数/预览，点开才拉消息；
+   新建是本地空白（第一条消息才落库），不产生空白历史。 */
+export type ChatConvItem = {
+  id: number;
+  title: string;
+  pinned: boolean;
+  messageCount: number;
+  preview: string;
+  model: string;
+  extModel: string;
+  skillIds: number[];
+  searchEnabled: boolean;
+  hasSummary: boolean;
+  updatedAt: string;
+};
+
+export function downloadChatMarkdown(
+  title: string,
+  messages: { role: string; text: string; createdAt?: string }[],
+) {
+  const md =
+    `# ${title || "对话"}\n\n` +
+    messages
+      .map(
+        (m) =>
+          `## ${m.role === "user" ? "我" : "Muse"}${m.createdAt ? ` · ${new Date(m.createdAt).toLocaleString()}` : ""}\n\n${m.text}\n`,
+      )
+      .join("\n");
+  const url = URL.createObjectURL(
+    new Blob([md], { type: "text/markdown;charset=utf-8" }),
+  );
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${(title || "对话").replace(/[\\/:*?"<>|]/g, "_")}.md`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function convGroupLabel(iso: string): string {
+  const d = new Date(iso);
+  const now = new Date();
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400000);
+  if (diff <= 0) return "今天";
+  if (diff === 1) return "昨天";
+  return "更早";
+}
+
+export function ConversationDrawer({
+  scope,
+  open,
+  currentId,
+  onClose,
+  onSelect,
+  onNew,
+}: {
+  scope: "canvas" | "portal";
+  open: boolean;
+  currentId: number | null;
+  onClose: () => void;
+  onSelect: (conv: ChatConvItem) => void;
+  onNew: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [query, setQuery] = useState("");
+  const [renamingId, setRenamingId] = useState<number | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const list = useQuery({
+    queryKey: ["jj-chat-conversations", scope, query],
+    queryFn: () => api.jjChatConversations({ scope, query }),
+    enabled: open,
+  });
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["jj-chat-conversations"] });
+    void queryClient.invalidateQueries({ queryKey: ["jj-chat"] });
+  };
+  const rename = useMutation({
+    mutationFn: (v: { id: number; title: string }) =>
+      api.jjChatRenameConversation({ scope, conversationId: v.id, title: v.title }),
+    onSuccess: () => { setRenamingId(null); invalidate(); },
+  });
+  const pin = useMutation({
+    mutationFn: (v: { id: number; pinned: boolean }) =>
+      api.jjChatPinConversation({ scope, conversationId: v.id, pinned: v.pinned }),
+    onSuccess: invalidate,
+  });
+  const del = useMutation({
+    mutationFn: (id: number) =>
+      api.jjChatDeleteConversation({ scope, conversationId: id }),
+    onSuccess: (_r, id) => {
+      setConfirmDeleteId(null);
+      invalidate();
+      if (id === currentId) onNew();
+    },
+  });
+  const exportConv = async (conv: ChatConvItem) => {
+    const r = await api.jjChatList({ scope, conversationId: conv.id });
+    downloadChatMarkdown(conv.title, r.messages);
+  };
+  if (!open) return null;
+  const convs = (list.data?.conversations ?? []) as ChatConvItem[];
+  const groups: { label: string; items: ChatConvItem[] }[] = [];
+  for (const c of convs) {
+    const label = c.pinned ? "置顶" : convGroupLabel(c.updatedAt);
+    const g = groups.find((x) => x.label === label);
+    if (g) g.items.push(c);
+    else groups.push({ label, items: [c] });
+  }
+  const order = ["置顶", "今天", "昨天", "更早"];
+  groups.sort((a, b) => order.indexOf(a.label) - order.indexOf(b.label));
+  return (
+    <div
+      role="dialog"
+      aria-label="对话历史"
+      className="absolute inset-y-0 left-0 z-30 flex w-[min(320px,88%)] flex-col border-r border-[var(--border)] bg-[var(--surface)] shadow-xl"
+    >
+      <div className="flex items-center gap-2 border-b border-[var(--border)] px-3 py-2.5">
+        <span className="text-sm font-semibold text-[var(--text)]">对话历史</span>
+        <button
+          type="button"
+          aria-label="新建对话"
+          onClick={() => { onNew(); onClose(); }}
+          className="ml-auto rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[#10222a]"
+        >
+          ＋ 新建对话
+        </button>
+        <button type="button" aria-label="关闭对话历史" onClick={onClose} className="px-1.5 text-[var(--dim)]">✕</button>
+      </div>
+      <div className="border-b border-[var(--border)] px-3 py-2">
+        <input
+          {...FIELDS.jjChatConversations.query}
+          aria-label="搜索对话标题与正文"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="搜索标题或正文…"
+          className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
+        />
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        {list.isPending ? (
+          <p className="px-2 text-sm text-[var(--dim)]">加载中…</p>
+        ) : convs.length === 0 ? (
+          <p className="px-2 text-sm leading-6 text-[var(--dim)]">
+            {query ? "没搜到对话，换个词试试。" : "还没有历史对话，点「新建对话」开始。"}
+          </p>
+        ) : (
+          groups.map((g) => (
+            <div key={g.label} className="mb-2">
+              <p className="px-2 py-1 text-xs font-semibold text-[var(--dim)]">{g.label}</p>
+              {g.items.map((c) => (
+                <div
+                  key={c.id}
+                  className={`rounded-[var(--radius)] px-2 py-2 ${c.id === currentId ? "bg-[var(--bg)] outline outline-1 outline-[var(--accent)]" : ""}`}
+                >
+                  {renamingId === c.id ? (
+                    <div className="flex gap-1.5">
+                      <input
+                        {...FIELDS.jjChatRenameConversation.title}
+                        aria-label="重命名对话"
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-sm text-[var(--text)] outline-none"
+                      />
+                      <button type="button" aria-label="保存对话名" disabled={!renameDraft.trim()}
+                        onClick={() => rename.mutate({ id: c.id, title: renameDraft.trim() })}
+                        className="shrink-0 rounded bg-[var(--accent)] px-2 py-1 text-xs font-semibold text-[#10222a] disabled:opacity-40">保存</button>
+                      <button type="button" aria-label="取消重命名" onClick={() => setRenamingId(null)}
+                        className="shrink-0 px-1 text-xs text-[var(--dim)]">取消</button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`打开对话 ${c.title || "未命名对话"}`}
+                      onClick={() => { onSelect(c); onClose(); }}
+                      className="block w-full text-left"
+                    >
+                      <span className="block truncate text-sm font-medium text-[var(--text)]">
+                        {c.pinned ? "📌 " : ""}{c.title || "未命名对话"}
+                      </span>
+                      <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">
+                        {new Date(c.updatedAt).toLocaleString()} · {c.messageCount} 条{c.hasSummary ? " · 已摘要压缩" : ""}
+                      </span>
+                      {c.preview ? (
+                        <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">{c.preview}</span>
+                      ) : null}
+                    </button>
+                  )}
+                  {confirmDeleteId === c.id ? (
+                    <div className="mt-1.5 flex items-center gap-2 text-xs">
+                      <span className="text-[var(--text)]">删掉这个对话和全部消息？</span>
+                      <button type="button" aria-label="确认删除对话" onClick={() => del.mutate(c.id)}
+                        className="rounded bg-red-700 px-2 py-1 font-semibold text-white">确认删除</button>
+                      <button type="button" aria-label="取消删除对话" onClick={() => setConfirmDeleteId(null)}
+                        className="text-[var(--dim)]">取消</button>
+                    </div>
+                  ) : (
+                    <div className="mt-1 flex gap-2 text-xs text-[var(--dim)]">
+                      <button type="button" aria-label={`${c.pinned ? "取消置顶" : "置顶"}对话 ${c.title}`}
+                        onClick={() => pin.mutate({ id: c.id, pinned: !c.pinned })}>{c.pinned ? "取消置顶" : "置顶"}</button>
+                      <button type="button" aria-label={`重命名对话 ${c.title}`}
+                        onClick={() => { setRenamingId(c.id); setRenameDraft(c.title); }}>重命名</button>
+                      <button type="button" aria-label={`导出对话 ${c.title} 为 Markdown`}
+                        onClick={() => void exportConv(c)}>导出</button>
+                      <button type="button" aria-label={`删除对话 ${c.title}`}
+                        onClick={() => setConfirmDeleteId(c.id)}>删除</button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* 消息小操作：复制 / 重新生成 / 编辑重发 / 失败重试。 */
+export function ChatMsgActions({
+  role,
+  text,
+  failed,
+  onRegenerate,
+  onEditResend,
+  onRetry,
+}: {
+  role: "user" | "assistant";
+  text: string;
+  failed?: boolean;
+  onRegenerate?: () => void;
+  onEditResend?: () => void;
+  onRetry?: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch { /* 剪贴板不可用时静默 */ }
+  };
+  const btn = "rounded px-1.5 py-0.5 text-xs text-[var(--dim)] hover:text-[var(--text)]";
+  return (
+    <div className="mt-1 flex gap-1">
+      <button type="button" aria-label="复制这条消息" onClick={() => void copy()} className={btn}>
+        {copied ? "已复制" : "复制"}
+      </button>
+      {role === "assistant" && onRegenerate ? (
+        <button type="button" aria-label="重新生成这条回复" onClick={onRegenerate} className={btn}>重新生成</button>
+      ) : null}
+      {role === "assistant" && failed && onRetry ? (
+        <button type="button" aria-label="重试这条回复" onClick={onRetry} className={btn}>重试</button>
+      ) : null}
+      {role === "user" && onEditResend ? (
+        <button type="button" aria-label="编辑这条消息并重发（会替换它后面的对话）" onClick={onEditResend} className={btn}>编辑重发</button>
+      ) : null}
     </div>
   );
 }
