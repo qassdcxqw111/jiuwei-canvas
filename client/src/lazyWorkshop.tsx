@@ -21,11 +21,7 @@ type Estimate = ApiResponse<typeof api, "jjLazyEstimate">;
 
 const STYLES = [
   { name: "3D国漫", desc: "立体国漫，推荐默认", swatch: "linear-gradient(135deg,#2b6f7e,#7fb069 55%,#e9c46a)" },
-  { name: "2D国风", desc: "平面国风插画", swatch: "linear-gradient(135deg,#264653,#2a9d8f 55%,#f4a261)" },
-  { name: "日系", desc: "日系动画感", swatch: "linear-gradient(135deg,#4361ee,#4cc9f0 55%,#f72585)" },
-  { name: "韩漫", desc: "韩漫条漫感", swatch: "linear-gradient(135deg,#5a189a,#9d4edd 55%,#ff8fab)" },
   { name: "写实真人感", desc: "高风险：只宜远景空镜，近景自动风格化", swatch: "linear-gradient(135deg,#3a3a3a,#8a7967 55%,#d9c7a7)" },
-  { name: "水墨", desc: "水墨留白", swatch: "linear-gradient(135deg,#111111,#5c6770 55%,#e8e3d9)" },
   { name: "赛博", desc: "风格化赛博国漫（非半写实）", swatch: "linear-gradient(135deg,#0f0c29,#302b63 55%,#00f5d4)" },
 ] as const;
 type StyleName = (typeof STYLES)[number]["name"];
@@ -40,10 +36,10 @@ const FORMULA: { label: string; options: string[] }[] = [
 const TEMPLATES: { name: string; title: string; style: StyleName; story: string }[] = [
   { name: "武侠护桥", title: "横江守桥人", style: "3D国漫", story: "成年修桥匠以缆法卸兵器救人，靠验痕与证据查清误会，守护江上老桥与两岸百姓，桥在，路就在。" },
   { name: "都市夜市", title: "夜市灯火", style: "3D国漫", story: "成年旧物修复师在夜市接下一盏坏掉的九尾灯，与成年灯匠一起修复它，灯亮起时揭开一段温暖的城市记忆。" },
-  { name: "悬疑旧物", title: "旧物有回音", style: "2D国风", story: "成年修复师收到一件来历不明的旧物，每修好一处就拼出一块真相，最终靠证据帮委托人洗清多年误会。" },
-  { name: "甜宠职场", title: "茶馆合伙人", style: "韩漫", story: "两位成年合伙人一起盘活一家老茶馆，在经营难题里互相扶持，靠真诚与手艺赢得街坊信任。" },
+  { name: "悬疑旧物", title: "旧物有回音", style: "3D国漫", story: "成年修复师收到一件来历不明的旧物，每修好一处就拼出一块真相，最终靠证据帮委托人洗清多年误会。" },
+  { name: "甜宠职场", title: "茶馆合伙人", style: "3D国漫", story: "两位成年合伙人一起盘活一家老茶馆，在经营难题里互相扶持，靠真诚与手艺赢得街坊信任。" },
   { name: "科幻修复", title: "星港维修员", style: "赛博", story: "成年机器人维修师在星港修好一台沉默多年的服务机器人，靠日志证据阻止一次误判，守护港区安全。" },
-  { name: "乡村治愈", title: "山村小诊所", style: "2D国风", story: "成年乡村医生回到山村开小诊所，用耐心与医术化解误会，陪村民一起把日子过好。" },
+  { name: "乡村治愈", title: "山村小诊所", style: "3D国漫", story: "成年乡村医生回到山村开小诊所，用耐心与医术化解误会，陪村民一起把日子过好。" },
 ];
 
 const STAGE_LABEL: Record<string, string> = {
@@ -317,13 +313,13 @@ function LazyAdvancedEditor({
       </div>
 
       <fieldset className="mt-4">
-        <legend className="text-sm font-semibold">画风（默认 3D国漫 · 风格化漫画基底）<ManualBadge show={has("style")} /></legend>
+        <legend className="text-sm font-semibold">画风（默认 3D国漫 · 立体建模基底，不要2D）<ManualBadge show={has("style")} /></legend>
         <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
-          基底铁律：2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张；半写实电影CG是最易崩的恐怖谷区间，写实只留远景/背影/剪影/空镜，全剧统一色温光影。
+          基底铁律：只做立体画风（3D国漫/风格化3D，体积光影、轮廓立体），不要2D/二维平面插画；脸型嘴型不夸张；半写实电影CG是最易崩的恐怖谷区间，写实只留远景/背影/剪影/空镜，全剧统一色温光影。
           {value.style === "写实真人感" ? "你选了写实真人感：人物近景仍会自动风格化处理防糊脸，写实只用于远景空镜。" : ""}
-          {value.style === "赛博" ? "赛博题材用风格化国漫承载霓虹，不走半写实暗黑CG。" : ""}
+          {value.style === "赛博" ? "赛博题材用3D国漫承载霓虹，不走半写实暗黑CG、不用平面二维。" : ""}
         </p>
-        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
           {STYLES.map((st) => (
             <button key={st.name} type="button" aria-label={L(`画风${st.name}`)}
               aria-pressed={value.style === st.name}
@@ -1627,7 +1623,7 @@ function DocsPanel({ runId, setNotice }: { runId: number; setNotice: (s: string)
    镜头分格模板与遮嘴借位 / 草图预览转高清 / 声线绑定与
    字幕气泡情绪字效。小白一键，自动调用优先。 */
 const SHOT_TEMPLATES = ["特写", "过肩", "对峙双人", "竖分格", "横分格", "遮嘴-背影", "遮嘴-侧脸", "遮嘴-遮挡物", "遮嘴-远景"] as const;
-const STYLE_CARD_NAMES = ["动态漫", "二次元", "水墨", "Q版", "日系", "国漫", "韩漫"];
+const STYLE_CARD_NAMES = ["国漫"]; /* 2D类画风卡（动态漫/二次元/水墨/Q版/日系/韩漫）已移除，不要2D */
 function emotionOf(line: string): { label: string; cls: string } {
   if (/[!！]{2,}|怒|吼|滚|住手/.test(line)) return { label: "怒吼", cls: "text-lg font-black tracking-wide" };
   if (/[?？]|什么|怎么|难道/.test(line)) return { label: "惊讶", cls: "text-base font-bold" };
@@ -1645,7 +1641,7 @@ function CreativeToolsPanel({
 }) {
   const [packId, setPackId] = useState(0);
   const [face, setFace] = useState({ faceShape: "", features: "", hair: "", color: "", signature: "" });
-  const [styleCard, setStyleCard] = useState("水墨");
+  const [styleCard, setStyleCard] = useState("国漫");
   const [shotId, setShotId] = useState(0);
   const [voiceId, setVoiceId] = useState("female");
   const [bubbleStyle, setBubbleStyle] = useState<"对话框" | "旁白框" | "底部字幕">("对话框");

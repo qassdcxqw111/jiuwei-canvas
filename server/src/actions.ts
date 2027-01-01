@@ -4657,11 +4657,45 @@ async function estimateBatchNode(
 type LazyRunRow = typeof schema.jjLazyRuns.$inferSelect;
 type LazyProviderRow = typeof schema.jjApiProviders.$inferSelect;
 
+/* 不要2D（2027-01-01 使用者拍板）：懒人画风只留立体画风，
+   2D国风/日系/韩漫/水墨等平面二维画风与动态漫/二次元/Q版等
+   2D类画风卡全部移除；存量托管的2D画风一律纠正为3D国漫，
+   AI决策返回2D也纠正不报错。技能正文/学习记录里的历史
+   「2D」字样不动，只去功能入口/选项/自动选择。 */
+const LAZY_STYLES = ["3D国漫", "写实真人感", "赛博"] as const;
+type LazyStyle = (typeof LAZY_STYLES)[number];
+const REMOVED_2D_CARDS = ["动态漫", "二次元", "水墨", "Q版", "日系", "韩漫"];
+const GUOMAN_ANCHOR =
+  "3D国漫，精细建模，暖色光影，东方五官，衣纹清晰，纹样细腻，轮廓立体，饱和色彩";
+function coerceLazyStyle(v: unknown): LazyStyle {
+  return (LAZY_STYLES as readonly string[]).includes(String(v ?? ""))
+    ? (v as LazyStyle)
+    : "3D国漫";
+}
+function sanitizeStyleText(text: string): string {
+  return text
+    .replaceAll("2D国风动态漫", "3D国漫")
+    .replaceAll("2D国风", "3D国漫")
+    .replaceAll("平面国风插画", "立体国漫")
+    .replaceAll("二维平面", "三维立体")
+    .replaceAll("2D", "3D")
+    .replaceAll("日系动画", "3D国漫动画")
+    .replaceAll("韩漫条漫", "3D国漫")
+    .replaceAll("水墨留白", "3D国漫");
+}
+function sanitizeStyleCardName(card: string): string {
+  return REMOVED_2D_CARDS.includes(card.trim()) ? "国漫" : card;
+}
+function sanitizeStyleAnchor(anchor: string): string {
+  const bad = [...REMOVED_2D_CARDS, "2D", "二维", "平面插画", "赛璐璐"];
+  return anchor && bad.some((k) => anchor.includes(k)) ? GUOMAN_ANCHOR : anchor;
+}
+
 const lazyConfigIn = z.object({
   story: z.string().trim().min(1).max(20000),
   title: z.string().trim().max(60).default(""),
   style: z
-    .enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"])
+    .enum(LAZY_STYLES)
     .default("3D国漫"),
   episodes: z.number().int().min(1).max(60).default(12),
   durationSec: z.number().int().min(30).max(300).default(120),
@@ -4768,21 +4802,80 @@ function lazyConfigOf(run: LazyRunRow): LazyConfig {
   if (!["中国大陆", "港澳台", "海外华人", "通用"].includes(String(raw["region"] ?? ""))) {
     raw["region"] = "中国大陆";
   }
+  /* 存量2D画风纠正为3D国漫（不要2D），不让整份配置被打回默认。 */
+  raw["style"] = coerceLazyStyle(raw["style"]);
   const parsed = lazyConfigIn.safeParse({
     story: run.story || "未命名故事",
     ...raw,
     projectId: run.projectId,
   });
-  return parsed.success
-    ? parsed.data
-    : lazyConfigIn.parse({ story: run.story || "未命名故事" });
+  return sanitizeLazyStyle(
+    parsed.success
+      ? parsed.data
+      : lazyConfigIn.parse({ story: run.story || "未命名故事" }),
+  );
 }
 
 /* 高级设置手动优先同步（2027-01-01）：顶层 config 字段（用户
    手动调整值）为准，写回 decisionJson 的同名字段防分叉；
    顶层剧名/画风卡/锚点为空时用决策里的 AI 值补齐（清空剧名
    = 恢复自动起名）。reasons/节奏表等决策其余字段原样保留。 */
-function syncLazyDecision(config: LazyConfig): LazyConfig {
+/* 不要2D纠正层：画风/画风卡/锚点/决策卡里的2D类一律改
+   3D国漫/国漫卡。读路径与保存路径都过这一层，存量与AI
+   返回值都拦得住；用户故事原文不改。 */
+function sanitizeLazyStyle(config: LazyConfig): LazyConfig {
+  const out = { ...config, style: coerceLazyStyle(config.style) };
+  out.styleCard = sanitizeStyleCardName(out.styleCard);
+  out.styleAnchor = sanitizeStyleAnchor(out.styleAnchor);
+  const decision = parseJsonObject(out.decisionJson);
+  if (Object.keys(decision).length === 0) return out;
+  if (typeof decision["style"] === "string") {
+    decision["style"] = coerceLazyStyle(decision["style"]);
+  }
+  for (const k of ["outline", "logline"]) {
+    if (typeof decision[k] === "string") {
+      decision[k] = sanitizeStyleText(decision[k] as string);
+    }
+  }
+  if (Array.isArray(decision["reasons"])) {
+    decision["reasons"] = (decision["reasons"] as unknown[]).map((r) => {
+      if (!r || typeof r !== "object") return r;
+      const row = { ...(r as Record<string, unknown>) };
+      if (typeof row["choice"] === "string") {
+        row["choice"] = REMOVED_2D_CARDS.includes(row["choice"]) ||
+            ["2D国风"].includes(row["choice"])
+          ? "3D国漫"
+          : sanitizeStyleText(row["choice"]);
+      }
+      if (typeof row["why"] === "string") row["why"] = sanitizeStyleText(row["why"]);
+      return row;
+    });
+  }
+  const styleLab = parseJsonObject(JSON.stringify(decision["styleLab"] ?? {}));
+  if (Object.keys(styleLab).length) {
+    if (typeof styleLab["card"] === "string") {
+      styleLab["card"] = sanitizeStyleCardName(styleLab["card"]);
+    }
+    if (typeof styleLab["anchor"] === "string") {
+      styleLab["anchor"] = sanitizeStyleAnchor(styleLab["anchor"]);
+    }
+    if (typeof styleLab["abCard"] === "string" &&
+        REMOVED_2D_CARDS.includes(styleLab["abCard"])) {
+      styleLab["abCard"] = "";
+      styleLab["abNeeded"] = false;
+      styleLab["abNote"] = "画风判断确定，跳过A/B对比不浪费额度";
+    }
+    if (typeof styleLab["why"] === "string") {
+      styleLab["why"] = sanitizeStyleText(styleLab["why"]);
+    }
+    decision["styleLab"] = styleLab;
+  }
+  out.decisionJson = JSON.stringify(decision).slice(0, 20000);
+  return out;
+}
+
+function syncLazyDecision(rawConfig: LazyConfig): LazyConfig {
+  const config = sanitizeLazyStyle(rawConfig);
   const decision = parseJsonObject(config.decisionJson);
   if (Object.keys(decision).length === 0) return config;
   const out = { ...config };
@@ -5511,7 +5604,7 @@ async function lazyTextStage(
       "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
       "资产要能跨集复用：角色写清面部、发型、五官、体型、服装、标志物、负面词和音色；场景写固定布局与光线；道具写形状材质与标志。",
       "分镜每镜写景别、运镜、动作、台词、旁白、时长、涉及资产名、出图提示词、视频提示词。视频提示词写清动作受力、镜头跟随和承接上一镜，不写隔空比划。",
-      "画风基底铁律：风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），禁止半写实电影CG、真人比例、强景深、恐怖谷糊脸；全剧统一色温与光源方向（同一套冷暖与主光），不逐镜跳橙蓝/粉青/紫白色温；写实感只许远景、背影、剪影、局部、空镜。",
+      "画风基底铁律：风格化3D国漫立体建模（体积光影、轮廓立体，不要2D/二维平面插画），禁止平面二维、半写实电影CG、真人比例、强景深、恐怖谷糊脸；出图/视频提示词一律写立体建模、避免平面二维；全剧统一色温与光源方向（同一套冷暖与主光），不逐镜跳橙蓝/粉青/紫白色温；写实感只许远景、背影、剪影、局部、空镜。",
       "资产语义锚定：每个资产描述必须让生成图一眼可识别——主体单一居中、轮廓完整、标志特征放大写清、纯色或简洁背景、无颗粒噪点无碎屑感；道具写清形状/材质/大小参照，禁止只写氛围词。",
       "参考上限：每镜涉及资产名最多 4 个——必要角色 1-2 个 + 场景 1 个 + 关键道具 1 个，多余人物用台词/画外音交代，不全量挂载防参考污染。",
       "分镜避坑：多人同框不用暗光近景侧脸（AI最弱区）；多人改中景/过肩/剪影，对话拆正反打+反应镜，敏感脸用侧脸/背影/遮挡/远景借位；近景只给单人且光线充足。",
@@ -5689,7 +5782,7 @@ async function lazyTextStage(
     const assetNode = await lazyUpsertNode(db, run, `asset-${asset.type}-${asset.name}`, {
       kind: "image",
       title: `资产·${asset.name}`,
-      prompt: `${config.style}风格化漫画基底（非半写实电影CG、非真人比例），${asset.description}。资产语义锚定：主体单一居中、轮廓完整、一眼可识别、标志特征清晰、简洁纯色背景、无颗粒噪点无碎屑。统一画风与色温光影，主体完整清晰，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}、半写实、恐怖谷、糊脸、融化五官。画面无文字、无字幕、无水印、无 logo。`,
+      prompt: `${config.style}立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG、非真人比例），${asset.description}。资产语义锚定：主体单一居中、轮廓完整、一眼可识别、标志特征清晰、简洁纯色背景、无颗粒噪点无碎屑。统一画风与色温光影，主体完整清晰，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}、平面二维、2D插画、半写实、恐怖谷、糊脸、融化五官。画面无文字、无字幕、无水印、无 logo。`,
       content: asset.description,
       x: baseX + 1520,
       y: epY + i * 250,
@@ -5768,7 +5861,7 @@ async function lazyTextStage(
       {
         kind: "image",
         title: `第${ep}集镜${shot.number}分镜图·${shot.scene.slice(0, 18)}`,
-        prompt: `${config.style === "写实真人感" ? "写实只用于远景/背影/剪影/局部/空镜，人物近景仍风格化处理（脸型嘴型不夸张、非恐怖谷糊脸）" : `${config.style}风格化漫画基底（非半写实电影CG、非真人比例、非强景深）`}，${shot.imagePrompt}。景别：${shot.shotSize}；运镜参考：${shot.camera}。全剧统一色温与光源方向，不逐镜跳色温。提示词强度 ${config.promptStrength}。避免：${config.negative}、半写实、恐怖谷、糊脸、多人脸融合。画面无文字、无字幕、无水印、无 logo。`,
+        prompt: `${config.style === "写实真人感" ? "写实只用于远景/背影/剪影/局部/空镜，人物近景仍风格化处理（脸型嘴型不夸张、非恐怖谷糊脸）" : `${config.style}立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG、非真人比例、非强景深）`}，${shot.imagePrompt}。景别：${shot.shotSize}；运镜参考：${shot.camera}。全剧统一色温与光源方向，不逐镜跳色温。提示词强度 ${config.promptStrength}。避免：${config.negative}、半写实、恐怖谷、糊脸、多人脸融合。画面无文字、无字幕、无水印、无 logo。`,
         content: `${shot.action}\n台词：${shot.dialogue}\n旁白：${shot.narration}`,
         x: baseX + 2280,
         y,
@@ -5805,7 +5898,7 @@ async function lazyTextStage(
       {
         kind: "video",
         title: `第${ep}集镜${shot.number}视频·${shot.scene.slice(0, 18)}`,
-        prompt: `${config.style}风格化漫画基底（非半写实电影CG），${shot.videoPrompt}。景别：${shot.shotSize}；运镜：${shot.camera}；时长约 ${shot.durationSec} 秒。承接上一镜结尾姿态与场景状态，统一色温光影。画面无文字、无字幕、无水印、无 logo。`,
+        prompt: `${config.style}立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG），${shot.videoPrompt}。景别：${shot.shotSize}；运镜：${shot.camera}；时长约 ${shot.durationSec} 秒。承接上一镜结尾姿态与场景状态，统一色温光影。画面无文字、无字幕、无水印、无 logo。`,
         content: shot.action,
         x: baseX + 2660,
         y,
@@ -5901,7 +5994,7 @@ async function lazyTextStage(
   });
   await lazyEnsureEdge(db, run.projectId, subtitleNode.id, finalNode.id);
 
-  const coverPrompt = `${config.style}漫剧封面，主角与核心冲突同框，画面有冲击力，竖版构图，标题留白区域干净。故事：${result.logline}。避免：${config.negative}。画面无文字、无字幕、无水印、无 logo。`;
+  const coverPrompt = `${config.style}立体建模漫剧封面（非平面二维插画），主角与核心冲突同框，画面有冲击力，竖版构图，标题留白区域干净。故事：${result.logline}。避免：${config.negative}。画面无文字、无字幕、无水印、无 logo。`;
   for (const cover of [
     { key: `cover-hongguo-ep${ep}`, title: `红果封面7比10·第${ep}集`, ratio: "7:10" },
     { key: `cover-douyin-ep${ep}`, title: `抖音封面2比3·第${ep}集`, ratio: "2:3" },
@@ -6033,7 +6126,7 @@ async function lazySpawnAgent(
     "开始前先调用 jjLazyGetRun(runId) 核对状态。若 status=paused/completed/waiting_publish_review，立即用 jjLazyAgentReport 如实报告并停止。若合规有红灯且 state.complianceOverride 不是 true，停下报告。",
     phase === "images"
       ? [
-          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动做参考瘦身（角色≤2+场景1+道具1）与多人暗光近景避坑改镜；再按资产图→分镜图→封面顺序生成，资产图全部 done 后才生成引用它的分镜图，失败/语义不清的资产先重做、不带着坏资产进分镜。画风基底风格化漫画，禁止半写实电影CG，统一色温光影。",
+          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动做参考瘦身（角色≤2+场景1+道具1）与多人暗光近景避坑改镜；再按资产图→分镜图→封面顺序生成，资产图全部 done 后才生成引用它的分镜图，失败/语义不清的资产先重做、不带着坏资产进分镜。画风基底3D国漫立体建模（不要2D/二维平面插画），禁止平面二维与半写实电影CG，统一色温光影。",
           "本阶段只生成图片：资产图（lazyRole=asset）、分镜图（shot-image）、封面（cover）。逐个调用 jjGenerateImage(nodeId, refImages=[])；外部参考图像素无法由 agent 内联时，靠连线文字清单与角色锁定包，不要谎称像素锁脸。每个节点生成后用 jjGetProject 或 jjLazyGetRun 确认 status；error 只重试该节点一次。",
           config.fullAuto
             ? "用户已打开「全自动到底」并授权跳过出图审核：全部图片 done 后仍调用 jjLazyAgentReport（status=waiting_image_review，stage=image_review，progress=55），服务端会自动审图并推进视频阶段，你不要自己生成视频。"
@@ -6359,32 +6452,29 @@ async function lazyAutoReviewImages(
 }
 
 
+/* 不要2D：2D类画风卡（动态漫/二次元/水墨/Q版/日系/韩漫）
+   已移除，自动调用与换皮只剩立体建模的国漫卡。 */
 const JJ_STYLE_CARDS = [
-  { name: "动态漫", keys: ["打斗", "爽文", "逆袭", "快节奏", "战斗"], decide: "分镜节奏与运镜", keep: "剪影清晰、关键帧可读", risk: "帧间漂移", anchor: "动态漫，粗线条，强对比光影，剪影清晰，速度线，饱和色彩，轮廓锐利，关键帧构图" },
-  { name: "二次元", keys: ["校园", "恋爱", "少女", "日常", "治愈"], decide: "线条粗细与上色层数", keep: "大眼比例、发色识别色", risk: "同质化", anchor: "二次元，细线条，柔和光影，大眼比例，清透色彩，发丝分组，瞳孔高光，干净轮廓" },
-  { name: "水墨", keys: ["武侠", "江湖", "古风", "山水", "侠客", "桥"], decide: "留白比例与墨色层次", keep: "笔触方向、宣纸质感", risk: "细节丢失、文字乱入", anchor: "水墨国风，飞白笔触，大面积留白，墨色层次，宣纸质感，淡彩点缀，轮廓写意，远山虚化" },
-  { name: "Q版", keys: ["搞笑", "萌", "可爱", "宠物", "儿童"], decide: "头身比2-3头身", keep: "圆润剪影、夸张表情", risk: "严肃剧情违和", anchor: "Q版画风，三头身比例，圆润轮廓，粗线条，明亮色彩，夸张表情，柔和光影，简化背景" },
-  { name: "日系", keys: ["青春", "奇幻", "魔法", "少年"], decide: "赛璐璐或厚涂", keep: "发丝分组、瞳孔高光", risk: "撞型、背景过细", anchor: "日系动画，赛璐璐上色，细线条，清透光影，发丝分组，瞳孔高光，修长比例，干净背景" },
-  { name: "国漫", keys: ["仙侠", "修仙", "历史", "宫廷", "东方", "夜市", "灯"], decide: "服饰纹样与建筑形制", keep: "东方五官、衣纹走向", risk: "元素堆砌", anchor: "3D国漫，精细建模，暖色光影，东方五官，衣纹清晰，纹样细腻，轮廓立体，饱和色彩" },
-  { name: "韩漫", keys: ["都市", "职场", "言情", "总裁", "现代"], decide: "肤色通透与唇色", keep: "修长比例、精致五官", risk: "人物同脸", anchor: "韩漫画风，修长比例，通透肤色，精致五官，细线条，柔和光影，唇色鲜明，干净轮廓" },
+  { name: "国漫", keys: ["仙侠", "修仙", "历史", "宫廷", "东方", "夜市", "灯", "武侠", "江湖", "都市", "打斗"], decide: "服饰纹样与建筑形制", keep: "东方五官、衣纹走向、轮廓立体", risk: "元素堆砌、平面化", anchor: GUOMAN_ANCHOR },
 ];
 function pickStyleCard(text: string, style: string) {
   const scored = JJ_STYLE_CARDS.map((c) => ({
     card: c,
     score: c.keys.filter((k) => text.includes(k)).length + (style.includes(c.name) || c.name.includes(style.replace("3D", "").replace("2D", "")) ? 2 : 0),
   })).sort((a, b) => b.score - a.score);
-  const top = scored[0]!, second = scored[1]!;
+  const top = scored[0]!;
+  const second = scored[1];
   const words = top.card.anchor.split(/[,，]/).filter(Boolean);
   return {
-    card: top.card.name, why: `题材关键词与画风「${style}」最匹配${top.score ? `（命中${top.score}项）` : "（默认国漫打底）"}`,
+    card: top.card.name, why: `题材关键词与画风「${coerceLazyStyle(style)}」最匹配${top.score ? `（命中${top.score}项）` : "（默认3D国漫打底）"}`,
     decide: top.card.decide, keep: top.card.keep, risk: top.card.risk,
     anchor: top.card.anchor, anchorWords: words.length,
     anchorValid: words.length >= 6 && words.length <= 10,
-    abNeeded: top.score - second.score <= 0 && top.score > 0,
-    abCard: second.card.name,
-    abNote: top.score - second.score <= 0 && top.score > 0
+    abNeeded: !!second && top.score - second.score <= 0 && top.score > 0,
+    abCard: second?.card.name ?? "",
+    abNote: second && top.score - second.score <= 0 && top.score > 0
       ? `与「${second.card.name}」接近，建议同场景A/B小样对比后选（不自动烧额度，点画风实验室做）`
-      : "画风判断确定，跳过A/B对比不浪费额度",
+      : "画风判断确定（只留立体画风，不要2D），跳过A/B对比不浪费额度",
   };
 }
 
@@ -7158,7 +7248,7 @@ const lazyActions = {
         title: z.string(),
         genre: z.string(),
         audience: z.string(),
-        style: z.enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"]),
+        style: z.enum(LAZY_STYLES),
         episodes: z.number(),
         durationSec: z.number(),
         aspect: z.enum(["9:16", "16:9", "1:1"]),
@@ -7227,13 +7317,15 @@ const lazyActions = {
         }
       }
       const decision = await ctx.inference.complete(
-        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/2D国风/日系/韩漫/写实真人感/水墨/赛博 里选；画风基底铁律：默认风格化漫画基底——2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张、稳定漫画感；禁止半写实电影CG/真人比例/强景深/材质写实（最易崩的恐怖谷区间），除非想法明确要求写实；赛博/都市题材也用风格化国漫或韩漫承载霓虹，不用半写实；写实只留远景、背影、剪影、局部与空镜；全剧统一色温与光源方向，不逐镜跳色温），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
+        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/写实真人感/赛博 里选，默认3D国漫；不要2D：禁止2D国风/日系/韩漫/水墨/二次元/动态漫等一切平面二维画风，想法里提到2D也改3D国漫并在reasons画风项说明；画风基底铁律：风格化3D国漫立体建模基底——体积光影、轮廓立体，脸型嘴型不夸张；禁止平面二维插画、半写实电影CG/真人比例/强景深/材质写实（最易崩的恐怖谷区间），除非想法明确要求写实；赛博/都市题材也用3D国漫承载霓虹，不用半写实、不用平面二维；写实只留远景、背影、剪影、局部与空镜；全剧统一色温与光源方向，不逐镜跳色温），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
         {
           schema: z.object({
             title: z.string().min(1).max(40),
             genre: z.string().min(1).max(60),
             audience: z.string().min(1).max(80),
-            style: z.enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"]),
+            /* 模型返回2D类画风不让整次思考失败：先收字符串，
+               回来统一纠正为3D国漫（不要2D）。 */
+            style: z.string().min(1).max(20),
             episodes: z.number().int().min(1).max(60),
             durationSec: z.number().int().min(30).max(300),
             aspect: z.enum(["9:16", "16:9", "1:1"]),
@@ -7266,6 +7358,17 @@ const lazyActions = {
           }),
         },
       ).catch(async (e: unknown) => { await markFailed(e); throw e; });
+      /* 不要2D纠正：模型返回2D类画风/理由/大纲字样一律改3D国漫。 */
+      decision.style = coerceLazyStyle(decision.style);
+      decision.outline = sanitizeStyleText(decision.outline);
+      decision.logline = sanitizeStyleText(decision.logline);
+      decision.reasons = decision.reasons.map((r) => ({
+        ...r,
+        choice: REMOVED_2D_CARDS.includes(r.choice) || r.choice === "2D国风"
+          ? "3D国漫"
+          : sanitizeStyleText(r.choice),
+        why: sanitizeStyleText(r.why),
+      }));
       const estimate = await lazyEstimate(db, lazyConfigIn.parse({
         story: args.idea,
         title: decision.title,
@@ -7275,7 +7378,8 @@ const lazyActions = {
         aspect: decision.aspect,
         skillIds: args.skillIds,
       })).catch(async (e: unknown) => { await markFailed(e); throw e; });
-      const { director, ...decisionOut } = decision;
+      const { director, ...decisionRest } = decision;
+      const decisionOut = { ...decisionRest, style: coerceLazyStyle(decision.style) };
       const styleLab = pickStyleCard(`${args.idea} ${decision.genre}`, decision.style);
       /* 决策先落草稿 run 再回前端：前端刷新/断线时大纲已在库里，
          详情「想法与大纲」可见；前端随后用手动优先的最终值再覆盖。 */
@@ -7360,7 +7464,7 @@ const lazyActions = {
       runId: z.number(),
       story: z.string().trim().min(1).max(20000).optional(),
       title: z.string().trim().max(60).optional(),
-      style: z.enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"]).optional(),
+      style: z.enum(LAZY_STYLES).optional(),
       episodes: z.number().int().min(1).max(60).optional(),
       durationSec: z.number().int().min(30).max(300).optional(),
       aspect: z.enum(["9:16", "16:9", "1:1"]).optional(),
@@ -7570,8 +7674,8 @@ const lazyActions = {
       });
       if (args.autoStyleLab && args.styleAnchor) {
         await db.insert(schema.jjStyleLabRecords).values({
-          kind: "repro", title: `懒人定版：${projectName}·${args.styleCard}`,
-          dataJson: JSON.stringify({ anchor: args.styleAnchor, card: args.styleCard, style: args.style, runId, note: "锚点句每镜同位置注入，跨集复用" }),
+          kind: "repro", title: `懒人定版：${projectName}·${config.styleCard}`,
+          dataJson: JSON.stringify({ anchor: config.styleAnchor, card: config.styleCard, style: config.style, runId, note: "锚点句每镜同位置注入，跨集复用" }),
           createdAt: new Date(), updatedAt: new Date(),
         });
       }
@@ -8096,7 +8200,7 @@ const lazyActions = {
         const node = await lazyUpsertNode(db, run, `face-${pack.id}-${v.key}`, {
           kind: "image",
           title: `三视图·${pack.name.split("·").pop() ?? pack.name}·${v.label}`,
-          prompt: `${config.style}，角色三视图锁定包${v.label}：${identity}。${v.desc}，纯色干净背景，同一角色同一服装，身份参考图（不是分镜首帧）。${config.styleAnchor}。画面无文字、无水印。`,
+          prompt: `${config.style}立体建模（非平面二维插画），角色三视图锁定包${v.label}：${identity}。${v.desc}，纯色干净背景，同一角色同一服装，身份参考图（不是分镜首帧）。${config.styleAnchor}。画面无文字、无水印。`,
           content: `身份参考：${identity}`,
           x: 400 + i * 360,
           y: -520,
@@ -8134,7 +8238,12 @@ const lazyActions = {
         .sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0));
       if (!shots.length) return { ok: false, nodeIds: [], message: "当前集还没有分镜图节点，先生成分镜再换皮。" };
       const card = JJ_STYLE_CARDS.find((c) => c.name === args.styleCard);
-      const anchor = args.anchor || card?.anchor || "";
+      if (!card) {
+        return { ok: false, nodeIds: [], message: "2D类画风卡已移除（不要2D）：换皮只能用「国漫」卡（3D国漫立体建模）。" };
+      }
+      const anchor = sanitizeStyleAnchor(args.anchor) === GUOMAN_ANCHOR && args.anchor
+        ? card.anchor
+        : args.anchor || card.anchor;
       const nodeIds: number[] = [];
       for (let i = 0; i < shots.length; i++) {
         const shot = shots[i] as NodeRow;
@@ -8406,7 +8515,7 @@ const lazyActions = {
       const node = await lazyUpsertNode(db, run, `crowd-ep${run.currentEpisode}-after${args.afterShot}`, {
         kind: "image",
         title: `群像反应镜·第${run.currentEpisode}集镜${args.afterShot}后`,
-        prompt: `${config.style}，${config.styleAnchor}。漫画分格群像反应镜：上格围观者震惊表情特写（瞪眼张嘴），中格三人交头议论，下格一人竖起大拇指；情绪字效：惊叹线放射、汗滴、议论气泡留白。成年围观者，表情夸张但不丑化。画面无可读文字、无水印。`,
+        prompt: `${config.style}立体建模（非平面二维插画），${config.styleAnchor}。分格群像反应镜：上格围观者震惊表情特写（瞪眼张嘴），中格三人交头议论，下格一人竖起大拇指；情绪字效：惊叹线放射、汗滴、议论气泡留白。成年围观者，表情夸张但不丑化。画面无可读文字、无水印。`,
         content: `镜${args.afterShot}关键事件后的群像反应：震惊/议论/认可三格`,
         x: 1200, y: -520,
         settings: lazyNodeSettings(run, "crowd-shot", { aspect: config.aspect, model: "外部模型", template: "竖分格" }),
@@ -8933,7 +9042,7 @@ const lazyActions = {
 
   jjCanvasRiskFix: defineAction({
     description:
-      "画布四层治理一键修复（任意项目，不限懒人模式）：单镜参考瘦身——资产连到分镜图/视频超过角色≤2+场景1+道具1（总量≤4）的多余连线删掉，资产本身不动；多人暗光近景提示词自动追加避坑改镜（中景过肩+正反打/反应镜/遮挡借位）；半写实电影CG提示词自动追加风格化漫画基底（写实只留远景/背影/剪影/空镜、统一色温）。失败/驳回/质检不合格资产只点名不删，生成时已自动跳过。返回逐条修复清单。",
+      "画布四层治理一键修复（任意项目，不限懒人模式）：单镜参考瘦身——资产连到分镜图/视频超过角色≤2+场景1+道具1（总量≤4）的多余连线删掉，资产本身不动；多人暗光近景提示词自动追加避坑改镜（中景过肩+正反打/反应镜/遮挡借位）；半写实电影CG提示词自动追加3D国漫立体建模基底（不要2D，写实只留远景/背影/剪影/空镜、统一色温）。失败/驳回/质检不合格资产只点名不删，生成时已自动跳过。返回逐条修复清单。",
     request: z.object({ projectId: z.number() }),
     response: z.object({ ok: z.boolean(), message: z.string(), fixed: z.array(z.string()) }),
     async handler(ctx, args) {
@@ -8993,8 +9102,8 @@ const lazyActions = {
           notes.push("多人暗光近景改中景过肩+正反打");
         }
         if (semiReal && !prompt.includes("【画风基底】") && !prompt.includes("风格化漫画基底")) {
-          prompt += "【画风基底】风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），脸型嘴型不夸张、稳定漫画感，禁止半写实电影CG/真人比例/强景深恐怖谷；全剧统一色温与光源方向不逐镜跳色温；写实感只留远景、背影、剪影、局部与空镜。";
-          notes.push("半写实改风格化漫画基底");
+          prompt += "【画风基底】风格化3D国漫立体建模（体积光影、轮廓立体，不要2D/二维平面插画），脸型嘴型不夸张，禁止平面二维、半写实电影CG/真人比例/强景深恐怖谷；全剧统一色温与光源方向不逐镜跳色温；写实感只留远景、背影、剪影、局部与空镜。";
+          notes.push("半写实改3D国漫立体建模基底");
         }
         if (notes.length) {
           await db.update(schema.jjNodes).set({
@@ -9046,7 +9155,7 @@ const lazyActions = {
       const items = args.images.filter((i) => byId.has(i.nodeId) && (i.mimeType === "image/jpeg" || i.mimeType === "image/png"));
       if (items.length === 0) throw new Error("没有可质检的图片（需已生成且为 jpeg/png，webp 请在页面端转码后重试）");
       const scored = await ctx.inference.complete(
-        `你是漫剧自动质检兼资产语义体检。依次看这 ${items.length} 张图（顺序与编号对应），逐张打分 0-100：consistency 一致性（角色脸、服装、场景是否漂移，参照画风锚点「${config.styleAnchor || config.style}」）、compliance 合规（违规、擦边、文字水印）、quality 质量（崩坏、畸形手指、低清模糊、多人脸融合）、semantic 语义识别（画面主体是否一眼可识别为标题所指的角色/场景/道具，轮廓是否完整清晰；像灰沙石粒、红黑碎屑、发光糊盒这类认不出主体的给低分）、lighting 光影色温（是否风格化漫画基底而非半写实电影CG恐怖谷，色温光源是否统一、不逐镜跳橙蓝/粉青/紫白）。deductions 写具体扣分项，fix 给一句修复建议（自动重做/改提示词/换参考图三选一并说明）。编号与标题：\n${items.map((i, idx) => `${idx + 1}. nodeId=${i.nodeId}「${byId.get(i.nodeId)?.title ?? ""}」提示词：${(byId.get(i.nodeId)?.prompt ?? "").slice(0, 160)}`).join("\n")}`,
+        `你是漫剧自动质检兼资产语义体检。依次看这 ${items.length} 张图（顺序与编号对应），逐张打分 0-100：consistency 一致性（角色脸、服装、场景是否漂移，参照画风锚点「${config.styleAnchor || config.style}」）、compliance 合规（违规、擦边、文字水印）、quality 质量（崩坏、畸形手指、低清模糊、多人脸融合）、semantic 语义识别（画面主体是否一眼可识别为标题所指的角色/场景/道具，轮廓是否完整清晰；像灰沙石粒、红黑碎屑、发光糊盒这类认不出主体的给低分）、lighting 光影色温（是否3D国漫立体建模基底而非平面二维插画或半写实电影CG恐怖谷，色温光源是否统一、不逐镜跳橙蓝/粉青/紫白）。deductions 写具体扣分项，fix 给一句修复建议（自动重做/改提示词/换参考图三选一并说明）。编号与标题：\n${items.map((i, idx) => `${idx + 1}. nodeId=${i.nodeId}「${byId.get(i.nodeId)?.title ?? ""}」提示词：${(byId.get(i.nodeId)?.prompt ?? "").slice(0, 160)}`).join("\n")}`,
         {
           schema: z.object({
             results: z.array(z.object({
@@ -13188,7 +13297,7 @@ const jinjieActions = {
           `【第一步：报进度 + 新建项目】先调用本空间的 jjUpdateChatProgress 动作（messageId=${pending.id}），写一句「已经开始全自动制作：先新建项目、写完整剧本，再逐段生成…」。然后调用 jjCreateProject 新建一个九尾项目，专门放这次的全部节点和视频：项目名按题材起一个贴切的名字（不要加日期后缀，不要问用户）。之后所有动作都用这个新项目的 id，用户正在看的其他项目一点不动。`,
           `【剧本先行：先写完整剧本，再按段拆开做】进了新项目先写剧本：按总时长 ${totalSec} 秒写一份完整剧本——完整故事线、每个出场人物、全部台词、镜头顺序，内容量够演满 ${totalSec} 秒；剧本先落成一个节点留在新项目画布上：jjCreateNode(projectId=新项目, kind="text")，再 jjUpdateNode 写入标题「{按题材取的片名}完整剧本」，prompt 和 content 都写剧本全文。它是全片的主文本，后面所有分段剧本都从它拆。写完剧本再拆段：按剧本顺序拆成 ${segments} 段（每段约 10 秒能演完的内容），同时定下全片统一设定并逐字写死：每个出场人物的外貌、发型、服装，固定场景的样貌，全片画面风格与色调（统一设定须与剧本一致）。后面每一段的剧情、出图提示词和视频提示词都从这份完整剧本里来——每段剧情是剧本对应段落的展开，不许另编一套、不许和剧本对不上。每一段的出图提示词和视频提示词都原样复用统一设定描述、一字不改。`,
           `【节点命名规矩：每个节点都按自己的内容取名】这条流水线建的每一个节点，标题都不许用默认名、不许用「剧情 / 参考图 / 视频提示词」这类通用词糊弄：一律写成「第N段·{短名}」，短名从这个节点自己的内容里提炼（剧情节点按本段剧情、图片节点按画面内容、视频提示词节点和视频节点按本段内容），一眼能看出这个节点装的是什么，例如「第2段·雨夜站台等车」「第2段·湿发少女近景」。同一段的几个节点各按各自内容取、名字彼此不同；第几段的前缀保留（用户靠它认顺序）。后面步骤里凡说「标题写第N段·…」都按这条规矩执行；@ 引用时必须写被引用节点的完整真实标题，不许写记错或简化的名字。`,
-          `【@ 引用规矩：提示词里必须 @ 节点】写任何出图提示词、视频提示词、分镜提示词时，都要用 @ + 节点的完整真实标题，把本镜真正需要的参考节点引上——必要角色1-2个+场景1个+关键道具1个（总量≤4），禁止资产全量 @/全量连线（参考污染：多参考权重打架、脸和风格被拉扯，画布变蜘蛛网）；多余人物用台词/画外音交代。失败或语义不清（认不出主体）的资产不 @ 不连，先重做过体检。模型只看提示词正文和 @ 引用，才知道每个参考是谁；@ 和连线配套：凡 @ 了的节点，都要用 jjCreateEdge 把它连到正在写的这个节点上（参考清单靠连线决定）。画风基底默认风格化漫画、统一色温，禁止半写实电影CG；多人暗光近景拆正反打/改中景过肩。同一人物、场景、道具在后面的段落再次出现时，不许凭文字重新生成一张新的：出图提示词里 @ 它第一次建好的资产图节点、连线连过来作参考出图，保持长相和样貌一致。`,
+          `【@ 引用规矩：提示词里必须 @ 节点】写任何出图提示词、视频提示词、分镜提示词时，都要用 @ + 节点的完整真实标题，把本镜真正需要的参考节点引上——必要角色1-2个+场景1个+关键道具1个（总量≤4），禁止资产全量 @/全量连线（参考污染：多参考权重打架、脸和风格被拉扯，画布变蜘蛛网）；多余人物用台词/画外音交代。失败或语义不清（认不出主体）的资产不 @ 不连，先重做过体检。模型只看提示词正文和 @ 引用，才知道每个参考是谁；@ 和连线配套：凡 @ 了的节点，都要用 jjCreateEdge 把它连到正在写的这个节点上（参考清单靠连线决定）。画风基底默认3D国漫立体建模（不要2D/二维平面插画）、统一色温，禁止平面二维与半写实电影CG；多人暗光近景拆正反打/改中景过肩。同一人物、场景、道具在后面的段落再次出现时，不许凭文字重新生成一张新的：出图提示词里 @ 它第一次建好的资产图节点、连线连过来作参考出图，保持长相和样貌一致。`,
           `【全片铁律：禁字幕、禁文字】本片所有视频一律不加字幕、不加任何文字：每段的出图提示词和视频提示词里都要明确写上「画面纯净，无任何文字、字幕、标题、标语、水印或 logo」，视频提示词还要写明「无字幕、无字幕轨」。台词只靠表演传达，绝不烧字幕、不生成字幕轨；接续检查时发现画面里乱入文字，按漂移处理、重做该段。`,
           `【九尾通道的真实边界——不许谎称】九尾没有尾帧续接通道：参考只能以文字清单的形式传入生成（节点连线决定清单内容），拿不到上一段的真实尾帧作锚点。接续靠统一设定逐字复用 + 每段提示词写明承接上一段结尾画面（人物姿态、站位、场景状态）来锁，不许对用户谎称有尾帧锚定或 100% 保证接得上。配音已接通（外部模型「配音」通道，jjGenerateAudio）：有台词的段落，每段建一个音频节点、把该段台词写进节点 prompt，再调 jjGenerateAudio 生成真配音，音频节点连到对应段的视频节点上作参考；配音通道没配置好（jjGenerateAudio 会把缺什么写回节点）或某段生成失败时，不许假装有配音——台词照常写进各段剧情与提示词，最终回复里如实说明哪几段没配上、原因是什么。`,
           `【音色锚定】配音由 jjGenerateAudio 真生成（外部配音通道），音色锚定双轨并行：①提示词层面——第 1 段的视频提示词里给每个出声角色写明的音色描述（年龄感、声线、语气特点）就是全片锚点，把「角色 → 音色描述」写进统一设定存档；第 2 段起，同一角色在每段视频提示词里的音色描述必须与第 1 段逐字一致，不许换说法、不许漂移，为的是保持声音一致。新角色在首次出场那一段定下音色描述、补进表里，之后同样锚定。②配音生成层面——同一角色每段调 jjGenerateAudio 时用同一个音色：音频节点设置里的 voice（voice_id）全程一致，角色第一次配音用哪个音色就把「角色 → voice_id」补进统一设定存档，后面每段照抄；模型没有可选 voice_id（如按音色描述生成的）就把音色描述原样写进每段音频节点的 prompt 开头。最终回复里写明每个角色锚定的音色描述与实际用的音色。连线层面同样这样走：哪一段有现成的人物音色音频节点（用户上传或已有的），就把它单独连到下一段的视频节点上做参考音色（jjCreateEdge），下一段 prompt 里用 @ + 这个音频节点的完整真实标题引作参考音色，后面每段都这样往后传；某段配音生成失败或通道未配置时，那一段就以提示词里的音色描述锚定为准并如实标注未配音，不许假装有音频参考。九尾没有主体节点，九尾只走上面这条（有音色音频节点就往下传，没有就靠提示词里的音色描述锚定）。`,
@@ -13317,7 +13426,7 @@ const jinjieActions = {
       /* 系统提示两条应用内回复路径共用（画布 Muse 与外部模型），
          保证选哪个模型，技能注入与选项单规矩都一致。 */
       const chatSystem =
-        "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。【四层治理·自主调动】涉及画风/资产/分镜/生成时不用等用户逐个点功能，默认自动按这套走并在回复里明示调动了什么：①画风基底默认风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张），禁止半写实电影CG/真人比例/强景深恐怖谷，写实只留远景背影剪影局部空镜，全剧统一色温光源不逐镜跳色温；②资产先过语义体检（主体一眼可识别、轮廓完整、无颗粒碎屑），不合格不连下游；③每镜参考上限角色1-2+场景1+道具1，禁止资产全量连线造成参考污染；④多人暗光近景自动拆正反打/反应镜或改中景过肩剪影遮挡，先草图低清预演再高清，体检红点清零再生成视频；⑤画布默认分镜泳道+连线只显当前镜链路。用户明确要求写实/全量连线时尊重用户，但提醒风险。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
+        "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。【四层治理·自主调动】涉及画风/资产/分镜/生成时不用等用户逐个点功能，默认自动按这套走并在回复里明示调动了什么：①画风基底默认风格化3D国漫立体建模（体积光影、轮廓立体，脸型嘴型不夸张，不要2D/二维平面插画，2D国风/日系/韩漫/水墨/二次元/动态漫一律改3D国漫），禁止平面二维、半写实电影CG/真人比例/强景深恐怖谷，写实只留远景背影剪影局部空镜，全剧统一色温光源不逐镜跳色温；②资产先过语义体检（主体一眼可识别、轮廓完整、无颗粒碎屑），不合格不连下游；③每镜参考上限角色1-2+场景1+道具1，禁止资产全量连线造成参考污染；④多人暗光近景自动拆正反打/反应镜或改中景过肩剪影遮挡，先草图低清预演再高清，体检红点清零再生成视频；⑤画布默认分镜泳道+连线只显当前镜链路。用户明确要求写实/全量连线时尊重用户，但提醒风险。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
         (skillBlockForPrompt ? `\n\n${skillBlockForPrompt}` : "") +
         (searchBlock ? `\n\n${searchBlock}` : "") +
         (upgradeDraft

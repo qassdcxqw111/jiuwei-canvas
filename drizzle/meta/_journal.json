@@ -267,6 +267,13 @@
       "when": 1798778491070,
       "tag": "0038_provider_keyless_fallback",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1798785963224,
+      "tag": "0039_remove_2d_styles_migrate_lazy_runs_to_3d_guoman",
+      "breakpoints": true
     }
   ]
 }

@@ -11,14 +11,10 @@ const btnP = "rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2.5 text-sm fon
 const card = "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4";
 const input = "w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm";
 
+/* 2D类画风卡（动态漫/二次元/水墨/Q版/日系/韩漫）已移除，不要2D；
+   只留立体建模的国漫卡，历史实验室记录不删。 */
 const STYLE_CARDS = [
-  { name: "动态漫", decide: "先定分镜节奏与运镜方式", keep: "剪影清晰、关键帧动作可读", risk: "帧间漂移、动作糊成一团", fit: "快节奏爽文、打斗" },
-  { name: "二次元", decide: "先定线条粗细与上色层数", keep: "大眼比例、发色识别色", risk: "同质化、背景与人物脱节", fit: "校园、恋爱、轻喜剧" },
-  { name: "水墨", decide: "先定留白比例与墨色层次", keep: "笔触方向、宣纸质感", risk: "细节丢失、文字乱入", fit: "武侠、古风、意境向" },
-  { name: "Q版", decide: "先定头身比（2-3头身）", keep: "圆润剪影、夸张表情", risk: "严肃剧情违和、比例漂移", fit: "搞笑、日常、治愈" },
-  { name: "日系", decide: "先定光影风格（赛璐璐/厚涂）", keep: "发丝分组、瞳孔高光", risk: "版权脸撞型、背景过细", fit: "青春、奇幻" },
-  { name: "国漫", decide: "先定服饰纹样与建筑形制", keep: "东方五官、衣纹走向", risk: "元素堆砌、时代混搭", fit: "仙侠、历史、江湖" },
-  { name: "韩漫", decide: "先定肤色通透感与唇色", keep: "修长比例、精致五官", risk: "人物同脸、过度磨皮", fit: "都市、职场、言情" },
+  { name: "国漫", decide: "先定服饰纹样与建筑形制", keep: "东方五官、衣纹走向、轮廓立体", risk: "元素堆砌、时代混搭、平面化", fit: "仙侠、历史、江湖、都市" },
 ];
 const CHECKS = ["剪影一致", "识别色一致", "比例一致", "服装结构一致", "关键物品可见"];
 const RIGHTS = ["原站授权已核", "模型条款已核（商用）", "素材/字体/音乐授权已核", "未声明许可证模板已改写", "肖像/品牌风险已核"];
@@ -63,7 +59,7 @@ export function StyleLab({ onBack }: { onBack: () => void }) {
         {notice ? <p role="status" className="mt-4 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm">{notice}</p> : null}
 
         <section aria-label="画风卡库" className={`${card} mt-6`}>
-          <h2 className="text-lg font-bold">1. 画风卡库</h2>
+          <h2 className="text-lg font-bold">1. 画风卡库（只留立体画风，不要2D）</h2>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {STYLE_CARDS.map((c) => (
               <article key={c.name} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-3 text-sm leading-6">
