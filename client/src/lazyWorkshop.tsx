@@ -177,6 +177,345 @@ const inputCls =
 const cardCls =
   "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4";
 
+/* ===== 高级设置手动调整（2027-01-01）=====
+   手动值优先于 AI 决策：表单记录「已手动」字段，一句话生成
+   时 AI 只补未手动字段；决策卡可编辑；已有托管可在详情里
+   改全部高级字段并落库，后续阶段生效、已完成不重跑。 */
+const REGIONS = ["中国大陆", "港澳台", "海外华人", "通用"] as const;
+type Region = (typeof REGIONS)[number];
+type ChannelMode = "free-first" | "builtin" | "external";
+type Aspect = "9:16" | "16:9" | "1:1";
+
+interface AdvValue {
+  title: string;
+  episodesText: string;
+  durationText: string;
+  region: Region;
+  style: StyleName;
+  aspect: Aspect;
+  channelMode: ChannelMode;
+  musicMood: string;
+  voiceId: string;
+  negative: string;
+  promptStrength: number;
+  hd: boolean;
+  fullAuto: boolean;
+  autoStyleLab: boolean;
+  qcText: string;
+  skillIds: number[];
+  styleCard: string;
+  styleAnchor: string;
+}
+const ADV_DEFAULTS: AdvValue = {
+  title: "", episodesText: "12", durationText: "120", region: "中国大陆",
+  style: "3D国漫", aspect: "9:16", channelMode: "free-first",
+  musicMood: "古风", voiceId: "female",
+  negative: "文字、水印、logo、畸形手指、脸部漂移",
+  promptStrength: 70, hd: true, fullAuto: false, autoStyleLab: true,
+  qcText: "70", skillIds: [], styleCard: "", styleAnchor: "",
+};
+interface DecisionValue {
+  title: string; genre: string; audience: string; style: StyleName;
+  episodes: number; durationSec: number; aspect: Aspect;
+  protagonist: string; conflict: string; logline: string; outline: string;
+  assumptions: string[];
+  reasons: { item: string; choice: string; why: string }[];
+  usedSkills: { id: number; name: string; why: string }[];
+  sources: { title: string; url: string }[];
+  sourceNote: string;
+  estimateSummary: string;
+  styleLab: { card: string; why: string; decide: string; keep: string; risk: string; anchor: string; anchorWords: number; anchorValid: boolean; abNeeded: boolean; abCard: string; abNote: string };
+  optimize: { original: string; optimized: string; changes: string[] } | null;
+  director: { pace: string; rhythm: { episode: number; hook: string; beats: string[]; reversal: string; cliffhanger: string }[]; shotLanguage: { scene: string; shotSize: string; camera: string; reason: string }[] };
+}
+function parseIntIn(text: string, min: number, max: number): number | null {
+  const t = text.trim();
+  if (!/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return n >= min && n <= max ? n : null;
+}
+function advErrors(v: AdvValue): Record<string, string> {
+  const e: Record<string, string> = {};
+  if (v.title.trim().length > 60) e["title"] = "剧名最多 60 字，请删短一点。";
+  if (parseIntIn(v.episodesText, 1, 60) == null) e["episodes"] = "集数要填 1–60 的整数。";
+  if (parseIntIn(v.durationText, 30, 300) == null) e["duration"] = "单集时长要填 30–300 的整数秒。";
+  if (parseIntIn(v.qcText, 0, 100) == null) e["qc"] = "质检阈值要填 0–100 的整数。";
+  if (v.negative.length > 500) e["negative"] = "负面词最多 500 字。";
+  if (v.styleCard.length > 40) e["styleCard"] = "画风卡名最多 40 字。";
+  if (v.styleAnchor.length > 500) e["styleAnchor"] = "锚点句最多 500 字。";
+  return e;
+}
+function ManualBadge({ show }: { show: boolean }) {
+  return show ? (
+    <span className="ml-1.5 rounded-full border border-[var(--accent)] px-1.5 py-px text-[11px] font-semibold text-[var(--accent)]">已手动</span>
+  ) : null;
+}
+function FieldError({ text }: { text?: string }) {
+  return text ? <span role="alert" className="mt-1 block text-xs text-red-300">{text}</span> : null;
+}
+
+/* 高级字段编辑器：新建表单与已有托管面板共用同一套字段。
+   labelPrefix 区分 aria 名（已有托管加前缀防重名）。 */
+function LazyAdvancedEditor({
+  value, onPatch, manual, errors, skills, labelPrefix, showToggles,
+}: {
+  value: AdvValue;
+  onPatch: (patch: Partial<AdvValue>, field: string) => void;
+  manual: string[];
+  errors: Record<string, string>;
+  skills: { id: number; name: string; enabled: boolean }[];
+  labelPrefix: string;
+  showToggles: boolean;
+}) {
+  const L = (n: string) => `${labelPrefix}${n}`;
+  const has = (f: string) => manual.includes(f);
+  return (
+    <div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <label className="text-sm">
+          剧名（可不填，自动起名）<ManualBadge show={has("title")} />
+          <input aria-label={L("剧名可不填")} {...FIELDS.jjLazyCreateRun.title} value={value.title}
+            onChange={(e) => onPatch({ title: e.target.value }, "title")}
+            className={`${inputCls} mt-1`} />
+          <FieldError text={errors["title"]} />
+        </label>
+        <label className="text-sm">
+          集数（默认 12）<ManualBadge show={has("episodes")} />
+          <input aria-label={L("集数")} inputMode="numeric" value={value.episodesText}
+            onChange={(e) => onPatch({ episodesText: e.target.value }, "episodes")}
+            className={`${inputCls} mt-1`} />
+          <FieldError text={errors["episodes"]} />
+        </label>
+        <label className="text-sm">
+          单集时长秒（默认 120）<ManualBadge show={has("duration")} />
+          <input aria-label={L("单集时长秒")} inputMode="numeric" value={value.durationText}
+            onChange={(e) => onPatch({ durationText: e.target.value }, "duration")}
+            className={`${inputCls} mt-1`} />
+          <FieldError text={errors["duration"]} />
+        </label>
+        <label className="text-sm">
+          剧集地区<ManualBadge show={has("region")} />
+          <select aria-label={L("剧集地区")} value={value.region}
+            onChange={(e) => onPatch({ region: e.target.value as Region }, "region")}
+            className={`${inputCls} mt-1`}>
+            {REGIONS.map((r) => <option key={r}>{r}</option>)}
+          </select>
+        </label>
+      </div>
+
+      <fieldset className="mt-4">
+        <legend className="text-sm font-semibold">画风（默认 3D国漫 · 风格化漫画基底）<ManualBadge show={has("style")} /></legend>
+        <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+          基底铁律：2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张；半写实电影CG是最易崩的恐怖谷区间，写实只留远景/背影/剪影/空镜，全剧统一色温光影。
+          {value.style === "写实真人感" ? "你选了写实真人感：人物近景仍会自动风格化处理防糊脸，写实只用于远景空镜。" : ""}
+          {value.style === "赛博" ? "赛博题材用风格化国漫承载霓虹，不走半写实暗黑CG。" : ""}
+        </p>
+        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+          {STYLES.map((st) => (
+            <button key={st.name} type="button" aria-label={L(`画风${st.name}`)}
+              aria-pressed={value.style === st.name}
+              onClick={() => onPatch({ style: st.name }, "style")}
+              className={`overflow-hidden rounded-[var(--radius)] border text-left ${value.style === st.name ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
+              <span className="block h-10" style={{ background: st.swatch }} />
+              <span className="block bg-[var(--surface)] px-2 py-1.5">
+                <span className="block text-sm font-semibold">{st.name}</span>
+                <span className="block text-xs text-[var(--dim)]">{st.desc}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </fieldset>
+
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <fieldset>
+          <legend className="text-sm font-semibold">画幅（默认竖屏）<ManualBadge show={has("aspect")} /></legend>
+          <div className="mt-1 flex gap-2">
+            {(["9:16", "16:9", "1:1"] as const).map((a) => (
+              <button key={a} type="button" aria-label={L(`画幅${a}`)}
+                aria-pressed={value.aspect === a}
+                className={value.aspect === a ? btnPrimary : btn}
+                onClick={() => onPatch({ aspect: a }, "aspect")}>{a}</button>
+            ))}
+          </div>
+        </fieldset>
+        <label className="text-sm">
+          通道模式<ManualBadge show={has("channelMode")} />
+          <select aria-label={L("通道模式")} value={value.channelMode}
+            onChange={(e) => onPatch({ channelMode: e.target.value as ChannelMode }, "channelMode")}
+            className={`${inputCls} mt-1`}>
+            <option value="free-first">免费优先（推荐）</option>
+            <option value="builtin">Muse 内置额度</option>
+            <option value="external">外部模型优先</option>
+          </select>
+        </label>
+        <label className="text-sm">
+          音乐心情<ManualBadge show={has("musicMood")} />
+          <select aria-label={L("音乐心情")} value={value.musicMood}
+            onChange={(e) => onPatch({ musicMood: e.target.value }, "musicMood")}
+            className={`${inputCls} mt-1`}>
+            {["古风", "治愈", "热血", "悬疑", "都市", "乡村"].map((m) => <option key={m}>{m}</option>)}
+          </select>
+        </label>
+        <label className="text-sm">
+          默认音色<ManualBadge show={has("voiceId")} />
+          <select aria-label={L("默认音色")} value={value.voiceId}
+            onChange={(e) => onPatch({ voiceId: e.target.value }, "voiceId")}
+            className={`${inputCls} mt-1`}>
+            <option value="female">女声</option>
+            <option value="male">男声</option>
+            <option value="female-low">女声低沉</option>
+            <option value="male-low">男声低沉</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <label className="text-sm">
+          负面词<ManualBadge show={has("negative")} />
+          <input aria-label={L("负面词")} {...FIELDS.jjLazyCreateRun.negative} value={value.negative}
+            onChange={(e) => onPatch({ negative: e.target.value }, "negative")}
+            className={`${inputCls} mt-1`} />
+          <FieldError text={errors["negative"]} />
+        </label>
+        <label className="text-sm">
+          提示词强度 {value.promptStrength}<ManualBadge show={has("promptStrength")} />
+          <input aria-label={L("提示词强度")} type="range" min={0} max={100}
+            value={value.promptStrength}
+            onChange={(e) => onPatch({ promptStrength: Number(e.target.value) }, "promptStrength")}
+            className="mt-2 w-full" />
+        </label>
+        <label className="flex items-center gap-2 pt-6 text-sm">
+          <input type="checkbox" aria-label={L("高清生成")} checked={value.hd}
+            onChange={(e) => onPatch({ hd: e.target.checked }, "hd")} />
+          高清生成<ManualBadge show={has("hd")} />
+        </label>
+      </div>
+
+      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label className="text-sm">
+          画风卡<ManualBadge show={has("styleCard")} />
+          <input aria-label={L("画风卡")} {...FIELDS.jjLazyCreateRun.styleCard} value={value.styleCard}
+            placeholder="思考后自动填，也可手填"
+            onChange={(e) => onPatch({ styleCard: e.target.value }, "styleCard")}
+            className={`${inputCls} mt-1`} />
+          <FieldError text={errors["styleCard"]} />
+        </label>
+        <label className="text-sm">
+          画风锚点句<ManualBadge show={has("styleAnchor")} />
+          <input aria-label={L("画风锚点句")} {...FIELDS.jjLazyCreateRun.styleAnchor} value={value.styleAnchor}
+            placeholder="每镜同位置注入的风格词"
+            onChange={(e) => onPatch({ styleAnchor: e.target.value }, "styleAnchor")}
+            className={`${inputCls} mt-1`} />
+          <FieldError text={errors["styleAnchor"]} />
+        </label>
+      </div>
+
+      {showToggles ? (
+        <div className="mt-3 space-y-2 text-sm leading-6">
+          <label className="flex items-start gap-2">
+            <input type="checkbox" aria-label={L("全自动到底")} checked={value.fullAuto}
+              onChange={(e) => onPatch({ fullAuto: e.target.checked }, "fullAuto")} className="mt-1 h-5 w-5" />
+            <span>全自动到底（默认关，保留出图审核关；打开即授权跳过出图审核，绝不自动发布）</span>
+          </label>
+          <label className="flex items-start gap-2">
+            <input type="checkbox" aria-label={L("自动调用画风实验室")} checked={value.autoStyleLab}
+              onChange={(e) => onPatch({ autoStyleLab: e.target.checked }, "autoStyleLab")} className="mt-1 h-5 w-5" />
+            <span>自动调用画风实验室（默认开）</span>
+          </label>
+          <label className="flex flex-wrap items-center gap-2">
+            自动质检阈值（0–100）
+            <input aria-label={L("自动质检阈值")} inputMode="numeric" value={value.qcText}
+              onChange={(e) => onPatch({ qcText: e.target.value }, "qc")}
+              className="w-20 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1" />
+            <FieldError text={errors["qc"]} />
+          </label>
+        </div>
+      ) : null}
+
+      <fieldset className="mt-4">
+        <legend className="text-sm font-semibold">本轮技能（只列启用中）<ManualBadge show={has("skillIds")} /></legend>
+        <div className="mt-1 flex max-h-28 flex-wrap gap-2 overflow-y-auto">
+          {skills.filter((sk) => sk.enabled).map((sk) => (
+            <label key={sk.id} className="flex items-center gap-1.5 rounded-full border border-[var(--border)] px-2.5 py-1 text-xs">
+              <input type="checkbox" aria-label={L(`技能${sk.name}`)}
+                checked={value.skillIds.includes(sk.id)}
+                onChange={(e) => onPatch(
+                  { skillIds: e.target.checked ? [...value.skillIds, sk.id] : value.skillIds.filter((id) => id !== sk.id) },
+                  "skillIds",
+                )} />
+              {sk.name}
+            </label>
+          ))}
+          {skills.length === 0 ? <span className="text-xs text-[var(--dim)]">技能加载中…</span> : null}
+        </div>
+      </fieldset>
+    </div>
+  );
+}
+
+/* 决策卡可编辑字段：题材/受众/主角/冲突/梗概/大纲/假设/
+   导演口径。reasons 与节奏表只读保留，保存不丢失。 */
+function LazyDecisionEditor({
+  value, onPatch, labelPrefix,
+}: {
+  value: DecisionValue;
+  onPatch: (patch: Partial<DecisionValue>) => void;
+  labelPrefix: string;
+}) {
+  const L = (n: string) => `${labelPrefix}${n}`;
+  const fieldLimits = {
+    genre: FIELDS.jjLazyUpdateRunConfig.genre,
+    audience: FIELDS.jjLazyUpdateRunConfig.audience,
+    protagonist: FIELDS.jjLazyUpdateRunConfig.protagonist,
+    conflict: FIELDS.jjLazyUpdateRunConfig.conflict,
+    logline: FIELDS.jjLazyUpdateRunConfig.logline,
+  };
+  const text = (
+    label: string, key: "genre" | "audience" | "protagonist" | "conflict" | "logline",
+  ) => (
+    <label className="text-sm">
+      {label}
+      <input aria-label={L(label)} {...fieldLimits[key]} value={value[key]}
+        onChange={(e) => onPatch({ [key]: e.target.value } as Partial<DecisionValue>)}
+        className={`${inputCls} mt-1`} />
+    </label>
+  );
+  return (
+    <div className="mt-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {text("题材", "genre")}
+        {text("受众", "audience")}
+        {text("主角", "protagonist")}
+        {text("冲突", "conflict")}
+      </div>
+      <label className="mt-3 block text-sm">
+        一句话梗概
+        <input aria-label={L("一句话梗概")} {...FIELDS.jjLazyUpdateRunConfig.logline} value={value.logline}
+          onChange={(e) => onPatch({ logline: e.target.value })}
+          className={`${inputCls} mt-1`} />
+      </label>
+      <label className="mt-3 block text-sm">
+        大纲
+        <textarea aria-label={L("大纲")} {...FIELDS.jjLazyUpdateRunConfig.outline} value={value.outline} rows={4}
+          onChange={(e) => onPatch({ outline: e.target.value })}
+          className={`${inputCls} mt-1 leading-6`} />
+      </label>
+      <label className="mt-3 block text-sm">
+        假设（一行一条）
+        <textarea aria-label={L("假设")} value={value.assumptions.join("\n")} rows={3}
+          onChange={(e) => onPatch({ assumptions: e.target.value.split("\n") })}
+          className={`${inputCls} mt-1 leading-6`} />
+      </label>
+      <label className="mt-3 block text-sm">
+        导演节奏口径
+        <input aria-label={L("导演节奏口径")} {...FIELDS.jjLazyUpdateRunConfig.directorPace} value={value.director.pace}
+          onChange={(e) => onPatch({ director: { ...value.director, pace: e.target.value } })}
+          className={`${inputCls} mt-1`} />
+      </label>
+    </div>
+  );
+}
+
 export function LazyWorkshop({
   onBack,
   onOpenCanvas,
@@ -196,46 +535,65 @@ export function LazyWorkshop({
       return "";
     }
   });
-  const [fullAuto, setFullAuto] = useState(false);
-  const [autoStyleLab, setAutoStyleLab] = useState(true);
   const [thinkStep, setThinkStep] = useState(-1);
-  const [decision, setDecision] = useState<null | {
-    title: string; genre: string; audience: string; style: StyleName;
-    episodes: number; durationSec: number; aspect: "9:16" | "16:9" | "1:1";
-    protagonist: string; conflict: string; logline: string; outline: string;
-    assumptions: string[];
-    reasons: { item: string; choice: string; why: string }[];
-    usedSkills: { id: number; name: string; why: string }[];
-    sources: { title: string; url: string }[];
-    sourceNote: string;
-    estimateSummary: string;
-    styleLab: { card: string; why: string; decide: string; keep: string; risk: string; anchor: string; anchorWords: number; anchorValid: boolean; abNeeded: boolean; abCard: string; abNote: string };
-    optimize: { original: string; optimized: string; changes: string[] } | null;
-    director: { pace: string; rhythm: { episode: number; hook: string; beats: string[]; reversal: string; cliffhanger: string }[]; shotLanguage: { scene: string; shotSize: string; camera: string; reason: string }[] };
-  }>(null);
+  const [decision, setDecision] = useState<DecisionValue | null>(null);
+  /* AI 原始决策快照：「恢复AI决策值」用，不随编辑变化。 */
+  const [aiSnapshot, setAiSnapshot] = useState<DecisionValue | null>(null);
   const [disabledAutoSkills, setDisabledAutoSkills] = useState<number[]>([]);
-  const [titleDraft, setTitleDraft] = useState("");
-  const [styleName, setStyleName] = useState<StyleName>("3D国漫");
-  const [episodeCount, setEpisodeCount] = useState(12);
-  const [durationSec, setDurationSec] = useState(120);
-  const [aspect, setAspect] = useState<"9:16" | "16:9" | "1:1">("9:16");
-  const [region, setRegion] = useState("中国大陆");
-  const [channelMode, setChannelMode] = useState<"free-first" | "builtin" | "external">("free-first");
+  /* 高级设置单一状态 + 手动标记：手动字段 AI 绝不覆盖。 */
+  const [adv, setAdv] = useState<AdvValue>(ADV_DEFAULTS);
+  const [manualFields, setManualFields] = useState<string[]>([]);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [paidConfirmed, setPaidConfirmed] = useState(false);
-  const [negativeDraft, setNegativeDraft] = useState("文字、水印、logo、畸形手指、脸部漂移");
-  const [promptStrength, setPromptStrength] = useState(70);
-  const [hd, setHd] = useState(true);
-  const [musicMood, setMusicMood] = useState("古风");
-  const [voiceId, setVoiceId] = useState("female");
-  const [skillIds, setSkillIds] = useState<number[]>([]);
   const [skillTouched, setSkillTouched] = useState(false);
   const [takeoverProjectId, setTakeoverProjectId] = useState<number | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
-  const [qcThreshold, setQcThreshold] = useState(70);
   const [autoOptimize, setAutoOptimize] = useState(true);
   const [showOptimizer, setShowOptimizer] = useState(false);
   const [busy, setBusy] = useState("");
   const [storyError, setStoryError] = useState("");
+  const fullAuto = adv.fullAuto;
+  const autoStyleLab = adv.autoStyleLab;
+  const skillIds = adv.skillIds;
+  const errors = advErrors(adv);
+  const hasErrors = Object.keys(errors).length > 0;
+  const patchAdv = useCallback((patch: Partial<AdvValue>, field: string) => {
+    setAdv((prev) => ({ ...prev, ...patch }));
+    if (field === "skillIds") setSkillTouched(true);
+    setManualFields((prev) => {
+      /* 剧名清空 = 恢复自动起名，撤掉手动标记。 */
+      if (field === "title" && !(patch.title ?? "").trim()) {
+        return prev.filter((f) => f !== "title");
+      }
+      return prev.includes(field) ? prev : [...prev, field];
+    });
+  }, []);
+  const patchDecision = useCallback((patch: Partial<DecisionValue>) => {
+    setDecision((prev) => (prev ? { ...prev, ...patch } : prev));
+  }, []);
+  const restoreDefaults = useCallback(() => {
+    setAdv((prev) => ({ ...ADV_DEFAULTS, skillIds: prev.skillIds }));
+    setManualFields([]);
+    setNotice("高级设置已恢复默认（剧名空自动起名、12集、120秒、中国大陆、3D国漫、竖屏、免费优先），手动标记已清。");
+  }, []);
+  const restoreAiDecision = useCallback(() => {
+    if (!aiSnapshot) return;
+    setDecision(aiSnapshot);
+    setAdv((prev) => ({
+      ...prev,
+      title: aiSnapshot.title,
+      style: aiSnapshot.style,
+      episodesText: String(aiSnapshot.episodes),
+      durationText: String(aiSnapshot.durationSec),
+      aspect: aiSnapshot.aspect,
+      styleCard: aiSnapshot.styleLab.card,
+      styleAnchor: aiSnapshot.styleLab.anchor,
+    }));
+    setManualFields((prev) =>
+      prev.filter((f) => !["title", "style", "episodes", "duration", "aspect", "styleCard", "styleAnchor"].includes(f)),
+    );
+    setNotice("已恢复 AI 决策值，决策卡与同步字段还原到 AI 原值。");
+  }, [aiSnapshot]);
 
   const home = useQuery({ queryKey: ["jj-lazy-home"], queryFn: () => api.jjLazyHome({}), staleTime: 30000 });
   const runs = useQuery({ queryKey: ["jj-lazy-runs"], queryFn: () => api.jjLazyListRuns({}), staleTime: 15000 });
@@ -249,36 +607,58 @@ export function LazyWorkshop({
   useEffect(() => {
     if (skillTouched) return;
     const def = home.data?.defaultSkill;
-    if (def?.enabled) setSkillIds([def.id]);
+    if (def?.enabled) setAdv((prev) => ({ ...prev, skillIds: [def.id] }));
   }, [home.data, skillTouched]);
 
-  const config = useMemo(
-    () => ({
-      story: storyDraft.trim() || "（待填写故事）",
-      title: titleDraft.trim(),
-      style: styleName,
-      episodes: episodeCount,
-      durationSec,
-      aspect,
-      region,
-      channelMode,
-      paidConfirmed,
-      negative: negativeDraft,
-      promptStrength,
-      hd,
-      musicMood,
-      voiceId,
-      skillIds: skillIds.filter((id) => !disabledAutoSkills.includes(id)),
-      projectId: takeoverProjectId,
-      fullAuto,
-      autoStyleLab,
-      qcThreshold,
-      styleCard: decision?.styleLab.card ?? "",
-      styleAnchor: decision?.styleLab.anchor ?? "",
-      decisionJson: decision ? JSON.stringify(decision) : "",
-    }),
-    [storyDraft, titleDraft, styleName, episodeCount, durationSec, aspect, region, channelMode, paidConfirmed, negativeDraft, promptStrength, hd, musicMood, voiceId, skillIds, takeoverProjectId, fullAuto, autoStyleLab, qcThreshold, decision, disabledAutoSkills],
+  const buildConfig = useCallback(
+    (advIn: AdvValue, decisionIn: DecisionValue | null) => {
+      const episodes = parseIntIn(advIn.episodesText, 1, 60) ?? 12;
+      const durationSec = parseIntIn(advIn.durationText, 30, 300) ?? 120;
+      const title = advIn.title.trim() || decisionIn?.title || "";
+      const syncedDecision = decisionIn
+        ? {
+            ...decisionIn,
+            title,
+            style: advIn.style,
+            episodes,
+            durationSec,
+            aspect: advIn.aspect,
+            assumptions: decisionIn.assumptions.map((x) => x.trim()).filter(Boolean),
+            styleLab: {
+              ...decisionIn.styleLab,
+              card: advIn.styleCard || decisionIn.styleLab.card,
+              anchor: advIn.styleAnchor || decisionIn.styleLab.anchor,
+            },
+          }
+        : null;
+      return {
+        story: storyDraft.trim() || "（待填写故事）",
+        title,
+        style: advIn.style,
+        episodes,
+        durationSec,
+        aspect: advIn.aspect,
+        region: advIn.region,
+        channelMode: advIn.channelMode,
+        paidConfirmed,
+        negative: advIn.negative,
+        promptStrength: advIn.promptStrength,
+        hd: advIn.hd,
+        musicMood: advIn.musicMood,
+        voiceId: advIn.voiceId,
+        skillIds: advIn.skillIds.filter((id) => !disabledAutoSkills.includes(id)),
+        projectId: takeoverProjectId,
+        fullAuto: advIn.fullAuto,
+        autoStyleLab: advIn.autoStyleLab,
+        qcThreshold: parseIntIn(advIn.qcText, 0, 100) ?? 70,
+        styleCard: advIn.styleCard || decisionIn?.styleLab.card || "",
+        styleAnchor: advIn.styleAnchor || decisionIn?.styleLab.anchor || "",
+        decisionJson: syncedDecision ? JSON.stringify(syncedDecision) : "",
+      };
+    },
+    [storyDraft, paidConfirmed, disabledAutoSkills, takeoverProjectId],
   );
+  const config = useMemo(() => buildConfig(adv, decision), [buildConfig, adv, decision]);
   /* 成本预估防抖（2027-01-01 闪退修复）：config 含 storyDraft，
      直接进 queryKey 会每个按键发一次请求，安卓端输入即卡。
      停打 700ms 后才预估。 */
@@ -294,7 +674,7 @@ export function LazyWorkshop({
   const estimate = useQuery({
     queryKey: ["jj-lazy-estimate", estimateConfig],
     queryFn: () => api.jjLazyEstimate(estimateConfig),
-    enabled: debouncedStory.trim().length > 0,
+    enabled: debouncedStory.trim().length > 0 && !hasErrors,
     staleTime: 30000,
   });
 
@@ -336,15 +716,25 @@ export function LazyWorkshop({
     }
   }, [invalidate]);
 
-  const createAndStart = (stopAfterText: boolean) => {
+  const validateBeforeRun = (): boolean => {
     if (!storyDraft.trim()) {
       setStoryError("先写一句话故事，或点模板/故事公式拼一句。");
-      return;
+      return false;
     }
     setStoryError("");
+    if (hasErrors) {
+      setAdvancedOpen(true);
+      setNotice(`高级设置有填错的：${Object.values(errors).join("")}改好再开始，未创建托管。`);
+      return false;
+    }
+    return true;
+  };
+
+  const createAndStart = (stopAfterText: boolean) => {
+    if (!validateBeforeRun()) return;
     void runAction(stopAfterText ? "生成大纲分镜" : "一键托管", async () => {
-      const est = estimate.data;
-      if (est?.needsPaidConfirm) {
+      const est = await api.jjLazyEstimate(config);
+      if (est.needsPaidConfirm) {
         return "成本预估含付费或未知价通道：请先勾选「我确认付费/未知价通道」再开始，未确认不会调用。";
       }
       const created = await api.jjLazyCreateRun(config);
@@ -360,22 +750,18 @@ export function LazyWorkshop({
   };
 
   const THINK_STEPS = ["理解想法", "判断题材与受众", "起名", "选画风", "定集数与单集时长", "设计主角与冲突", "大纲"];
-  const thinkAndGenerate = () => {
-    if (!storyDraft.trim()) {
-      setStoryError("先说一个想法，一句话就行。");
-      return;
-    }
-    setStoryError("");
-    void runAction("一句话生成", async () => {
+  /* autoStart=true：一句话生成（思考后自动托管）；
+     autoStart=false：只思考，先改高级/决策再手动一键托管。
+     两种都手动优先：AI 只补未手动字段，绝不覆盖手动值。 */
+  const thinkAndGenerate = (autoStart: boolean) => {
+    if (!validateBeforeRun()) return;
+    void runAction(autoStart ? "一句话生成" : "只思考", async () => {
       setThinkStep(0);
       const timer = window.setInterval(
         () => setThinkStep((v) => Math.min(v + 1, THINK_STEPS.length - 1)),
         900,
       );
       try {
-        /* 提示词优化器自动调用（默认开可关）：想法先扩写补约束
-           再进导演代理思考，决策卡明示优化前后；优化失败如实
-           退回原想法继续，不卡住、不假装优化过。 */
         let idea = storyDraft.trim();
         let optimizeInfo: { original: string; optimized: string; changes: string[] } | null = null;
         if (autoOptimize) {
@@ -389,7 +775,7 @@ export function LazyWorkshop({
         }
         const r = await api.jjLazyThink({ idea, skillIds });
         const d = r.decision;
-        setDecision({
+        const aiDecision: DecisionValue = {
           ...d,
           style: d.style as StyleName,
           usedSkills: r.usedSkills,
@@ -399,29 +785,44 @@ export function LazyWorkshop({
           styleLab: r.styleLab,
           director: r.director,
           optimize: optimizeInfo,
-        });
-        setTitleDraft(d.title);
-        setStyleName(d.style as StyleName);
-        setEpisodeCount(d.episodes);
-        setDurationSec(d.durationSec);
-        setAspect(d.aspect);
+        };
+        setAiSnapshot(aiDecision);
+        const manual = new Set(manualFields);
+        const finalAdv: AdvValue = {
+          ...adv,
+          title: manual.has("title") && adv.title.trim() ? adv.title : d.title,
+          style: manual.has("style") ? adv.style : (d.style as StyleName),
+          episodesText: manual.has("episodes") ? adv.episodesText : String(d.episodes),
+          durationText: manual.has("duration") ? adv.durationText : String(d.durationSec),
+          aspect: manual.has("aspect") ? adv.aspect : d.aspect,
+          styleCard: manual.has("styleCard") ? adv.styleCard : r.styleLab.card,
+          styleAnchor: manual.has("styleAnchor") ? adv.styleAnchor : r.styleLab.anchor,
+        };
+        const finalDecision: DecisionValue = {
+          ...aiDecision,
+          title: finalAdv.title,
+          style: finalAdv.style,
+          episodes: parseIntIn(finalAdv.episodesText, 1, 60) ?? d.episodes,
+          durationSec: parseIntIn(finalAdv.durationText, 30, 300) ?? d.durationSec,
+          aspect: finalAdv.aspect,
+          styleLab: { ...r.styleLab, card: finalAdv.styleCard, anchor: finalAdv.styleAnchor },
+        };
+        setDecision(finalDecision);
+        setAdv(finalAdv);
         setThinkStep(THINK_STEPS.length);
-        if (r.estimate.needsPaidConfirm && !paidConfirmed) {
-          return `AI 已思考完并给出决策卡。成本预估含付费/未知价通道，先勾选确认再点「一键托管」，未确认不会调用。${r.sourceNote}`;
+        const kept = manualFields.length
+          ? `你手动改的 ${manualFields.length} 项已保留，AI 只补了没改的。`
+          : "";
+        if (!autoStart) {
+          setAdvancedOpen(true);
+          return `AI 已思考完，决策卡和高级设置都可手动改，改完点「一键托管」才创建。${kept}${r.sourceNote}`;
         }
-        const created = await api.jjLazyCreateRun({
-          ...config,
-          title: d.title,
-          style: d.style as StyleName,
-          episodes: d.episodes,
-          durationSec: d.durationSec,
-          aspect: d.aspect,
-          fullAuto,
-          autoStyleLab,
-          styleCard: r.styleLab.card,
-          styleAnchor: r.styleLab.anchor,
-          decisionJson: JSON.stringify({ ...d, usedSkills: r.usedSkills, sources: r.sources, styleLab: r.styleLab, director: r.director, optimize: optimizeInfo }),
-        });
+        const finalConfig = buildConfig(finalAdv, finalDecision);
+        const est = await api.jjLazyEstimate(finalConfig);
+        if (est.needsPaidConfirm) {
+          return `AI 已思考完并给出决策卡。成本预估含付费/未知价通道，先勾选确认再点「一键托管」，未确认不会调用。${kept}${r.sourceNote}`;
+        }
+        const created = await api.jjLazyCreateRun(finalConfig);
         setSelectedRunId(created.runId);
         const started = await api.jjLazyStartRun({
           runId: created.runId,
@@ -429,7 +830,7 @@ export function LazyWorkshop({
           overrideCompliance: false,
           forceText: false,
         });
-        return `AI 已决策《${d.title}》并自动开始托管。${started.message}`;
+        return `AI 已决策《${finalConfig.title}》并自动开始托管。${kept}${started.message}`;
       } finally {
         window.clearInterval(timer);
       }
@@ -483,7 +884,7 @@ export function LazyWorkshop({
         <section aria-label="一句话开剧" className={`${cardCls} mt-5`}>
           <h2 className="text-lg font-bold">1. 只说一个想法，AI 自己思考生成</h2>
           <p className="mt-1 text-sm text-[var(--dim)]">
-            一句话就行。AI 自动判断题材、起名、选画风、定集数、设计主角冲突并出大纲，不反问你；画风/集数/时长等都在高级设置里，默认不用选。
+            一句话就行。AI 自动判断题材、起名、选画风、定集数、设计主角冲突并出大纲，不反问你；高级设置可手动调整，你改过的 AI 绝不覆盖，只补没改的。想先看再改，点「只思考，先改高级再托管」。
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             {["雨夜守桥的修桥匠", "夜市里修旧物的姑娘和灯匠", "失忆剑客在小镇开面馆"].map((idea) => (
@@ -531,16 +932,25 @@ export function LazyWorkshop({
               aria-label="一句话生成：AI思考后自动托管"
               className={`${btnPrimary} px-8 py-3.5 text-lg`}
               disabled={busy !== ""}
-              onClick={thinkAndGenerate}
+              onClick={() => thinkAndGenerate(true)}
             >
               {busy === "一句话生成" ? "AI 思考生成中…" : "一句话生成"}
+            </button>
+            <button
+              type="button"
+              aria-label="只思考，先改高级再托管"
+              className={`${btn} px-5 py-3.5`}
+              disabled={busy !== ""}
+              onClick={() => thinkAndGenerate(false)}
+            >
+              {busy === "只思考" ? "AI 思考中…" : "只思考，先改高级再托管"}
             </button>
             <label className="flex max-w-xl items-start gap-2 text-sm leading-6">
               <input
                 type="checkbox"
                 aria-label="全自动到底：授权跳过出图审核"
                 checked={fullAuto}
-                onChange={(e) => setFullAuto(e.target.checked)}
+                onChange={(e) => patchAdv({ fullAuto: e.target.checked }, "fullAuto")}
                 className="mt-1"
               />
               <span>
@@ -559,18 +969,14 @@ export function LazyWorkshop({
           ) : null}
           {decision ? (
             <div aria-label="AI决策卡" className="mt-3 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--bg)] p-3 text-sm leading-6">
-              <p className="font-bold">AI 决策卡：《{decision.title}》· {decision.genre} · 受众 {decision.audience}</p>
-              <p>{decision.logline}</p>
-              <p>主角：{decision.protagonist}；冲突：{decision.conflict}</p>
+              <p className="font-bold">AI 决策卡（可手动改）：《{adv.title.trim() || decision.title}》</p>
+              <p className="text-xs text-[var(--dim)]">剧名/画风/集数/时长/画幅/画风卡/锚点句在下方高级设置里改；下面题材、受众、主角、冲突、梗概、大纲、假设、导演口径直接改，托管时按改后的走。</p>
+              <LazyDecisionEditor value={decision} onPatch={patchDecision} labelPrefix="" />
               <ul className="mt-1 list-disc pl-5">
                 {decision.reasons.map((r) => (
                   <li key={r.item}>{r.item}选「{r.choice}」——{r.why}</li>
                 ))}
               </ul>
-              {decision.assumptions.length ? (
-                <p className="mt-1">AI 补全的假设：{decision.assumptions.join("；")}</p>
-              ) : null}
-              <p className="mt-1">大纲：{decision.outline}</p>
               {decision.usedSkills.length ? (
                 <p className="mt-1">
                   自动调用技能：
@@ -598,9 +1004,9 @@ export function LazyWorkshop({
                 </p>
               ) : null}
               {autoStyleLab ? (<div aria-label="画风实验室自动调用" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] p-2">
-                <p className="font-semibold">已自动调用画风实验室：{decision.styleLab.card}卡——{decision.styleLab.why}</p>
+                <p className="font-semibold">已自动调用画风实验室：{adv.styleCard || decision.styleLab.card}卡——{decision.styleLab.why}</p>
                 <p>先决定：{decision.styleLab.decide}；重点保住：{decision.styleLab.keep}；常见风险：{decision.styleLab.risk}</p>
-                <p>锚点句（每镜同位置注入）：「{decision.styleLab.anchor}」校验{decision.styleLab.anchorValid ? `✓ 通过（${decision.styleLab.anchorWords}个风格词）` : "未通过"}</p>
+                <p>锚点句（每镜同位置注入，高级设置可改）：「{adv.styleAnchor || decision.styleLab.anchor}」</p>
                 <p className="text-[var(--dim)]">{decision.styleLab.abNote}。一致性清单将在出图审核关逐镜跑，发布前自动权利核查，复现记录写入画风实验室。</p>
               </div>) : <p className="mt-2 text-[var(--dim)]">画风实验室自动调用已关（高级设置可开）。</p>}
               <div aria-label="智能导演代理节奏表" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] p-2">
@@ -636,7 +1042,7 @@ export function LazyWorkshop({
                   {decision.optimize.changes.length ? <p>补了什么：{decision.optimize.changes.join("；")}</p> : null}
                 </div>
               ) : null}
-              <p className="mt-1 text-[var(--dim)]">成本口径：{decision.estimateSummary}。决策可在高级设置改，只影响后续步骤，已完成的不重跑。</p>
+              <p className="mt-1 text-[var(--dim)]">成本口径：{decision.estimateSummary}。决策与高级设置都可手动改，托管后只影响后续步骤，已完成的不重跑。</p>
             </div>
           ) : null}
           <label className="mt-3 flex items-start gap-2 text-sm leading-6">
@@ -644,17 +1050,19 @@ export function LazyWorkshop({
             <span>自动调用提示词优化器（默认开）：想法先扩写补角色/结构/约束/验收再进导演代理思考，决策卡明示优化前后对比；关掉则原样思考。</span>
           </label>
           <label className="mt-3 flex items-start gap-2 text-sm leading-6">
-            <input type="checkbox" aria-label="自动调用画风实验室" checked={autoStyleLab} onChange={(e) => setAutoStyleLab(e.target.checked)} className="mt-1 h-5 w-5" />
+            <input type="checkbox" aria-label="自动调用画风实验室" checked={autoStyleLab} onChange={(e) => patchAdv({ autoStyleLab: e.target.checked }, "autoStyleLab")} className="mt-1 h-5 w-5" />
             <span>自动调用画风实验室（默认开）：思考选画风卡、锚点句校验注入、一致性清单、权利核查、复现记录全自动，你不用手动进实验室。</span>
           </label>
           <label className="mt-3 flex items-center gap-2 text-sm">
             自动质检阈值（一致性/合规/质量任一低于它精准停下，合格自动放行）
-            <input aria-label="自动质检阈值" type="number" min={0} max={100} value={qcThreshold}
-              onChange={(e) => setQcThreshold(Math.max(0, Math.min(100, Number(e.target.value) || 70)))}
+            <input aria-label="自动质检阈值" inputMode="numeric" value={adv.qcText}
+              onChange={(e) => patchAdv({ qcText: e.target.value }, "qc")}
               className="w-20 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1" />
+            <FieldError text={errors["qc"]} />
           </label>
-          <details className="mt-4">
-            <summary className="cursor-pointer text-sm font-semibold">高级设置（画风/集数/时长/横竖屏/模型/技能，默认不用选）</summary>
+          <details className="mt-4" open={advancedOpen}
+            onToggle={(e) => setAdvancedOpen((e.target as HTMLDetailsElement).open)}>
+            <summary className="cursor-pointer text-sm font-semibold">高级设置（可手动调整，改过的 AI 不覆盖；默认不用选）{manualFields.length ? ` · 已手动 ${manualFields.length} 项` : ""}</summary>
           <div className="mt-3 space-y-2">
             {FORMULA.map((row) => (
               <div key={row.label} className="flex flex-wrap items-center gap-2">
@@ -683,8 +1091,8 @@ export function LazyWorkshop({
                 className={btn}
                 onClick={() => {
                   setStoryDraft(t.story);
-                  setTitleDraft(t.title);
-                  setStyleName(t.style);
+                  patchAdv({ title: t.title }, "title");
+                  patchAdv({ style: t.style }, "style");
                 }}
               >
                 {t.name}
@@ -692,178 +1100,17 @@ export function LazyWorkshop({
             ))}
           </div>
 
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <label className="text-sm">
-              剧名（可不填，自动起名）
-              <input
-                aria-label="剧名可不填"
-                {...FIELDS.jjLazyCreateRun.title}
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                className={`${inputCls} mt-1`}
-              />
-            </label>
-            <label className="text-sm">
-              集数（默认 12）
-              <input
-                aria-label="集数"
-                type="number"
-                {...FIELDS.jjLazyCreateRun.episodes}
-                value={episodeCount}
-                onChange={(e) => setEpisodeCount(Math.max(1, Math.min(60, Number(e.target.value) || 12)))}
-                className={`${inputCls} mt-1`}
-              />
-            </label>
-            <label className="text-sm">
-              单集时长秒（默认 120）
-              <input
-                aria-label="单集时长秒"
-                type="number"
-                {...FIELDS.jjLazyCreateRun.durationSec}
-                value={durationSec}
-                onChange={(e) => setDurationSec(Math.max(30, Math.min(300, Number(e.target.value) || 120)))}
-                className={`${inputCls} mt-1`}
-              />
-            </label>
-            <label className="text-sm">
-              剧集地区
-              <select
-                aria-label="剧集地区"
-                {...FIELDS.jjLazyCreateRun.region}
-                value={region}
-                onChange={(e) => setRegion(e.target.value)}
-                className={`${inputCls} mt-1`}
-              >
-                <option>中国大陆</option>
-                <option>港澳台</option>
-                <option>海外华人</option>
-                <option>通用</option>
-              </select>
-            </label>
+          <div className="mt-4">
+            <LazyAdvancedEditor
+              value={adv}
+              onPatch={patchAdv}
+              manual={manualFields}
+              errors={errors}
+              skills={skills.data?.skills ?? []}
+              labelPrefix=""
+              showToggles={false}
+            />
           </div>
-
-          <fieldset className="mt-4">
-            <legend className="text-sm font-semibold">画风（默认 3D国漫 · 风格化漫画基底）</legend>
-            <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
-              基底铁律：2D/国漫/赛璐璐/三渲二/厚涂/风格化3D，脸型嘴型不夸张；半写实电影CG是最易崩的恐怖谷区间，写实只留远景/背影/剪影/空镜，全剧统一色温光影。
-              {styleName === "写实真人感" ? "你选了写实真人感：人物近景仍会自动风格化处理防糊脸，写实只用于远景空镜。" : ""}
-              {styleName === "赛博" ? "赛博题材用风格化国漫承载霓虹，不走半写实暗黑CG。" : ""}
-            </p>
-            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
-              {STYLES.map((s) => (
-                <button
-                  key={s.name}
-                  type="button"
-                  aria-label={`画风${s.name}`}
-                  aria-pressed={styleName === s.name}
-                  onClick={() => setStyleName(s.name)}
-                  className={`overflow-hidden rounded-[var(--radius)] border text-left ${styleName === s.name ? "border-[var(--accent)]" : "border-[var(--border)]"}`}
-                >
-                  <span className="block h-10" style={{ background: s.swatch }} />
-                  <span className="block bg-[var(--surface)] px-2 py-1.5">
-                    <span className="block text-sm font-semibold">{s.name}</span>
-                    <span className="block text-xs text-[var(--dim)]">{s.desc}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
-          </fieldset>
-
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <fieldset>
-              <legend className="text-sm font-semibold">画幅（默认竖屏）</legend>
-              <div className="mt-1 flex gap-2">
-                {(["9:16", "16:9", "1:1"] as const).map((a) => (
-                  <button
-                    key={a}
-                    type="button"
-                    aria-label={`画幅${a}`}
-                    aria-pressed={aspect === a}
-                    className={aspect === a ? btnPrimary : btn}
-                    onClick={() => setAspect(a)}
-                  >
-                    {a}
-                  </button>
-                ))}
-              </div>
-            </fieldset>
-            <label className="text-sm">
-              通道模式
-              <select
-                aria-label="通道模式"
-                value={channelMode}
-                onChange={(e) => setChannelMode(e.target.value as typeof channelMode)}
-                className={`${inputCls} mt-1`}
-              >
-                <option value="free-first">免费优先（推荐）</option>
-                <option value="builtin">Muse 内置额度</option>
-                <option value="external">外部模型优先</option>
-              </select>
-            </label>
-            <label className="text-sm">
-              音乐心情
-              <select
-                aria-label="音乐心情"
-                {...FIELDS.jjLazyCreateRun.musicMood}
-                value={musicMood}
-                onChange={(e) => setMusicMood(e.target.value)}
-                className={`${inputCls} mt-1`}
-              >
-                {["古风", "治愈", "热血", "悬疑", "都市", "乡村"].map((m) => (
-                  <option key={m}>{m}</option>
-                ))}
-              </select>
-            </label>
-            <label className="text-sm">
-              默认音色
-              <select
-                aria-label="默认音色"
-                {...FIELDS.jjLazyCreateRun.voiceId}
-                value={voiceId}
-                onChange={(e) => setVoiceId(e.target.value)}
-                className={`${inputCls} mt-1`}
-              >
-                <option value="female">女声</option>
-                <option value="male">男声</option>
-                <option value="female-low">女声低沉</option>
-                <option value="male-low">男声低沉</option>
-              </select>
-            </label>
-          </div>
-
-          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <label className="text-sm sm:col-span-1">
-              负面词
-              <input
-                aria-label="负面词"
-                {...FIELDS.jjLazyCreateRun.negative}
-                value={negativeDraft}
-                onChange={(e) => setNegativeDraft(e.target.value)}
-                className={`${inputCls} mt-1`}
-              />
-            </label>
-            <label className="text-sm">
-              提示词强度 {promptStrength}
-              <input
-                aria-label="提示词强度"
-                type="range"
-                {...FIELDS.jjLazyCreateRun.promptStrength}
-                value={promptStrength}
-                onChange={(e) => setPromptStrength(Number(e.target.value))}
-                className="mt-2 w-full"
-              />
-            </label>
-            <label className="flex items-center gap-2 pt-6 text-sm">
-              <input
-                type="checkbox"
-                aria-label="高清生成"
-                checked={hd}
-                onChange={(e) => setHd(e.target.checked)}
-              />
-              高清生成
-            </label>
-          </div>
-
           <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-2">
             <label className="text-sm">
               建到哪里
@@ -874,39 +1121,24 @@ export function LazyWorkshop({
                 className={`${inputCls} mt-1`}
               >
                 <option value="">新建懒人项目（推荐）</option>
-                {(projects.data?.projects ?? []).map((p) => (
-                  <option key={p.id} value={p.id}>
-                    接管已有画布：{p.name}
+                {(projects.data?.projects ?? []).map((pr) => (
+                  <option key={pr.id} value={pr.id}>
+                    接管已有画布：{pr.name}
                   </option>
                 ))}
               </select>
             </label>
-            <fieldset>
-              <legend className="text-sm font-semibold">
-                本轮技能（默认预勾 AI漫剧生产，只列启用中）
-              </legend>
-              <div className="mt-1 flex max-h-28 flex-wrap gap-2 overflow-y-auto">
-                {(skills.data?.skills ?? [])
-                  .filter((s) => s.enabled)
-                  .map((s) => (
-                    <label key={s.id} className="flex items-center gap-1.5 rounded-full border border-[var(--border)] px-2.5 py-1 text-xs">
-                      <input
-                        type="checkbox"
-                        aria-label={`技能${s.name}`}
-                        checked={skillIds.includes(s.id)}
-                        onChange={(e) => {
-                          setSkillTouched(true);
-                          setSkillIds((prev) =>
-                            e.target.checked ? [...prev, s.id] : prev.filter((id) => id !== s.id),
-                          );
-                        }}
-                      />
-                      {s.name}
-                    </label>
-                  ))}
-                {skills.isLoading ? <span className="text-xs text-[var(--dim)]">技能加载中…</span> : null}
-              </div>
-            </fieldset>
+            <div className="flex flex-wrap items-end gap-2">
+              <button type="button" aria-label="高级设置恢复默认" className={btn} onClick={restoreDefaults}>
+                恢复默认
+              </button>
+              {aiSnapshot ? (
+                <button type="button" aria-label="恢复AI决策值" className={btn} onClick={restoreAiDecision}>
+                  恢复AI决策值
+                </button>
+              ) : null}
+              <span className="text-xs text-[var(--dim)]">带「已手动」的字段 AI 不会覆盖；剧名清空恢复自动起名。</span>
+            </div>
           </div>
 
           </details>
@@ -986,6 +1218,7 @@ export function LazyWorkshop({
             runAction={runAction}
             onOpenCanvas={onOpenCanvas}
             setNotice={setNotice}
+            skills={skills.data?.skills ?? []}
           />
         ) : selectedRunId != null ? (
           <p className="mt-5 text-sm text-[var(--dim)]">托管详情加载中…</p>
@@ -1798,6 +2031,201 @@ function GuardPanel({
   );
 }
 
+
+/* 已有托管高级设置面板（2027-01-01）：从 run.configJson +
+   decisionJson 预填全部字段，手动改后保存真落库
+   （jjLazyUpdateRunConfig），后续阶段/下一集生效，
+   已完成的不重跑。恢复默认只改表单，点保存才落库。 */
+function advFromRun(run: LazyRun): { adv: AdvValue; decision: DecisionValue; rawDecision: Record<string, unknown> } {
+  const cfg = parseJson<Record<string, unknown>>(run.configJson, {});
+  const rawDecision = parseJson<Record<string, unknown>>(String(cfg["decisionJson"] ?? ""), {});
+  const str = (v: unknown, fb: string) => (typeof v === "string" && v ? v : fb);
+  const num = (v: unknown, fb: number) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
+  const styleLabRaw = (rawDecision["styleLab"] ?? {}) as Record<string, unknown>;
+  const directorRaw = (rawDecision["director"] ?? {}) as Record<string, unknown>;
+  const adv: AdvValue = {
+    title: str(cfg["title"], run.title),
+    episodesText: String(num(cfg["episodes"], run.totalEpisodes || 12)),
+    durationText: String(num(cfg["durationSec"], 120)),
+    region: (REGIONS as readonly string[]).includes(String(cfg["region"]))
+      ? (cfg["region"] as Region) : "中国大陆",
+    style: STYLES.some((x) => x.name === cfg["style"]) ? (cfg["style"] as StyleName) : "3D国漫",
+    aspect: (["9:16", "16:9", "1:1"] as const).includes(cfg["aspect"] as Aspect)
+      ? (cfg["aspect"] as Aspect) : "9:16",
+    channelMode: (["free-first", "builtin", "external"] as const).includes(cfg["channelMode"] as ChannelMode)
+      ? (cfg["channelMode"] as ChannelMode) : "free-first",
+    musicMood: str(cfg["musicMood"], "古风"),
+    voiceId: str(cfg["voiceId"], "female"),
+    negative: typeof cfg["negative"] === "string" ? cfg["negative"] : ADV_DEFAULTS.negative,
+    promptStrength: num(cfg["promptStrength"], 70),
+    hd: cfg["hd"] !== false,
+    fullAuto: cfg["fullAuto"] === true,
+    autoStyleLab: cfg["autoStyleLab"] !== false,
+    qcText: String(num(cfg["qcThreshold"], 70)),
+    skillIds: run.skillIds,
+    styleCard: str(cfg["styleCard"], str(styleLabRaw["card"], "")),
+    styleAnchor: str(cfg["styleAnchor"], str(styleLabRaw["anchor"], "")),
+  };
+  const decision: DecisionValue = {
+    title: adv.title,
+    genre: str(rawDecision["genre"], ""),
+    audience: str(rawDecision["audience"], ""),
+    style: adv.style,
+    episodes: num(cfg["episodes"], run.totalEpisodes || 12),
+    durationSec: num(cfg["durationSec"], 120),
+    aspect: adv.aspect,
+    protagonist: str(rawDecision["protagonist"], ""),
+    conflict: str(rawDecision["conflict"], ""),
+    logline: str(rawDecision["logline"], ""),
+    outline: str(rawDecision["outline"], ""),
+    assumptions: Array.isArray(rawDecision["assumptions"])
+      ? (rawDecision["assumptions"] as unknown[]).filter((x): x is string => typeof x === "string")
+      : [],
+    reasons: Array.isArray(rawDecision["reasons"])
+      ? (rawDecision["reasons"] as DecisionValue["reasons"]) : [],
+    usedSkills: [],
+    sources: [],
+    sourceNote: "",
+    estimateSummary: "",
+    styleLab: {
+      card: adv.styleCard, why: str(styleLabRaw["why"], ""), decide: "", keep: "",
+      risk: "", anchor: adv.styleAnchor, anchorWords: 0, anchorValid: false,
+      abNeeded: false, abCard: "", abNote: "",
+    },
+    optimize: null,
+    director: {
+      pace: str(directorRaw["pace"], ""),
+      rhythm: Array.isArray(directorRaw["rhythm"])
+        ? (directorRaw["rhythm"] as DecisionValue["director"]["rhythm"]) : [],
+      shotLanguage: Array.isArray(directorRaw["shotLanguage"])
+        ? (directorRaw["shotLanguage"] as DecisionValue["director"]["shotLanguage"]) : [],
+    },
+  };
+  return { adv, decision, rawDecision };
+}
+
+function RunAdvancedPanel({
+  run, skills, busy, runAction, setNotice,
+}: {
+  run: LazyRun;
+  skills: { id: number; name: string; enabled: boolean }[];
+  busy: string;
+  runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
+  setNotice: (s: string) => void;
+}) {
+  const [form, setForm] = useState(() => advFromRun(run));
+  const loadedForRef = useRef(run.id);
+  useEffect(() => {
+    if (loadedForRef.current !== run.id) {
+      loadedForRef.current = run.id;
+      setForm(advFromRun(run));
+    }
+  }, [run]);
+  const errors = advErrors(form.adv);
+  const hasErrors = Object.keys(errors).length > 0;
+  const patchAdv = (patch: Partial<AdvValue>) =>
+    setForm((prev) => ({ ...prev, adv: { ...prev.adv, ...patch } }));
+  const patchDecision = (patch: Partial<DecisionValue>) =>
+    setForm((prev) => ({ ...prev, decision: { ...prev.decision, ...patch } }));
+  const save = () => {
+    if (hasErrors) {
+      setNotice(`高级设置有填错的：${Object.values(errors).join("")}改好再保存，未落库。`);
+      return;
+    }
+    const a = form.adv;
+    const d = form.decision;
+    const episodes = parseIntIn(a.episodesText, 1, 60) ?? 12;
+    const durationSec = parseIntIn(a.durationText, 30, 300) ?? 120;
+    const mergedDecision = {
+      ...form.rawDecision,
+      title: a.title.trim(),
+      style: a.style,
+      episodes,
+      durationSec,
+      aspect: a.aspect,
+      genre: d.genre, audience: d.audience, protagonist: d.protagonist,
+      conflict: d.conflict, logline: d.logline, outline: d.outline,
+      assumptions: d.assumptions.map((x) => x.trim()).filter(Boolean),
+      reasons: d.reasons,
+      styleLab: {
+        ...((form.rawDecision["styleLab"] ?? {}) as Record<string, unknown>),
+        card: a.styleCard, anchor: a.styleAnchor,
+      },
+      director: { ...d.director },
+    };
+    void runAction("保存高级设置", async () => {
+      const out = await api.jjLazyUpdateRunConfig({
+        runId: run.id,
+        title: a.title.trim(),
+        style: a.style,
+        episodes,
+        durationSec,
+        aspect: a.aspect,
+        region: a.region,
+        channelMode: a.channelMode,
+        negative: a.negative,
+        promptStrength: a.promptStrength,
+        hd: a.hd,
+        musicMood: a.musicMood,
+        voiceId: a.voiceId,
+        skillIds: a.skillIds,
+        fullAuto: a.fullAuto,
+        autoStyleLab: a.autoStyleLab,
+        qcThreshold: parseIntIn(a.qcText, 0, 100) ?? 70,
+        styleCard: a.styleCard,
+        styleAnchor: a.styleAnchor,
+        genre: d.genre, audience: d.audience, protagonist: d.protagonist,
+        conflict: d.conflict, logline: d.logline, outline: d.outline,
+        assumptions: d.assumptions.map((x) => x.trim()).filter(Boolean),
+        directorPace: d.director.pace,
+        decisionJson: JSON.stringify(mergedDecision),
+      });
+      return out.message;
+    });
+  };
+  return (
+    <details className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-3">
+      <summary className="cursor-pointer text-sm font-semibold">
+        高级设置（可手动调整，保存后后续阶段生效，已完成不重跑）
+      </summary>
+      <div className="mt-3">
+        <LazyAdvancedEditor
+          value={form.adv}
+          onPatch={(patch) => patchAdv(patch)}
+          manual={[]}
+          errors={errors}
+          skills={skills}
+          labelPrefix="已有托管"
+          showToggles
+        />
+        <p className="mt-4 text-sm font-semibold">决策卡（可手动改）</p>
+        <LazyDecisionEditor value={form.decision} onPatch={patchDecision} labelPrefix="已有托管" />
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button type="button" aria-label="保存决策和高级设置" className={btnPrimary}
+            disabled={busy !== ""} onClick={save}>
+            {busy === "保存高级设置" ? "保存中…" : "保存决策/高级设置"}
+          </button>
+          <button type="button" aria-label="已有托管恢复默认" className={btn}
+            onClick={() => {
+              setForm((prev) => ({
+                ...prev,
+                adv: { ...ADV_DEFAULTS, skillIds: prev.adv.skillIds },
+              }));
+              setNotice("已恢复默认（只改了表单，点「保存决策/高级设置」才落库）。");
+            }}>
+            恢复默认
+          </button>
+          <button type="button" aria-label="重新载入已保存的高级设置" className={btn}
+            onClick={() => { setForm(advFromRun(run)); setNotice("已重新载入已保存的高级设置。"); }}>
+            重新载入已保存值
+          </button>
+          <span className="text-xs text-[var(--dim)]">保存后后续阶段与下一集按新设置走，已完成的不重跑。</span>
+        </div>
+      </div>
+    </details>
+  );
+}
+
 function RunDetail({
   run,
   nodes,
@@ -1806,8 +2234,10 @@ function RunDetail({
   runAction,
   onOpenCanvas,
   setNotice,
+  skills,
 }: {
   run: LazyRun;
+  skills: { id: number; name: string; enabled: boolean }[];
   nodes: LazyNode[];
   packs: { id: number; name: string; imageCount: number }[];
   busy: string;
@@ -2018,6 +2448,7 @@ function RunDetail({
       </p>
       {run.error ? <p className="mt-1 text-sm text-red-300">错误：{run.error}</p> : null}
       {cost.summary ? <p className="mt-1 text-xs text-[var(--dim)]">成本口径：{cost.summary}</p> : null}
+      <RunAdvancedPanel run={run} skills={skills} busy={busy} runAction={runAction} setNotice={setNotice} />
       <DocsPanel runId={run.id} setNotice={setNotice} />
       <CreativeToolsPanel runId={run.id} packs={packs} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />
       <StudioPanel run={run} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />

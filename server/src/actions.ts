@@ -4666,7 +4666,7 @@ const lazyConfigIn = z.object({
   episodes: z.number().int().min(1).max(60).default(12),
   durationSec: z.number().int().min(30).max(300).default(120),
   aspect: z.enum(["9:16", "16:9", "1:1"]).default("9:16"),
-  region: z.string().trim().max(40).default("中国大陆"),
+  region: z.enum(["中国大陆", "港澳台", "海外华人", "通用"]).default("中国大陆"),
   channelMode: z
     .enum(["free-first", "builtin", "external"])
     .default("free-first"),
@@ -4763,6 +4763,11 @@ function parseJsonArray(raw: string): unknown[] {
 
 function lazyConfigOf(run: LazyRunRow): LazyConfig {
   const raw = parseJsonObject(run.configJson);
+  /* 旧行 region 曾是自由字符串：不在四选项内时回落默认，
+     不让整份配置因一个旧值被打回默认。 */
+  if (!["中国大陆", "港澳台", "海外华人", "通用"].includes(String(raw["region"] ?? ""))) {
+    raw["region"] = "中国大陆";
+  }
   const parsed = lazyConfigIn.safeParse({
     story: run.story || "未命名故事",
     ...raw,
@@ -4771,6 +4776,56 @@ function lazyConfigOf(run: LazyRunRow): LazyConfig {
   return parsed.success
     ? parsed.data
     : lazyConfigIn.parse({ story: run.story || "未命名故事" });
+}
+
+/* 高级设置手动优先同步（2027-01-01）：顶层 config 字段（用户
+   手动调整值）为准，写回 decisionJson 的同名字段防分叉；
+   顶层剧名/画风卡/锚点为空时用决策里的 AI 值补齐（清空剧名
+   = 恢复自动起名）。reasons/节奏表等决策其余字段原样保留。 */
+function syncLazyDecision(config: LazyConfig): LazyConfig {
+  const decision = parseJsonObject(config.decisionJson);
+  if (Object.keys(decision).length === 0) return config;
+  const out = { ...config };
+  const styleLab = parseJsonObject(JSON.stringify(decision["styleLab"] ?? {}));
+  if (!out.title && typeof decision["title"] === "string") {
+    out.title = decision["title"].slice(0, 60);
+  }
+  if (!out.styleCard && typeof styleLab["card"] === "string") out.styleCard = styleLab["card"].slice(0, 40);
+  if (!out.styleAnchor && typeof styleLab["anchor"] === "string") out.styleAnchor = styleLab["anchor"].slice(0, 500);
+  decision["title"] = out.title;
+  decision["style"] = out.style;
+  decision["episodes"] = out.episodes;
+  decision["durationSec"] = out.durationSec;
+  decision["aspect"] = out.aspect;
+  if (Object.keys(styleLab).length || out.styleCard || out.styleAnchor) {
+    styleLab["card"] = out.styleCard;
+    styleLab["anchor"] = out.styleAnchor;
+    decision["styleLab"] = styleLab;
+  }
+  out.decisionJson = JSON.stringify(decision).slice(0, 20000);
+  return out;
+}
+
+/* 决策字段注入文本阶段提示词：用户确认/手动调整的题材、受众、
+   主角、冲突、梗概、大纲、假设优先于 AI 推断。 */
+function lazyDecisionBlock(config: LazyConfig): string {
+  const d = parseJsonObject(config.decisionJson);
+  const str = (k: string) => (typeof d[k] === "string" ? (d[k] as string).trim() : "");
+  const assumptions = Array.isArray(d["assumptions"])
+    ? (d["assumptions"] as unknown[]).filter((x): x is string => typeof x === "string" && x.trim().length > 0).join("；")
+    : "";
+  const lines = [
+    str("genre") ? `题材：${str("genre")}` : "",
+    str("audience") ? `受众：${str("audience")}` : "",
+    str("protagonist") ? `主角：${str("protagonist")}` : "",
+    str("conflict") ? `核心冲突：${str("conflict")}` : "",
+    str("logline") ? `一句话梗概：${str("logline")}` : "",
+    str("outline") ? `全剧大纲（按此展开，不得另起炉灶）：${str("outline")}` : "",
+    assumptions ? `已确认假设：${assumptions}` : "",
+    `剧集地区口径：${config.region}（台词用语、场景与发布口径按此地区）`,
+  ].filter(Boolean);
+  if (lines.length <= 1 && !str("genre")) return lines.join("\n");
+  return `【用户确认设置（手动调整优先于 AI 推断，后续大纲/剧本/资产/分镜必须遵守）】\n${lines.join("\n")}`;
 }
 
 function lazyRunToOut(run: LazyRunRow, projectName: string) {
@@ -5354,7 +5409,7 @@ async function lazyTextStage(
       error: "",
     });
   }
-  const preliminary = lazyCompliance(config, `${run.story}\n${config.title}`);
+  const preliminary = lazyCompliance(config, `${run.story}\n${config.title}\n${lazyDecisionBlock(config)}`);
   const state = parseJsonObject(run.stateJson);
   if (
     preliminary.some((i) => i.level === "red") &&
@@ -5418,6 +5473,7 @@ async function lazyTextStage(
         ? `本轮勾选技能（遵循其流程，与合规铁律冲突时以铁律为准）：\n${skillInfo.block}`
         : "",
       styleAnchorBlock,
+      lazyDecisionBlock(config),
       directorBlockOf(config, run.currentEpisode),
       "请完成：全剧大纲、每集标题与梗概、当前集完整剧本、角色/场景/道具资产清单、当前集分镜表。",
       "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
@@ -7191,7 +7247,7 @@ const lazyActions = {
 
   jjLazyUpdateRunConfig: defineAction({
     description:
-      "Edits decision-card fields on an existing lazy run (title/style/episodes/duration/aspect/fullAuto). Only later stages and episodes use the new values; finished work is not rerun.",
+      "手动调整已有懒人托管的高级设置与决策卡（剧名/集数/时长/地区/画风/画幅/通道/音乐/音色/负面词/强度/高清/全自动/画风实验室/质检阈值/技能/题材/受众/主角/冲突/梗概/大纲/假设/画风卡/锚点/导演口径）。顶层手动值为准并同步 decisionJson，重算成本预估与合规预检；只影响后续阶段与下一集，已完成的不重跑。",
     request: z.object({
       runId: z.number(),
       title: z.string().trim().max(60).optional(),
@@ -7199,26 +7255,99 @@ const lazyActions = {
       episodes: z.number().int().min(1).max(60).optional(),
       durationSec: z.number().int().min(30).max(300).optional(),
       aspect: z.enum(["9:16", "16:9", "1:1"]).optional(),
+      region: z.enum(["中国大陆", "港澳台", "海外华人", "通用"]).optional(),
+      channelMode: z.enum(["free-first", "builtin", "external"]).optional(),
+      paidConfirmed: z.boolean().optional(),
+      negative: z.string().trim().max(500).optional(),
+      promptStrength: z.number().int().min(0).max(100).optional(),
+      hd: z.boolean().optional(),
+      musicMood: z.string().trim().max(40).optional(),
+      voiceId: z.string().trim().max(80).optional(),
+      skillIds: z.array(z.number()).max(30).optional(),
       fullAuto: z.boolean().optional(),
+      autoStyleLab: z.boolean().optional(),
+      qcThreshold: z.number().int().min(0).max(100).optional(),
+      styleCard: z.string().trim().max(40).optional(),
+      styleAnchor: z.string().trim().max(500).optional(),
+      genre: z.string().trim().max(60).optional(),
+      audience: z.string().trim().max(80).optional(),
+      protagonist: z.string().trim().max(300).optional(),
+      conflict: z.string().trim().max(300).optional(),
+      logline: z.string().trim().max(300).optional(),
+      outline: z.string().trim().max(4000).optional(),
+      assumptions: z.array(z.string().trim().max(200)).max(10).optional(),
+      directorPace: z.string().trim().max(200).optional(),
+      decisionJson: z.string().max(20000).optional(),
     }),
     response: z.object({ ok: z.literal(true), message: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const run = await getLazyRun(db, args.runId);
       const config = { ...lazyConfigOf(run) };
-      if (args.title !== undefined) config.title = args.title;
-      if (args.style) config.style = args.style;
-      if (args.episodes) config.episodes = args.episodes;
-      if (args.durationSec) config.durationSec = args.durationSec;
-      if (args.aspect) config.aspect = args.aspect;
-      if (args.fullAuto !== undefined) config.fullAuto = args.fullAuto;
+      const topKeys = [
+        "title", "style", "episodes", "durationSec", "aspect", "region",
+        "channelMode", "paidConfirmed", "negative", "promptStrength", "hd",
+        "musicMood", "voiceId", "fullAuto", "autoStyleLab", "qcThreshold",
+        "styleCard", "styleAnchor",
+      ] as const;
+      for (const k of topKeys) {
+        if (args[k] !== undefined) {
+          (config as Record<string, unknown>)[k] = args[k];
+        }
+      }
+      if (args.skillIds !== undefined) {
+        const enabled = await db
+          .select()
+          .from(schema.jjSkills)
+          .where(eq(schema.jjSkills.enabled, 1));
+        config.skillIds = args.skillIds.filter((id) =>
+          enabled.some((sk) => sk.id === id),
+        );
+      }
+      /* 决策合并：先并入传入 decisionJson（保留旧 reasons/节奏表），
+         再用单字段覆盖，最后顶层手动值同步回决策防分叉。 */
+      const decision = parseJsonObject(config.decisionJson);
+      if (args.decisionJson !== undefined && args.decisionJson.trim()) {
+        Object.assign(decision, parseJsonObject(args.decisionJson));
+      }
+      for (const k of ["genre", "audience", "protagonist", "conflict", "logline", "outline"] as const) {
+        if (args[k] !== undefined) decision[k] = args[k];
+      }
+      if (args.assumptions !== undefined) {
+        decision["assumptions"] = args.assumptions.filter((x) => x.trim());
+      }
+      if (args.directorPace !== undefined) {
+        const director = parseJsonObject(JSON.stringify(decision["director"] ?? {}));
+        director["pace"] = args.directorPace;
+        decision["director"] = director;
+      }
+      /* 画风卡/锚点被显式传（含清空）时以传入为准写进决策，
+         不被 syncLazyDecision 用旧决策值补回。 */
+      if (args.styleCard !== undefined || args.styleAnchor !== undefined) {
+        const styleLab = parseJsonObject(JSON.stringify(decision["styleLab"] ?? {}));
+        if (args.styleCard !== undefined) styleLab["card"] = args.styleCard;
+        if (args.styleAnchor !== undefined) styleLab["anchor"] = args.styleAnchor;
+        decision["styleLab"] = styleLab;
+      }
+      config.decisionJson =
+        Object.keys(decision).length ? JSON.stringify(decision) : "";
+      const synced = syncLazyDecision(config);
+      const estimate = await lazyEstimate(db, synced);
+      const compliance = lazyCompliance(
+        synced,
+        `${run.story}\n${synced.title}\n${lazyDecisionBlock(synced)}`,
+      );
+      const finalTitle = synced.title || run.title;
       await updateLazyRun(ctx, db, run.id, {
-        configJson: JSON.stringify(config),
-        ...(args.title ? { title: args.title } : {}),
-        ...(args.episodes ? { totalEpisodes: args.episodes } : {}),
-        message: "决策已更新：后续阶段与下一集按新设置走，已完成的不重跑。",
+        configJson: JSON.stringify(synced),
+        title: finalTitle,
+        totalEpisodes: synced.episodes,
+        skillIdsJson: JSON.stringify(synced.skillIds),
+        costJson: JSON.stringify(estimate),
+        complianceJson: JSON.stringify(compliance),
+        message: "高级设置已保存：后续阶段与下一集按手动调整后的设置走，已完成的不重跑。",
       });
-      return { ok: true as const, message: "决策已更新，后续步骤按新设置走" };
+      return { ok: true as const, message: "高级设置已保存，后续步骤按新设置走，已完成的不重跑" };
     },
   }),
 
@@ -7245,7 +7374,12 @@ const lazyActions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       let projectId = args.projectId ?? 0;
-      let projectName = args.title.trim() || "懒人漫剧";
+      let projectName =
+        args.title.trim() ||
+        (typeof parseJsonObject(args.decisionJson)["title"] === "string"
+          ? String(parseJsonObject(args.decisionJson)["title"]).slice(0, 60)
+          : "") ||
+        "懒人漫剧";
       if (projectId > 0) {
         const rows = await db
           .select()
@@ -7274,14 +7408,17 @@ const lazyActions = {
         const fallback = skills.find((s) => s.name === "AI漫剧生产");
         if (fallback) skillIds = [fallback.id];
       }
-      const config = { ...args, projectId, skillIds };
+      const config = syncLazyDecision({ ...args, projectId, skillIds });
       const estimate = await lazyEstimate(db, config);
-      const compliance = lazyCompliance(config, `${args.story}\n${args.title}`);
+      const compliance = lazyCompliance(
+        config,
+        `${args.story}\n${config.title}\n${lazyDecisionBlock(config)}`,
+      );
       const inserted = await db
         .insert(schema.jjLazyRuns)
         .values({
           projectId,
-          title: args.title.trim() || projectName,
+          title: config.title || projectName,
           story: args.story,
           configJson: JSON.stringify(config),
           status: "draft",
@@ -7289,7 +7426,7 @@ const lazyActions = {
           progress: 0,
           message: "已建好托管记录。点「一键托管」后自动跑大纲、剧本、资产和分镜。",
           currentEpisode: 1,
-          totalEpisodes: args.episodes,
+          totalEpisodes: config.episodes,
           skillIdsJson: JSON.stringify(skillIds),
           costJson: JSON.stringify(estimate),
           complianceJson: JSON.stringify(compliance),
@@ -9781,6 +9918,10 @@ const jinjieActions = {
       }
       await db.delete(schema.jjEdges).where(eq(schema.jjEdges.projectId, args.id));
       await db.delete(schema.jjNodes).where(eq(schema.jjNodes.projectId, args.id));
+      /* 懒人托管记录随项目永久删除一并清理，避免孤儿 run。 */
+      await db
+        .delete(schema.jjLazyRuns)
+        .where(eq(schema.jjLazyRuns.projectId, args.id));
       await db
         .delete(schema.jjProjects)
         .where(eq(schema.jjProjects.id, args.id));
