@@ -274,6 +274,13 @@
       "when": 1798785963224,
       "tag": "0039_remove_2d_styles_migrate_lazy_runs_to_3d_guoman",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1798793710625,
+      "tag": "0040_lazy_compose_segments",
+      "breakpoints": true
     }
   ]
 }

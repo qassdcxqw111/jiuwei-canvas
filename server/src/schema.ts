@@ -535,3 +535,28 @@ export const jjPromptLibrary = sqliteTable("jj_prompt_library", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
 });
+
+/* 懒人整集合成分段缓存（2027-01-01 修 frame too large）：
+   逐镜段合成结果分块存这里，合成可续跑——每次动作调用只编
+   几镜（动作 120 秒上限装不下整集串行编码），全部段齐后
+   树形拼接成整集并清掉本集段行。chunk_offset=-1 是完成
+   标记行，data_base64 存 JSON {len,src} 校验完整性与素材
+   指纹（素材换了自动重编该镜）。 */
+export const jjLazyComposeSegments = sqliteTable(
+  "jj_lazy_compose_segments",
+  {
+    runId: integer("run_id").notNull(),
+    episode: integer("episode").notNull(),
+    shotIndex: integer("shot_index").notNull(),
+    chunkOffset: integer("chunk_offset").notNull(),
+    dataBase64: text("data_base64").notNull().default(""),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .default(new Date(0)),
+  },
+  (t) => [
+    primaryKey({
+      columns: [t.runId, t.episode, t.shotIndex, t.chunkOffset],
+    }),
+  ],
+);

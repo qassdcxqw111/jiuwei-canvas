@@ -9173,6 +9173,81 @@ function Canvas({
     setConfirmTidy(false);
     void applyMoves("一键整理", moves).then(() => fitView());
   };
+  /* 全景连线布局（2027-01-01 用户参考图定版）：左侧角色资产
+     （四视图设定图一列、面部特写/四视图节点一列、场景道具
+     资产一列），右侧分镜图多列、视频/配音/文本靠右，中间留
+     大片空档让连线全量展开成网。只改位置+连线显示模式，
+     不改生成引用（参考门禁角色≤2+场景1+道具1 不变）；
+     链路/泳道模式保留可切换，整理可撤销。 */
+  const panoramaLayout = () => {
+    const st = (n: (typeof nodes)[number]) => parseSettings(n);
+    const isAsset = (n: (typeof nodes)[number]) =>
+      st(n)["lazyRole"] === "asset" ||
+      n.title.trim().startsWith("资产·") ||
+      Boolean(st(n)["assetType"]);
+    const charAssets = nodes.filter(
+      (n) => isAsset(n) && (st(n)["assetType"] ?? "character") === "character",
+    );
+    const faceViews = nodes.filter((n) => st(n)["lazyRole"] === "face-view");
+    const otherAssets = nodes.filter(
+      (n) => isAsset(n) && (st(n)["assetType"] ?? "character") !== "character",
+    );
+    const shotImages = nodes
+      .filter((n) => st(n)["lazyRole"] === "shot-image")
+      .sort(
+        (a, b) =>
+          Number(st(a)["lazyEpisode"] ?? 0) - Number(st(b)["lazyEpisode"] ?? 0) ||
+          Number(st(a)["shot"] ?? 0) - Number(st(b)["shot"] ?? 0),
+      );
+    const placed = new Set<number>();
+    const moves: { id: number; x: number; y: number }[] = [];
+    const placeColumn = (
+      col: (typeof nodes)[number][],
+      x: number,
+      startY = 60,
+    ): number => {
+      let y = startY;
+      let colW = 0;
+      for (const n of col) {
+        moves.push({ id: n.id, x, y });
+        placed.add(n.id);
+        y += TITLE_H + n.h + 48;
+        colW = Math.max(colW, n.w);
+      }
+      return col.length > 0 ? colW : 0;
+    };
+    let x = 60;
+    const charW = placeColumn(charAssets, x);
+    if (charW > 0) x += charW + 70;
+    const faceW = placeColumn(faceViews, x);
+    if (faceW > 0) x += faceW + 70;
+    const otherW = placeColumn(otherAssets, x);
+    if (otherW > 0) x += otherW + 70;
+    /* 中间空档：连线全量展开的扇面区。 */
+    x += 900;
+    const rowsPerCol = 8;
+    for (let c = 0; c * rowsPerCol < shotImages.length; c++) {
+      const col = shotImages.slice(c * rowsPerCol, (c + 1) * rowsPerCol);
+      const w = placeColumn(col, x);
+      x += w + 70;
+    }
+    const rest = nodes.filter((n) => !placed.has(n.id));
+    const restOrder: Kind[] = ["video", "audio", "text", "search", "image", "stage3d"];
+    for (const kind of restOrder) {
+      const col = rest.filter((n) => n.kind === kind);
+      if (col.length === 0) continue;
+      for (let c = 0; c * rowsPerCol < col.length; c++) {
+        const slice = col.slice(c * rowsPerCol, (c + 1) * rowsPerCol);
+        const w = placeColumn(slice, x);
+        x += w + 70;
+      }
+    }
+    setEdgeMode("all");
+    void applyMoves("全景连线布局", moves).then(() => fitView());
+    setNotice(
+      "已切到全景连线：角色资产在左、分镜图在右、连线全量显示。生成参考门禁不变（角色≤2+场景1+道具1）；点「连线·全部」可切回链路模式，整理可撤销。",
+    );
+  };
   const createGroupFromSel = async () => {
     if (selNodes.length === 0) {
       setNotice("先框选要分组的节点（左下角「框选」或 Shift 拖动），再建分组");
@@ -9935,6 +10010,14 @@ function Canvas({
           className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
         >
           {edgeMode === "focus" ? "连线·链路" : edgeMode === "all" ? "连线·全部" : "连线关"}
+        </button>
+        <button
+          type="button"
+          aria-label="全景连线布局：角色资产排左列、分镜图排右列、连线全量显示成网"
+          onClick={panoramaLayout}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          全景连线
         </button>
         <button
           type="button"

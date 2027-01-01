@@ -5908,13 +5908,24 @@ async function lazyTextStage(
     const assetNode = await lazyUpsertNode(db, run, `asset-${asset.type}-${asset.name}`, {
       kind: "image",
       title: `资产·${asset.name}`,
-      prompt: `${config.style}立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG、非真人比例），${asset.description}。资产语义锚定：主体单一居中、轮廓完整、一眼可识别、标志特征清晰、简洁纯色背景、无颗粒噪点无碎屑。统一画风与色温光影，主体完整清晰，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}、平面二维、2D插画、半写实、恐怖谷、糊脸、融化五官。画面无文字、无字幕、无水印、无 logo。`,
+      /* 角色资产默认前后左右四视图设定图（2027-01-01 用户
+         参考图定版）：同图四格正/左/右/背全身+面部特写，
+         先经出图审核关审核再锁定；场景/道具仍单张锚定图。 */
+      prompt:
+        asset.type === "character"
+          ? `${config.style}立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG、非真人比例），角色四视图设定图：${asset.description}。同一角色同一服装同一发型，横版设定图四格并排：正面全身、左侧全身、右侧全身、背面全身，另带一张面部特写小图；四格人物身高一致、站姿端正、轮廓完整、标志特征清晰，简洁纯色背景、无颗粒噪点无碎屑。统一画风与色温光影，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}、平面二维、2D插画、半写实、恐怖谷、糊脸、融化五官、四格变成不同人物。画面无文字、无字幕、无水印、无 logo。`
+          : `${config.style}立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG、非真人比例），${asset.description}。资产语义锚定：主体单一居中、轮廓完整、一眼可识别、标志特征清晰、简洁纯色背景、无颗粒噪点无碎屑。统一画风与色温光影，主体完整清晰，提示词强度 ${config.promptStrength}。避免：${asset.negative || config.negative}、平面二维、2D插画、半写实、恐怖谷、糊脸、融化五官。画面无文字、无字幕、无水印、无 logo。`,
       content: asset.description,
       x: baseX + 1520,
       y: epY + i * 250,
       settings: lazyNodeSettings(run, "asset", {
         ...imageSettings,
-        aspect: asset.type === "scene" ? config.aspect : "9:16",
+        aspect:
+          asset.type === "character"
+            ? "16:9"
+            : asset.type === "scene"
+              ? config.aspect
+              : "9:16",
         assetName: asset.name,
         assetType: asset.type,
         characterPackId: packId ? String(packId) : "",
@@ -6235,7 +6246,7 @@ async function lazySpawnAgent(
       : [
           "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动参考瘦身+避坑改镜，再确认资产图/分镜图全部 reviewStatus=approved 且无失败/质检不合格节点（体检红点清零）；没清零就报告 waiting_image_review 并点名红点停止，绝不绕过出图审核关、绝不带着红点生成视频。",
           "依次生成逐镜视频（shot-video，jjGenerateVideo 后轮询 jjGetProject 直到 done/error）、逐镜配音（shot-audio，jjGenerateAudio；无台词节点跳过）、确认字幕节点存在。已 done 跳过；失败单镜只重试一次。每完成一镜用 jjLazyAgentReport 更新进度。",
-          "视频和配音齐后调用 jjLazyComposeEpisode(runId) 真合成整集（配音、烧录字幕、氛围配乐、AI生成标识、默认1080×1920/25fps）。若合成报素材缓存缺失，报告 status=paused、stage=compose，message 明确让用户打开懒人模式点「补传素材并合成」，不要假装成片完成。",
+          "视频和配音齐后反复调用 jjLazyComposeEpisode(runId) 真合成整集（可续跑：每次编几镜存段，返回 done=false 就继续调用，直到 done=true；配音、烧录字幕、氛围配乐、AI生成标识、默认1080×1920/25fps）。若合成报素材缓存缺失，报告 status=paused、stage=compose，message 明确让用户打开懒人模式点「补传素材并合成」，不要假装成片完成。",
           "合成成功后核对发布文案与过审预检节点，调用 jjLazyAgentReport：status=waiting_publish_review，stage=publish，progress=95，message 说明成片和文案待确认。绝不发布到抖音/小红书/快手/B站或任何平台。",
         ].join("\n"),
     extra,
@@ -6332,11 +6343,431 @@ async function loadLazyMediaBase64(db: DB, nodeId: number): Promise<string> {
   return rows.map((r) => r.dataBase64).join("");
 }
 
+/* 整集合成分段合成（2027-01-01 修 frame too large）：16 镜
+   视频+配音 base64 全量单帧达 40,299,537 字节超 daemon 帧
+   上限；特权调用文件系统又逐调用隔离，分块落盘再引用走不通
+   （沙箱实测写完下一调用文件消失）。改逐镜单段合成（每帧一镜
+   素材）→ 段 base64 树形拼接（每帧输入 ≤预算）。段码率按整集
+   时长自适应封顶，保证成片总 base64 不超拼接预算：目标成片
+   ≤约 18MB（base64 约 24M 字符），短集保留高码率。 */
+function lazySegmentMaxRateKbps(): number {
+  /* 段在动作侧合并 MP4，整集不跨帧，码率不用再为帧上限
+     压低；4000k 下单镜段（≤15 秒）base64 ≤约 10.4M 字符，
+     单帧安全。 */
+  return 4000;
+}
+
+/* 特权调用偶发连接重置（read ECONNRESET）：段合成/拼接都是
+   无副作用的纯计算，失败重试两次再报错。 */
+async function privilegedWithRetry<T>(fn: () => Promise<T>): Promise<T> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastError = e;
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!/ECONNRESET|ECONNREFUSED|EPIPE|socket|timed out|timeout/i.test(msg)) {
+        throw e;
+      }
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+/* MP4 段合并（2027-01-01）：逐镜段同规格（1080×1920/25fps、
+   H264+AAC），在动作侧直接合并 MP4 box（单 moov、样本表合并、
+   mdat 样本拼接），整集字节不跨特权帧——拼接帧 16.7M 字符
+   实测被 daemon 重置（read ECONNRESET），整集 base64 无法单帧
+   进出。段样本按轨连续存放，stsc/stco 各一条；elst 时长按
+   整集拉长保 A/V 同步偏移。 */
+type Mp4BoxRef = { type: string; start: number; size: number; header: number };
+function mp4Boxes(buf: Uint8Array, start: number, end: number): Mp4BoxRef[] {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const out: Mp4BoxRef[] = [];
+  let i = start;
+  while (i + 8 <= end) {
+    let size = view.getUint32(i);
+    const type = String.fromCharCode(buf[i + 4] as number, buf[i + 5] as number, buf[i + 6] as number, buf[i + 7] as number);
+    let header = 8;
+    if (size === 1) {
+      size = Number(view.getBigUint64(i + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = end - i;
+    }
+    if (size < header || i + size > end) break;
+    out.push({ type, start: i, size, header });
+    i += size;
+  }
+  return out;
+}
+function mp4Find(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+  path: string[],
+): { payloadStart: number; end: number; boxStart: number } | null {
+  let cur = { payloadStart: start, end, boxStart: start };
+  for (const p of path) {
+    const found = mp4Boxes(buf, cur.payloadStart, cur.end).find(
+      (b) => b.type === p,
+    );
+    if (!found) return null;
+    cur = {
+      payloadStart: found.start + found.header,
+      end: found.start + found.size,
+      boxStart: found.start,
+    };
+  }
+  return cur;
+}
+function mp4Box(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + payload.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(payload, 8);
+  return out;
+}
+function mp4FullBox(
+  type: string,
+  version: number,
+  payload: Uint8Array,
+): Uint8Array {
+  const body = new Uint8Array(4 + payload.length);
+  body[0] = version;
+  body.set(payload, 4);
+  return mp4Box(type, body);
+}
+function mp4U32s(values: number[]): Uint8Array {
+  const out = new Uint8Array(values.length * 4);
+  const view = new DataView(out.buffer);
+  values.forEach((v, i) => view.setUint32(i * 4, v >>> 0));
+  return out;
+}
+function concatUint8(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((a, p) => a + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+type Mp4TrackPart = {
+  handler: string;
+  tkhd: Uint8Array;
+  tkhdDuration: number;
+  edts: Uint8Array | null;
+  mdhd: Uint8Array;
+  duration: number;
+  hdlr: Uint8Array;
+  minfHead: Uint8Array;
+  stsd: Uint8Array;
+  stts: Array<[number, number]>;
+  cttsVersion: number;
+  ctts: Array<[number, number]>;
+  stss: number[] | null;
+  sizes: number[];
+  samples: Uint8Array[];
+};
+type Mp4SegmentParsed = {
+  ftyp: Uint8Array;
+  mvhd: Uint8Array;
+  mvhdDuration: number;
+  tracks: Mp4TrackPart[];
+};
+
+function parseMp4Segment(buf: Uint8Array): Mp4SegmentParsed {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const top = mp4Boxes(buf, 0, buf.length);
+  const ftypBox = top.find((b) => b.type === "ftyp");
+  const moovBox = top.find((b) => b.type === "moov");
+  if (!ftypBox || !moovBox) throw new Error("合成段不是完整的 MP4");
+  const ftyp = buf.slice(ftypBox.start, ftypBox.start + ftypBox.size);
+  const mvhdRef = mp4Find(buf, 0, buf.length, ["moov", "mvhd"]);
+  if (!mvhdRef) throw new Error("合成段缺少 mvhd");
+  const mvhd = buf.slice(mvhdRef.boxStart, mvhdRef.end);
+  const mvhdDuration =
+    buf[mvhdRef.payloadStart] === 1
+      ? Number(view.getBigUint64(mvhdRef.payloadStart + 24))
+      : view.getUint32(mvhdRef.payloadStart + 16);
+  const pairs = (ref: { payloadStart: number }): Array<[number, number]> => {
+    const count = view.getUint32(ref.payloadStart + 4);
+    const out: Array<[number, number]> = [];
+    for (let i = 0; i < count; i++) {
+      out.push([
+        view.getUint32(ref.payloadStart + 8 + i * 8),
+        view.getUint32(ref.payloadStart + 12 + i * 8),
+      ]);
+    }
+    return out;
+  };
+  const tracks: Mp4TrackPart[] = [];
+  for (const trak of mp4Boxes(
+    buf,
+    moovBox.start + moovBox.header,
+    moovBox.start + moovBox.size,
+  )) {
+    if (trak.type !== "trak") continue;
+    const tStart = trak.start + trak.header;
+    const tEnd = trak.start + trak.size;
+    const F = (path: string[]) => mp4Find(buf, tStart, tEnd, path);
+    const tkhdRef = F(["tkhd"]);
+    const mdhdRef = F(["mdia", "mdhd"]);
+    const hdlrRef = F(["mdia", "hdlr"]);
+    const minfRef = F(["mdia", "minf"]);
+    const stblRef = F(["mdia", "minf", "stbl"]);
+    if (!tkhdRef || !mdhdRef || !hdlrRef || !minfRef || !stblRef) {
+      throw new Error("合成段轨道结构不完整");
+    }
+    const S = (name: string) =>
+      mp4Find(buf, stblRef.payloadStart, stblRef.end, [name]);
+    const stsdRef = S("stsd");
+    const sttsRef = S("stts");
+    const stszRef = S("stsz");
+    const stscRef = S("stsc");
+    if (!stsdRef || !sttsRef || !stszRef || !stscRef) {
+      throw new Error("合成段样本表不完整");
+    }
+    const handler = String.fromCharCode(
+      buf[hdlrRef.payloadStart + 8] as number,
+      buf[hdlrRef.payloadStart + 9] as number,
+      buf[hdlrRef.payloadStart + 10] as number,
+      buf[hdlrRef.payloadStart + 11] as number,
+    );
+    const duration =
+      buf[mdhdRef.payloadStart] === 1
+        ? Number(view.getBigUint64(mdhdRef.payloadStart + 24))
+        : view.getUint32(mdhdRef.payloadStart + 16);
+    const tkhdDuration =
+      buf[tkhdRef.payloadStart] === 1
+        ? Number(view.getBigUint64(tkhdRef.payloadStart + 28))
+        : view.getUint32(tkhdRef.payloadStart + 20);
+    const edtsRef = F(["edts"]);
+    const minfHeadParts: Uint8Array[] = [];
+    for (const b of mp4Boxes(buf, minfRef.payloadStart, minfRef.end)) {
+      if (["vmhd", "smhd", "dinf"].includes(b.type)) {
+        minfHeadParts.push(buf.slice(b.start, b.start + b.size));
+      }
+    }
+    const cttsRef = S("ctts");
+    const stssRef = S("stss");
+    let stss: number[] | null = null;
+    if (stssRef) {
+      const count = view.getUint32(stssRef.payloadStart + 4);
+      stss = Array.from({ length: count }, (_, i) =>
+        view.getUint32(stssRef.payloadStart + 8 + i * 4),
+      );
+    }
+    const sampleSize = view.getUint32(stszRef.payloadStart + 4);
+    const sampleCount = view.getUint32(stszRef.payloadStart + 8);
+    const sizes =
+      sampleSize > 0
+        ? new Array<number>(sampleCount).fill(sampleSize)
+        : Array.from({ length: sampleCount }, (_, i) =>
+            view.getUint32(stszRef.payloadStart + 12 + i * 4),
+          );
+    const stscCount = view.getUint32(stscRef.payloadStart + 4);
+    const stsc = Array.from({ length: stscCount }, (_, i) => ({
+      firstChunk: view.getUint32(stscRef.payloadStart + 8 + i * 12),
+      perChunk: view.getUint32(stscRef.payloadStart + 12 + i * 12),
+    }));
+    const stcoRef = S("stco");
+    const co64Ref = S("co64");
+    let chunkOffsets: number[] = [];
+    if (stcoRef) {
+      const count = view.getUint32(stcoRef.payloadStart + 4);
+      chunkOffsets = Array.from({ length: count }, (_, i) =>
+        view.getUint32(stcoRef.payloadStart + 8 + i * 4),
+      );
+    } else if (co64Ref) {
+      const count = view.getUint32(co64Ref.payloadStart + 4);
+      chunkOffsets = Array.from({ length: count }, (_, i) =>
+        Number(view.getBigUint64(co64Ref.payloadStart + 8 + i * 8)),
+      );
+    } else {
+      throw new Error("合成段缺少 chunk 偏移表");
+    }
+    const samples: Uint8Array[] = [];
+    let sampleIdx = 0;
+    chunkOffsets.forEach((chunkOff, ci) => {
+      let perChunk = 0;
+      for (const entry of stsc) {
+        if (entry.firstChunk <= ci + 1) perChunk = entry.perChunk;
+      }
+      let pos = chunkOff;
+      for (let k = 0; k < perChunk; k++) {
+        const sz = sizes[sampleIdx] as number;
+        samples.push(buf.slice(pos, pos + sz));
+        pos += sz;
+        sampleIdx++;
+      }
+    });
+    if (sampleIdx !== sizes.length) {
+      throw new Error("合成段样本数对不上");
+    }
+    tracks.push({
+      handler,
+      tkhd: buf.slice(tkhdRef.boxStart, tkhdRef.end),
+      tkhdDuration,
+      edts: edtsRef ? buf.slice(edtsRef.boxStart, edtsRef.end) : null,
+      mdhd: buf.slice(mdhdRef.boxStart, mdhdRef.end),
+      duration,
+      hdlr: buf.slice(hdlrRef.boxStart, hdlrRef.end),
+      minfHead: concatUint8(minfHeadParts),
+      stsd: buf.slice(stsdRef.boxStart, stsdRef.end),
+      stts: pairs(sttsRef),
+      cttsVersion: cttsRef ? (buf[cttsRef.payloadStart] as number) : 0,
+      ctts: cttsRef ? pairs(cttsRef) : [],
+      stss,
+      sizes,
+      samples,
+    });
+  }
+  if (tracks.length === 0) throw new Error("合成段没有轨道");
+  return { ftyp, mvhd, mvhdDuration, tracks };
+}
+
+function mergeMp4Segments(segmentBytes: Uint8Array[]): Uint8Array {
+  if (segmentBytes.length === 1) return segmentBytes[0] as Uint8Array;
+  const segs = segmentBytes.map(parseMp4Segment);
+  const first = segs[0] as Mp4SegmentParsed;
+  const handlers = first.tracks.map((t) => t.handler);
+  const mergedTracks = handlers.map((h, hi) =>
+    segs.map((s) => {
+      const part = s.tracks[hi] as Mp4TrackPart;
+      if (!part || part.handler !== h) {
+        throw new Error("合成段轨道不一致，拼接不了");
+      }
+      return part;
+    }),
+  );
+  const totalMvhdDuration = segs.reduce((a, s) => a + s.mvhdDuration, 0);
+  const buildMoov = (chunkOffsets: number[]): Uint8Array => {
+    const mvhd = first.mvhd.slice();
+    const mvView = new DataView(mvhd.buffer, mvhd.byteOffset, mvhd.byteLength);
+    if (mvhd[8] === 1) mvView.setBigUint64(8 + 24, BigInt(totalMvhdDuration));
+    else mvView.setUint32(8 + 16, totalMvhdDuration);
+    const trakBoxes: Uint8Array[] = [];
+    mergedTracks.forEach((parts, ti) => {
+      const head = parts[0] as Mp4TrackPart;
+      const totalDuration = parts.reduce((a, p) => a + p.duration, 0);
+      const totalTkhd = parts.reduce((a, p) => a + p.tkhdDuration, 0);
+      const tkhd = head.tkhd.slice();
+      const tkView = new DataView(tkhd.buffer, tkhd.byteOffset, tkhd.byteLength);
+      if (tkhd[8] === 1) tkView.setBigUint64(8 + 28, BigInt(totalTkhd));
+      else tkView.setUint32(8 + 20, totalTkhd);
+      const mdhd = head.mdhd.slice();
+      const mdView = new DataView(mdhd.buffer, mdhd.byteOffset, mdhd.byteLength);
+      if (mdhd[8] === 1) mdView.setBigUint64(8 + 24, BigInt(totalDuration));
+      else mdView.setUint32(8 + 16, totalDuration);
+      let edts = head.edts ? head.edts.slice() : new Uint8Array(0);
+      if (edts.length > 24) {
+        const eView = new DataView(edts.buffer, edts.byteOffset, edts.byteLength);
+        const delta = totalTkhd - head.tkhdDuration;
+        if (edts[16] === 1) {
+          eView.setBigUint64(24, eView.getBigUint64(24) + BigInt(delta));
+        } else {
+          eView.setUint32(24, eView.getUint32(24) + delta);
+        }
+      }
+      const mergeRuns = (
+        entries: Array<[number, number]>,
+      ): Array<[number, number]> => {
+        const out: Array<[number, number]> = [];
+        for (const [cnt, val] of entries) {
+          const last = out[out.length - 1];
+          if (last && last[1] === val) last[0] += cnt;
+          else out.push([cnt, val]);
+        }
+        return out;
+      };
+      const stts = mergeRuns(parts.flatMap((p) => p.stts));
+      const sttsBox = mp4FullBox(
+        "stts",
+        0,
+        concatUint8([mp4U32s([stts.length]), mp4U32s(stts.flat())]),
+      );
+      const ctts = mergeRuns(
+        parts.flatMap((p) =>
+          p.ctts.length > 0 ? p.ctts : [[p.sizes.length, 0] as [number, number]],
+        ),
+      );
+      const cttsBox = ctts.some(([, off]) => off !== 0)
+        ? mp4FullBox(
+            "ctts",
+            head.cttsVersion,
+            concatUint8([mp4U32s([ctts.length]), mp4U32s(ctts.flat())]),
+          )
+        : new Uint8Array(0);
+      let stssBox = new Uint8Array(0);
+      if (parts.some((p) => p.stss !== null)) {
+        const sync: number[] = [];
+        let base = 0;
+        for (const p of parts) {
+          if (p.stss === null) {
+            for (let i = 1; i <= p.sizes.length; i++) sync.push(base + i);
+          } else {
+            for (const s of p.stss) sync.push(base + s);
+          }
+          base += p.sizes.length;
+        }
+        stssBox = mp4FullBox(
+          "stss",
+          0,
+          concatUint8([mp4U32s([sync.length]), mp4U32s(sync)]),
+        );
+      }
+      const sizes = parts.flatMap((p) => p.sizes);
+      const stszBox = mp4FullBox(
+        "stsz",
+        0,
+        concatUint8([mp4U32s([0, sizes.length]), mp4U32s(sizes)]),
+      );
+      const stscBox = mp4FullBox("stsc", 0, mp4U32s([1, 1, sizes.length, 1]));
+      const stcoBox = mp4FullBox(
+        "stco",
+        0,
+        mp4U32s([1, chunkOffsets[ti] as number]),
+      );
+      const stbl = mp4Box(
+        "stbl",
+        concatUint8([head.stsd, sttsBox, stssBox, cttsBox, stscBox, stszBox, stcoBox]),
+      );
+      const minf = mp4Box("minf", concatUint8([head.minfHead, stbl]));
+      const mdia = mp4Box("mdia", concatUint8([mdhd, head.hdlr, minf]));
+      trakBoxes.push(mp4Box("trak", concatUint8([tkhd, edts, mdia])));
+    });
+    return mp4Box("moov", concatUint8([mvhd, ...trakBoxes]));
+  };
+  const mdatParts: Uint8Array[] = [];
+  const chunkRel: number[] = [];
+  let mdatLen = 0;
+  for (const parts of mergedTracks) {
+    chunkRel.push(mdatLen);
+    for (const p of parts) {
+      for (const sample of p.samples) {
+        mdatParts.push(sample);
+        mdatLen += sample.length;
+      }
+    }
+  }
+  const moovDummy = buildMoov(mergedTracks.map(() => 0));
+  const mdatStart = first.ftyp.length + moovDummy.length + 8;
+  const moov = buildMoov(chunkRel.map((r) => mdatStart + r));
+  return concatUint8([first.ftyp, moov, mp4Box("mdat", concatUint8(mdatParts))]);
+}
+
 async function composeLazyRun(
   ctx: Ctx,
   db: DB,
   runIn: LazyRunRow,
-): Promise<{ ok: boolean; nodeId: number; message: string; width: number; height: number; durationSec: number }> {
+): Promise<{ ok: boolean; done: boolean; nodeId: number; message: string; width: number; height: number; durationSec: number }> {
   const run = runIn;
   const config = lazyConfigOf(run);
   const nodes = await lazyRunNodes(db, run);
@@ -6371,7 +6802,7 @@ async function composeLazyRun(
       message,
       error: message,
     });
-    return { ok: false, nodeId: finalNode.id, message, width: 0, height: 0, durationSec: 0 };
+    return { ok: false, done: false, nodeId: finalNode.id, message, width: 0, height: 0, durationSec: 0 };
   }
   await updateLazyRun(ctx, db, run.id, {
     status: "running",
@@ -6383,46 +6814,202 @@ async function composeLazyRun(
   const width = config.aspect === "16:9" ? 1920 : 1080;
   const height =
     config.aspect === "9:16" ? 1920 : config.aspect === "16:9" ? 1080 : 1080;
-  const clips = await Promise.all(videos.map(async (video) => {
-    const s = parseSettings(video);
-    const shot = Number(s["shot"] ?? 0);
-    const audio = audios.get(shot);
-    const subtitle = [s["narration"], s["dialogue"]]
-      .map((x) => (x ?? "").trim())
-      .filter(Boolean)
-      .join("。");
-    return {
-      videoFileId: lazyMediaFileId(video),
-      voiceFileId:
-        audio && audio.status === "done" && audio.blobKey
-          ? lazyMediaFileId(audio)
-          : "",
-      videoBase64: await loadLazyMediaBase64(db, video.id),
-      voiceBase64:
-        audio && audio.status === "done" && audio.blobKey
-          ? await loadLazyMediaBase64(db, audio.id)
-          : "",
-      durationSec: Math.min(
+  const token = lazyComposeToken(run);
+  try {
+    /* 逐镜单段合成：每帧只带一镜视频+配音，远低于帧上限。
+       缓存缺失就地报错点名镜号，落 paused/compose 等补传。 */
+    const durations = videos.map((video) => {
+      const s = parseSettings(video);
+      return Math.min(
         15,
         Math.max(3, Number(s["durationSec"] ?? 7.5) || 7.5),
-      ),
-      subtitle,
+      );
+    });
+    const totalSec = durations.reduce((a, b) => a + b, 0);
+    const maxRateKbps = lazySegmentMaxRateKbps();
+    type ClipInput = {
+      videoBase64: string;
+      voiceBase64: string;
+      subtitle: string;
+      durationSec: number;
+      startSec: number;
+      src: string;
     };
-  }));
-  try {
-    const composed = await ctx.executePrivileged(
-      privileged.composeLazyEpisode,
-      {
-        token: lazyComposeToken(run),
+    const clipInputs: ClipInput[] = [];
+    let startSec = 0;
+    for (let i = 0; i < videos.length; i++) {
+      const video = videos[i] as NodeRow;
+      const s = parseSettings(video);
+      const shot = Number(s["shot"] ?? 0);
+      const audio = audios.get(shot);
+      const subtitle = [s["narration"], s["dialogue"]]
+        .map((x) => (x ?? "").trim())
+        .filter(Boolean)
+        .join("。");
+      const videoBase64 = await loadLazyMediaBase64(db, video.id);
+      if (!videoBase64) {
+        throw new Error(
+          `第 ${i + 1} 镜视频素材不在合成缓存里（${video.title}），请打开懒人模式点「补传素材并合成」`,
+        );
+      }
+      if (videoBase64.length > 16_000_000) {
+        throw new Error(
+          `第 ${i + 1} 镜视频素材太大（约 ${Math.round(videoBase64.length / 4 * 3 / 1024 / 1024)}MB），单镜合成装不下，请只重做这一镜短一点的视频`,
+        );
+      }
+      let voiceBase64 = "";
+      if (audio && audio.status === "done" && audio.blobKey) {
+        voiceBase64 = await loadLazyMediaBase64(db, audio.id);
+        if (!voiceBase64) {
+          throw new Error(
+            `第 ${i + 1} 镜配音素材不在合成缓存里（${audio.title}），请打开懒人模式点「补传素材并合成」`,
+          );
+        }
+      }
+      clipInputs.push({
+        videoBase64,
+        voiceBase64,
+        subtitle,
+        durationSec: durations[i] as number,
+        startSec,
+        src: `${video.blobKey ?? ""}|${audio?.blobKey ?? ""}|${maxRateKbps}|${width}x${height}|${subtitle}`,
+      });
+      startSec += durations[i] as number;
+    }
+    /* 已合成段从段缓存读回（素材指纹对不上视为未合成）；
+       本次调用最多新编 3 镜就返回进度，调用方循环调用续跑
+       ——动作 120 秒上限装不下整集串行编码。 */
+    const segRows = await db
+      .select()
+      .from(schema.jjLazyComposeSegments)
+      .where(
+        and(
+          eq(schema.jjLazyComposeSegments.runId, run.id),
+          eq(schema.jjLazyComposeSegments.episode, run.currentEpisode),
+        ),
+      )
+      .orderBy(
+        asc(schema.jjLazyComposeSegments.shotIndex),
+        asc(schema.jjLazyComposeSegments.chunkOffset),
+      );
+    const storedSegs = new Map<number, string>();
+    {
+      const byShot = new Map<number, typeof segRows>();
+      for (const row of segRows) {
+        const list = byShot.get(row.shotIndex) ?? [];
+        list.push(row);
+        byShot.set(row.shotIndex, list);
+      }
+      for (const [shotIndex, rows] of byShot) {
+        const marker = rows.find((r) => r.chunkOffset === -1);
+        const clip = clipInputs[shotIndex];
+        if (!marker || !clip) continue;
+        try {
+          const meta = JSON.parse(marker.dataBase64) as {
+            len?: number;
+            src?: string;
+          };
+          if (meta.src !== clip.src) continue;
+          const joined = rows
+            .filter((r) => r.chunkOffset >= 0)
+            .sort((a, b) => a.chunkOffset - b.chunkOffset)
+            .map((r) => r.dataBase64)
+            .join("");
+          if (joined.length === meta.len && joined.length > 0) {
+            storedSegs.set(shotIndex, joined);
+          }
+        } catch {
+          /* 标记行损坏视为未合成，重编该镜。 */
+        }
+      }
+    }
+    const missingIdx = clipInputs
+      .map((_, i) => i)
+      .filter((i) => !storedSegs.has(i));
+    const batchIdx = missingIdx.slice(0, 3);
+    for (const i of batchIdx) {
+      const clip = clipInputs[i] as ClipInput;
+      const seg = await privilegedWithRetry(() =>
+        ctx.executePrivileged(privileged.composeLazySegment, {
+          token: `${token}-seg${i + 1}`,
+          width,
+          height,
+          fps: 25,
+          musicMood: config.musicMood,
+          maxRateKbps,
+          startSec: clip.startSec,
+          totalSec,
+          videoBase64: clip.videoBase64,
+          voiceBase64: clip.voiceBase64,
+          durationSec: clip.durationSec,
+          subtitle: clip.subtitle,
+        }),
+      );
+      if (!seg.dataBase64) {
+        throw new Error(`第 ${i + 1} 镜合成段是空的`);
+      }
+      await db
+        .delete(schema.jjLazyComposeSegments)
+        .where(
+          and(
+            eq(schema.jjLazyComposeSegments.runId, run.id),
+            eq(schema.jjLazyComposeSegments.episode, run.currentEpisode),
+            eq(schema.jjLazyComposeSegments.shotIndex, i),
+          ),
+        );
+      const chunkChars = 1_500_000;
+      for (let off = 0; off < seg.dataBase64.length; off += chunkChars) {
+        await db.insert(schema.jjLazyComposeSegments).values({
+          runId: run.id,
+          episode: run.currentEpisode,
+          shotIndex: i,
+          chunkOffset: off,
+          dataBase64: seg.dataBase64.slice(off, off + chunkChars),
+          updatedAt: new Date(),
+        });
+      }
+      await db.insert(schema.jjLazyComposeSegments).values({
+        runId: run.id,
+        episode: run.currentEpisode,
+        shotIndex: i,
+        chunkOffset: -1,
+        dataBase64: JSON.stringify({
+          len: seg.dataBase64.length,
+          src: clip.src,
+        }),
+        updatedAt: new Date(),
+      });
+      storedSegs.set(i, seg.dataBase64);
+    }
+    const doneCount = storedSegs.size;
+    if (doneCount < clipInputs.length) {
+      const message = `正在合成整集：已合成 ${doneCount}/${clipInputs.length} 镜，继续合成中…（关页面后点「只重试合成」可续跑，已合成镜不重编）`;
+      await updateLazyRun(ctx, db, run.id, {
+        status: "paused",
+        stage: "compose",
+        progress: 88 + Math.round((doneCount / clipInputs.length) * 6),
+        message,
+        error: "",
+      });
+      return {
+        ok: true,
+        done: false,
+        nodeId: finalNode.id,
+        message,
         width,
         height,
-        fps: 25,
-        musicMood: config.musicMood,
-        clips,
-      },
+        durationSec: totalSec,
+      };
+    }
+    let segments: string[] = clipInputs.map(
+      (_, i) => storedSegs.get(i) as string,
     );
-    const bytes = base64ToBytes(composed.dataBase64);
+    /* 段齐后在动作侧合并 MP4（整集字节不跨特权帧）。 */
+    const bytes = mergeMp4Segments(
+      segments.map((seg) => base64ToBytes(seg)),
+    );
     if (bytes.length === 0) throw new Error("合成产物是空的");
+    const composed = { width, height, durationSec: totalSec };
     const key = `videos/lazy-final-${run.id}-ep${run.currentEpisode}-${Date.now()}`;
     await ctx.blobs.put(key, bytes, { contentType: "video/mp4" });
     const oldKey = finalNode.blobKey;
@@ -6457,8 +7044,18 @@ async function composeLazyRun(
       error: "",
       finalNodeId: finalNode.id,
     });
+    await db
+      .delete(schema.jjLazyComposeSegments)
+      .where(
+        and(
+          eq(schema.jjLazyComposeSegments.runId, run.id),
+          eq(schema.jjLazyComposeSegments.episode, run.currentEpisode),
+        ),
+      )
+      .catch(() => undefined);
     return {
       ok: true,
+      done: true,
       nodeId: finalNode.id,
       message,
       width: composed.width,
@@ -6474,7 +7071,7 @@ async function composeLazyRun(
       message: `合成停在这里：${message}`,
       error: message,
     });
-    return { ok: false, nodeId: finalNode.id, message, width: 0, height: 0, durationSec: 0 };
+    return { ok: false, done: false, nodeId: finalNode.id, message, width: 0, height: 0, durationSec: 0 };
   }
 }
 
@@ -6649,7 +7246,7 @@ async function lazyDocsOf(db: DB, run: LazyRunRow): Promise<{ docs: LazyDoc[]; m
   const assetPlan = assets.map((a) => {
     const s = parseSettings(a);
     const usedIn = shotImages.filter((n) => (parseSettings(n)["assetNames"] ?? "").split("、").includes(s["assetName"] ?? "")).map((n) => `镜${parseSettings(n)["shot"]}`);
-    return `- ${s["assetType"] === "character" ? "角色" : s["assetType"] === "scene" ? "场景" : "道具"}「${s["assetName"] ?? a.title}」：${s["assetType"] === "character" ? "三视图身份参考（正/侧/背各1张，身份参考≠首帧）" : "单张环境参考"}，尺寸 ${s["aspect"] ?? config.aspect}，由生图通道生成，状态 ${a.status}，用于 ${usedIn.length ? usedIn.join("、") : "暂未被分镜引用"}`;
+    return `- ${s["assetType"] === "character" ? "角色" : s["assetType"] === "scene" ? "场景" : "道具"}「${s["assetName"] ?? a.title}」：${s["assetType"] === "character" ? "前后左右四视图设定图（正/左/右/背全身+面部特写同图，身份参考≠首帧）" : "单张环境参考"}，尺寸 ${s["aspect"] ?? config.aspect}，由生图通道生成，状态 ${a.status}，用于 ${usedIn.length ? usedIn.join("、") : "暂未被分镜引用"}`;
   });
   const docs: LazyDoc[] = [
     { name: `第${ep}集-剧本.md`, markdown: `# 《${title}》第${ep}集剧本\n\n> 创作事实 1/5 · 故事：${run.story}\n\n${script?.content || "（剧本尚未生成）"}\n` },
@@ -8283,7 +8880,7 @@ const lazyActions = {
 
   jjLazyFaceLock: defineAction({
     description:
-      "角色捏脸+三视图锁定：保存捏脸参数（脸型/五官/发型/识别色/标志物）到角色锁定包；用户审核通过（approved=true）后一键生成正/侧/背三视图锁定节点，之后每镜自动带身份参考（连线+锁词注入），换装不换脸。未审核只存参数不锁定。",
+      "角色捏脸+四视图锁定：保存捏脸参数（脸型/五官/发型/识别色/标志物）到角色锁定包；用户审核通过（approved=true）后一键生成正/左/右/背四视图+面部特写锁定节点，并自动连到该角色出现的分镜图，之后每镜自动带身份参考（连线+锁词注入），换装不换脸。未审核只存参数不锁定。",
     request: z.object({
       runId: z.number(),
       packId: z.number(),
@@ -8337,21 +8934,23 @@ const lazyActions = {
       }).where(eq(schema.jjCharacterPacks.id, pack.id));
       if (!args.approved) {
         ctx.invalidateQueries();
-        return { ok: true, nodeIds: [], message: `捏脸参数已存入「${pack.name}」角色卡，待你审核；审核通过后点「锁定并生成三视图」。` };
+        return { ok: true, nodeIds: [], message: `捏脸参数已存入「${pack.name}」角色卡，待你审核；审核通过后点「锁定并生成四视图」。` };
       }
       const identity = [savedFace, savedFeatures, savedHair, savedColor ? `识别色${savedColor}` : "", savedSignatureBase].filter(Boolean).join("，");
       const views = [
-        { key: "front", label: "正面", desc: "正面半身，面部完整清晰，正视镜头" },
-        { key: "side", label: "侧面", desc: "左侧面半身，轮廓与发型层次清晰" },
-        { key: "back", label: "背面", desc: "背面半身，发型与服装背部结构清晰" },
+        { key: "front", label: "正面", desc: "正面全身，面部完整清晰，正视镜头" },
+        { key: "left", label: "左侧", desc: "左侧全身，轮廓与发型层次清晰" },
+        { key: "right", label: "右侧", desc: "右侧全身，轮廓与服装侧面结构清晰" },
+        { key: "back", label: "背面", desc: "背面全身，发型与服装背部结构清晰" },
+        { key: "face", label: "面部特写", desc: "面部特写，五官与标志特征清晰" },
       ];
       const nodeIds: number[] = [];
       for (let i = 0; i < views.length; i++) {
         const v = views[i] as (typeof views)[number];
         const node = await lazyUpsertNode(db, run, `face-${pack.id}-${v.key}`, {
           kind: "image",
-          title: `三视图·${pack.name.split("·").pop() ?? pack.name}·${v.label}`,
-          prompt: `${config.style}立体建模（非平面二维插画），角色三视图锁定包${v.label}：${identity}。${v.desc}，纯色干净背景，同一角色同一服装，身份参考图（不是分镜首帧）。${config.styleAnchor}。画面无文字、无水印。`,
+          title: `四视图·${pack.name.split("·").pop() ?? pack.name}·${v.label}`,
+          prompt: `${config.style}立体建模（非平面二维插画），角色四视图锁定包${v.label}：${identity}。${v.desc}，纯色干净背景，同一角色同一服装同一发型，身份参考图（不是分镜首帧）。${config.styleAnchor}。画面无文字、无水印。`,
           content: `身份参考：${identity}`,
           x: 400 + i * 360,
           y: -520,
@@ -8360,13 +8959,32 @@ const lazyActions = {
             aspect: "9:16",
             model: "外部模型",
           }),
-          tags: ["懒人模式", "三视图锁定"],
+          tags: ["懒人模式", "四视图锁定"],
           preserveMediaPrompt: true,
         });
         nodeIds.push(node.id);
       }
+      /* 锁定后自动连到该角色出现的分镜图（全景连线网的
+         数据基础；生成参考门禁仍按角色≤2+场景1+道具1
+         在生成时裁剪，只连线不等于全量喂参考）。 */
+      const charName = pack.name.split("·").pop() ?? pack.name;
+      const runNodes = await lazyRunNodes(db, run);
+      const shotImages = runNodes.filter(
+        (n) =>
+          parseSettings(n)["lazyRole"] === "shot-image" &&
+          (parseSettings(n)["assetNames"] ?? "")
+            .split("、")
+            .includes(charName),
+      );
+      let linkedShots = 0;
+      for (const shotImage of shotImages) {
+        for (const viewNodeId of nodeIds) {
+          await lazyEnsureEdge(db, run.projectId, viewNodeId, shotImage.id);
+        }
+        linkedShots++;
+      }
       ctx.invalidateQueries();
-      return { ok: true, nodeIds, message: `已锁定「${pack.name}」并生成正/侧/背三视图节点（${nodeIds.join("、")}）。在画布或审核关逐张生成审核，之后每镜自动带身份参考，换装不换脸；生成走免费优先通道，付费未确认不调用。` };
+      return { ok: true, nodeIds, message: `已锁定「${pack.name}」并生成正/左/右/背四视图+面部特写节点（${nodeIds.join("、")}），已自动连到${charName}出现的 ${linkedShots} 张分镜图。在画布或审核关逐张生成审核，之后每镜自动带身份参考，换装不换脸；生成走免费优先通道，付费未确认不调用。` };
     },
   }),
 
@@ -9593,18 +10211,18 @@ const lazyActions = {
       runId: z.number(),
       stage: z.enum(["text", "images", "media", "compose"]),
     }),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
-    privileged: [privileged.composeLazyEpisode],
+    response: z.object({ ok: z.boolean(), done: z.boolean(), message: z.string() }),
+    privileged: [privileged.composeLazySegment],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       let run = await getLazyRun(db, args.runId);
       if (run.status === "running") {
-        return { ok: true, message: "托管已在运行中，不重复重试/派任务；先暂停再重试本阶段。" };
+        return { ok: true, done: false, message: "托管已在运行中，不重复重试/派任务；先暂停再重试本阶段。" };
       }
       if (args.stage === "text") {
         try {
           run = await lazyTextStage(ctx, db, run, false);
-          return { ok: run.status !== "failed", message: run.message };
+          return { ok: run.status !== "failed", done: run.status !== "failed", message: run.message };
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           await updateLazyRun(ctx, db, run.id, {
@@ -9612,12 +10230,12 @@ const lazyActions = {
             error: message,
             message: `文本阶段重试失败：${message}`,
           });
-          return { ok: false, message };
+          return { ok: false, done: false, message };
         }
       }
       if (args.stage === "images") {
         run = await lazySpawnAgent(ctx, db, run, "images");
-        return { ok: run.status !== "failed", message: run.message };
+        return { ok: run.status !== "failed", done: run.status !== "failed", message: run.message };
       }
       if (args.stage === "media") {
         const nodes = await lazyArchNodes(db, run);
@@ -9638,6 +10256,7 @@ const lazyActions = {
         if (images.length === 0 || notReady.length > 0) {
           return {
             ok: false,
+            done: false,
             message:
               images.length === 0
                 ? "还没有资产图/分镜图，不能绕过出图审核关做视频，请先出图并审核。"
@@ -9645,10 +10264,10 @@ const lazyActions = {
           };
         }
         run = await lazySpawnAgent(ctx, db, run, "media");
-        return { ok: run.status !== "failed", message: run.message };
+        return { ok: run.status !== "failed", done: run.status !== "failed", message: run.message };
       }
       const composed = await composeLazyRun(ctx, db, run);
-      return { ok: composed.ok, message: composed.message };
+      return { ok: composed.ok, done: composed.done, message: composed.message };
     },
   }),
 
@@ -9793,17 +10412,18 @@ const lazyActions = {
 
   jjLazyComposeEpisode: defineAction({
     description:
-      "Composes the current lazy episode with ffmpeg from cached shot videos/voices: burned subtitles, local ambient music, AI生成 label, 25fps and 1080×1920 for vertical. Stops at publish confirmation and never publishes.",
+      "Composes the current lazy episode resumably: each call encodes up to 3 missing shot segments (voice, burned subtitles, ambient music, AI生成 label, 25fps, 1080×1920 vertical) and stores them; call repeatedly until done=true, when segments are joined and the run stops at publish confirmation. Never publishes.",
     request: z.object({ runId: z.number() }),
     response: z.object({
       ok: z.boolean(),
+      done: z.boolean(),
       nodeId: z.number(),
       message: z.string(),
       width: z.number(),
       height: z.number(),
       durationSec: z.number(),
     }),
-    privileged: [privileged.composeLazyEpisode],
+    privileged: [privileged.composeLazySegment],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const run = await getLazyRun(db, args.runId);

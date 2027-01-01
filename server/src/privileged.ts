@@ -9,7 +9,15 @@
 // 家目录的路径（如 workspace/xxx.mp4），在这里统一解析。
 
 import { execFile } from "node:child_process";
-import { mkdir, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -88,60 +96,38 @@ export const privileged = definePrivilegedContracts({
     }),
     timeoutMs: 30_000,
   },
-  /* 懒人模式整集合成（2027-01-01）：生成完成时服务端手里有媒体
-     字节，顺手按 run/集缓存到宿主临时目录；合成时 ffmpeg 真拼接
-     逐镜视频、逐镜配音、烧录字幕、本地氛围配乐与 AI 生成标识，
-     默认 1080×1920/25fps。token/fileId 都做白名单校验，产物仍走
-     readVideoChunk 读回存 blob。缓存缺失时动作侧如实报错并让页面
-     端补传，不假装合成成功。 */
-  writeLazyMediaChunk: {
-    request: z.object({
-      token: z.string().min(1).max(80),
-      fileId: z.string().min(1).max(80),
-      offset: z.number().int().min(0),
-      dataBase64: z.string().min(1).max(8_000_000),
-    }),
-    response: z.object({ bytesWritten: z.number() }),
-    timeoutMs: 60_000,
-  },
-  composeLazyEpisode: {
+
+  /* 懒人整集合成分段合成（2027-01-01 修 frame too large）：
+     实测特权调用文件系统逐调用隔离（写完下一调用文件即消失，
+     含 workspace 路径），分块落盘再引用合成走不通；整集素材
+     全量单帧 40,299,537 字节又超 daemon 帧上限。改逐镜单段
+     合成（每帧只带一镜视频+配音，远低于上限）→ 动作侧树形
+     拼接段（每帧输入有预算上限）。段内含配音、烧录字幕、
+     氛围配乐（按全局时间轴截取保连续）与 AI 生成标识，
+     默认 1080×1920/25fps。 */
+  composeLazySegment: {
     request: z.object({
       token: z.string().min(1).max(80),
       width: z.number().int().min(240).max(2160),
       height: z.number().int().min(240).max(3840),
       fps: z.number().int().min(12).max(60),
       musicMood: z.string().max(40),
-      clips: z
-        .array(
-          z.object({
-            videoFileId: z.string().min(1).max(80),
-            voiceFileId: z.string().max(80),
-            videoBase64: z.string().max(48_000_000).default(""),
-            voiceBase64: z.string().max(16_000_000).default(""),
-            durationSec: z.number().min(1).max(30),
-            subtitle: z.string().max(500),
-          }),
-        )
-        .min(1)
-        .max(40),
+      maxRateKbps: z.number().int().min(600).max(8000),
+      startSec: z.number().min(0).max(3600),
+      totalSec: z.number().min(1).max(3600),
+      videoBase64: z.string().min(1).max(16_000_000),
+      voiceBase64: z.string().max(4_000_000).default(""),
+      durationSec: z.number().min(1).max(30),
+      subtitle: z.string().max(500),
     }),
     response: z.object({
-      outPath: z.string(),
       size: z.number(),
       width: z.number(),
       height: z.number(),
       durationSec: z.number(),
       dataBase64: z.string(),
     }),
-    timeoutMs: 900_000,
-  },
-  removeLazyMedia: {
-    request: z.object({
-      token: z.string().min(1).max(80),
-      fileId: z.string().max(80).default(""),
-    }),
-    response: z.object({ ok: z.literal(true) }),
-    timeoutMs: 30_000,
+    timeoutMs: 300_000,
   },
   makeLazyMusic: {
     request: z.object({
@@ -259,13 +245,6 @@ function lazyMediaDir(token: string): string {
      可读；token/fileId 白名单防穿越，合成/配乐读回后由动作侧
      清理。目录在 workspace 根下隐藏，不进任何项目数据。 */
   return resolve(homedir(), "workspace", ".jj-lazy-media", token);
-}
-
-function lazyMediaPath(token: string, fileId: string): string {
-  if (!/^[a-zA-Z0-9._-]{1,80}$/.test(fileId) || fileId.includes("..")) {
-    throw new Error("懒人模式素材标识不对");
-  }
-  return resolve(lazyMediaDir(token), fileId);
 }
 
 function assTime(sec: number): string {
@@ -495,36 +474,166 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     return { ok: true as const };
   },
 
-  async writeLazyMediaChunk(args) {
+  async composeLazySegment(args) {
     const dir = lazyMediaDir(args.token);
     await mkdir(dir, { recursive: true });
-    const filePath = lazyMediaPath(args.token, args.fileId);
-    const bytes = Buffer.from(args.dataBase64, "base64");
-    const handle = await open(filePath, args.offset === 0 ? "w" : "r+");
-    try {
-      const { bytesWritten } = await handle.write(
-        bytes,
-        0,
-        bytes.length,
-        args.offset,
-      );
-      return { bytesWritten };
-    } finally {
-      await handle.close();
-    }
-  },
+    const out = resolve(dir, "segment.mp4");
+    const dur = args.durationSec;
+    const start = args.startSec;
+    const total = Math.max(args.totalSec, start + dur);
 
-  async removeLazyMedia(args) {
-    if (args.fileId) {
-      await rm(lazyMediaPath(args.token, args.fileId), { force: true }).catch(
-        () => undefined,
-      );
-    } else {
-      await rm(lazyMediaDir(args.token), { recursive: true, force: true }).catch(
-        () => undefined,
+    /* 字幕与 AI 标识用 ASS 烧录，时间轴按整集全局位置换算到
+       本段局部：台词底部；AI 生成标识整集前 4 秒明显显示、
+       之后保留小标识。字体走系统 Noto Sans CJK。 */
+    const events: string[] = [];
+    if (args.subtitle.trim()) {
+      events.push(
+        `Dialogue: 0,${assTime(0)},${assTime(dur)},Subtitle,,0,0,0,,${assEscape(args.subtitle)}`,
       );
     }
-    return { ok: true as const };
+    if (start < 4) {
+      events.push(
+        `Dialogue: 1,${assTime(0)},${assTime(Math.min(4 - start, dur))},AiLabel,,0,0,0,,AI 生成`,
+      );
+    }
+    const smallFrom = Math.max(4, start);
+    if (smallFrom < start + dur) {
+      events.push(
+        `Dialogue: 1,${assTime(smallFrom - start)},${assTime(dur)},AiSmall,,0,0,0,,AI 生成`,
+      );
+    }
+    const assPath = resolve(dir, "subtitles.ass");
+    const fontSize = Math.max(30, Math.round(args.width / 24));
+    await writeFile(
+      assPath,
+      [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        `PlayResX: ${args.width}`,
+        `PlayResY: ${args.height}`,
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        `Style: Subtitle,Noto Sans CJK SC,${fontSize},&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,3,1,2,48,48,${Math.round(args.height * 0.07)},1`,
+        `Style: AiLabel,Noto Sans CJK SC,${Math.round(fontSize * 0.9)},&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,2,0,7,36,36,36,1`,
+        `Style: AiSmall,Noto Sans CJK SC,${Math.max(20, Math.round(fontSize * 0.55))},&HCCFFFFFF,&H000000FF,&H00000000,&H66000000,0,0,0,0,100,100,0,0,1,1,0,7,28,28,28,1`,
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        ...events,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const videoPath = resolve(dir, "clip.mp4");
+    await writeFile(videoPath, Buffer.from(args.videoBase64, "base64"));
+    const videoStat = await stat(videoPath).catch(() => null);
+    if (!videoStat || videoStat.size <= 0) {
+      throw new Error("这一镜视频素材是空的，合成不了");
+    }
+    const inputs: string[] = ["-i", videoPath];
+    let inputIndex = 1;
+    let voiceIndex = -1;
+    if (args.voiceBase64) {
+      const voicePath = resolve(dir, "voice.mp3");
+      await writeFile(voicePath, Buffer.from(args.voiceBase64, "base64"));
+      const voiceStat = await stat(voicePath).catch(() => null);
+      if (voiceStat && voiceStat.size > 0) {
+        inputs.push("-i", voicePath);
+        voiceIndex = inputIndex++;
+      }
+    }
+    /* 氛围配乐按整集时间轴生成再截本段，段间相位连续；
+       淡入只在整集开头、淡出只在整集结尾。 */
+    const freqs = musicFrequencies(args.musicMood);
+    const musicStart = inputIndex;
+    for (const f of freqs) {
+      inputs.push(
+        "-f",
+        "lavfi",
+        "-i",
+        `sine=frequency=${f}:sample_rate=44100:duration=${total}`,
+      );
+      inputIndex++;
+    }
+    const musicLabels = freqs.map((_, i) => `[${musicStart + i}:a]`).join("");
+    const fadeIn = start === 0 ? ",afade=t=in:st=0:d=1.2" : "";
+    const fadeOut =
+      start + dur >= total - 0.01
+        ? `,afade=t=out:st=${Math.max(0, dur - 1.5)}:d=1.5`
+        : "";
+    const filters: string[] = [
+      /* 先按目标画幅中心裁源画面再缩放（与先放大后裁同结果，
+         但不把横屏源放大到 3360 宽再裁，编码快一截）。 */
+      `[0:v]trim=duration=${dur},setpts=PTS-STARTPTS,` +
+        `crop='min(iw,ih*${args.width}/${args.height})':'min(ih,iw*${args.height}/${args.width})',` +
+        `scale=${args.width}:${args.height},fps=${args.fps},setsar=1,format=yuv420p[vraw]`,
+      voiceIndex >= 0
+        ? `[${voiceIndex}:a]aresample=44100,apad,atrim=duration=${dur},asetpts=PTS-STARTPTS,volume=1.0[avoice]`
+        : `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration=${dur},asetpts=PTS-STARTPTS[avoice]`,
+      `${musicLabels}amix=inputs=${freqs.length}:duration=first:dropout_transition=0,` +
+        `atrim=start=${start}:end=${start + dur},asetpts=PTS-STARTPTS,` +
+        `lowpass=f=1800${fadeIn}${fadeOut},volume=0.10[bgm]`,
+      `[avoice][bgm]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`,
+    ];
+    const assEscaped = assPath.replace(/\\/g, "/").replace(/:/g, "\\:");
+    filters.push(`[vraw]ass='${assEscaped}'[vout]`);
+
+    await runFfmpeg(
+      [
+        "-y",
+        ...inputs,
+        "-filter_complex",
+        filters.join(";"),
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-r",
+        String(args.fps),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-maxrate",
+        `${args.maxRateKbps}k`,
+        "-bufsize",
+        `${args.maxRateKbps * 2}k`,
+        "-video_track_timescale",
+        "25000",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-t",
+        String(dur),
+        out,
+      ],
+      "逐镜合成",
+    );
+    const st = await stat(out);
+    const dims = await probeDims(out).catch(() => ({
+      width: args.width,
+      height: args.height,
+      duration: dur,
+    }));
+    const data = await readFile(out);
+    return {
+      size: st.size,
+      width: dims.width || args.width,
+      height: dims.height || args.height,
+      durationSec: dims.duration || dur,
+      dataBase64: data.toString("base64"),
+    };
   },
 
   async makeLazyMusic(args) {
@@ -572,179 +681,4 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     };
   },
 
-  async composeLazyEpisode(args) {
-    const dir = lazyMediaDir(args.token);
-    await mkdir(dir, { recursive: true });
-    const out = resolve(dir, "final.mp4");
-    const totalSec = args.clips.reduce((sum, c) => sum + c.durationSec, 0);
-
-    /* 字幕与 AI 标识用 ASS 烧录：台词在底部，AI 生成标识前 4 秒
-       明显显示、之后保留小标识。字体走系统 Noto Sans CJK。 */
-    let cursor = 0;
-    const events: string[] = [];
-    for (const clip of args.clips) {
-      const start = cursor;
-      const end = cursor + clip.durationSec;
-      if (clip.subtitle.trim()) {
-        events.push(
-          `Dialogue: 0,${assTime(start)},${assTime(end)},Subtitle,,0,0,0,,${assEscape(clip.subtitle)}`,
-        );
-      }
-      cursor = end;
-    }
-    events.push(
-      `Dialogue: 1,${assTime(0)},${assTime(Math.min(4, totalSec))},AiLabel,,0,0,0,,AI 生成`,
-    );
-    if (totalSec > 4) {
-      events.push(
-        `Dialogue: 1,${assTime(4)},${assTime(totalSec)},AiSmall,,0,0,0,,AI 生成`,
-      );
-    }
-    const assPath = resolve(dir, "subtitles.ass");
-    const fontSize = Math.max(30, Math.round(args.width / 24));
-    await writeFile(
-      assPath,
-      [
-        "[Script Info]",
-        "ScriptType: v4.00+",
-        `PlayResX: ${args.width}`,
-        `PlayResY: ${args.height}`,
-        "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        `Style: Subtitle,Noto Sans CJK SC,${fontSize},&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,3,1,2,48,48,${Math.round(args.height * 0.07)},1`,
-        `Style: AiLabel,Noto Sans CJK SC,${Math.round(fontSize * 0.9)},&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,2,0,7,36,36,36,1`,
-        `Style: AiSmall,Noto Sans CJK SC,${Math.max(20, Math.round(fontSize * 0.55))},&HCCFFFFFF,&H000000FF,&H00000000,&H66000000,0,0,0,0,100,100,0,0,1,1,0,7,28,28,28,1`,
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-        ...events,
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const inputs: string[] = [];
-    const filters: string[] = [];
-    let inputIndex = 0;
-    const segmentLabels: string[] = [];
-    for (let i = 0; i < args.clips.length; i++) {
-      const clip = args.clips[i] as (typeof args.clips)[number];
-      const videoPath = lazyMediaPath(args.token, clip.videoFileId);
-      if (clip.videoBase64) {
-        await writeFile(videoPath, Buffer.from(clip.videoBase64, "base64"));
-      }
-      const videoStat = await stat(videoPath).catch(() => null);
-      if (!videoStat || videoStat.size <= 0) {
-        throw new Error(
-          `第 ${i + 1} 镜视频素材不在合成缓存里（${clip.videoFileId}），请在页面端点「补传素材并合成」`,
-        );
-      }
-      inputs.push("-i", videoPath);
-      const vIndex = inputIndex++;
-      filters.push(
-        `[${vIndex}:v]trim=duration=${clip.durationSec},setpts=PTS-STARTPTS,` +
-          `scale=${args.width}:${args.height}:force_original_aspect_ratio=increase,` +
-          `crop=${args.width}:${args.height},fps=${args.fps},setsar=1,format=yuv420p[v${i}]`,
-      );
-      let voiceIndex = -1;
-      if (clip.voiceFileId) {
-        const voicePath = lazyMediaPath(args.token, clip.voiceFileId);
-        if (clip.voiceBase64) {
-          await writeFile(voicePath, Buffer.from(clip.voiceBase64, "base64"));
-        }
-        const voiceStat = await stat(voicePath).catch(() => null);
-        if (voiceStat && voiceStat.size > 0) {
-          inputs.push("-i", voicePath);
-          voiceIndex = inputIndex++;
-        }
-      }
-      if (voiceIndex >= 0) {
-        filters.push(
-          `[${voiceIndex}:a]aresample=44100,apad,atrim=duration=${clip.durationSec},asetpts=PTS-STARTPTS,volume=1.0[a${i}]`,
-        );
-      } else {
-        filters.push(
-          `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration=${clip.durationSec},asetpts=PTS-STARTPTS[a${i}]`,
-        );
-      }
-      segmentLabels.push(`[v${i}][a${i}]`);
-    }
-
-    const freqs = musicFrequencies(args.musicMood);
-    const musicStart = inputIndex;
-    for (const f of freqs) {
-      inputs.push(
-        "-f",
-        "lavfi",
-        "-i",
-        `sine=frequency=${f}:sample_rate=44100:duration=${totalSec}`,
-      );
-      inputIndex++;
-    }
-    const musicLabels = freqs.map((_, i) => `[${musicStart + i}:a]`).join("");
-    filters.push(
-      `${segmentLabels.join("")}concat=n=${args.clips.length}:v=1:a=1[vcat][acat]`,
-    );
-    filters.push(
-      `${musicLabels}amix=inputs=${freqs.length}:duration=first:dropout_transition=0,` +
-        `tremolo=f=0.18:d=0.35,lowpass=f=1800,afade=t=in:st=0:d=1.2,` +
-        `afade=t=out:st=${Math.max(0, totalSec - 1.5)}:d=1.5,volume=0.10[bgm]`,
-    );
-    filters.push(
-      `[acat][bgm]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`,
-    );
-    const assEscaped = assPath.replace(/\\/g, "/").replace(/:/g, "\\:");
-    filters.push(`[vcat]ass='${assEscaped}'[vout]`);
-
-    await runFfmpeg(
-      [
-        "-y",
-        ...inputs,
-        "-filter_complex",
-        filters.join(";"),
-        "-map",
-        "[vout]",
-        "-map",
-        "[aout]",
-        "-r",
-        String(args.fps),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "23",
-        "-maxrate",
-        "6000k",
-        "-bufsize",
-        "12000k",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-        "-movflags",
-        "+faststart",
-        "-t",
-        String(totalSec),
-        out,
-      ],
-      "整集合成",
-    );
-    const st = await stat(out);
-    const dims = await probeDims(out).catch(() => ({
-      width: args.width,
-      height: args.height,
-      duration: totalSec,
-    }));
-    const data = await readFile(out);
-    return {
-      outPath: out,
-      size: st.size,
-      width: dims.width || args.width,
-      height: dims.height || args.height,
-      durationSec: dims.duration || totalSec,
-      dataBase64: data.toString("base64"),
-    };
-  },
 });

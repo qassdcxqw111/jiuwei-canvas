@@ -1620,7 +1620,7 @@ function DocsPanel({ runId, setNotice }: { runId: number; setNotice: (s: string)
   );
 }
 
-/* 创作工具（2027-01-01）：捏脸三视图锁定 / 画风换皮 /
+/* 创作工具（2027-01-01）：捏脸四视图锁定 / 画风换皮 /
    镜头分格模板与遮嘴借位 / 草图预览转高清 / 声线绑定与
    字幕气泡情绪字效。小白一键，自动调用优先。 */
 const SHOT_TEMPLATES = ["特写", "过肩", "对峙双人", "竖分格", "横分格", "遮嘴-背影", "遮嘴-侧脸", "遮嘴-遮挡物", "遮嘴-远景"] as const;
@@ -1695,7 +1695,7 @@ function CreativeToolsPanel({
     setFaceBusy(approved ? "approve" : "save");
     setFaceMsg({
       kind: "info",
-      text: approved ? "处理中：正在锁定并生成正/侧/背三视图节点…" : "处理中：正在保存捏脸参数…",
+      text: approved ? "处理中：正在锁定并生成正/左/右/背四视图+面部特写节点…" : "处理中：正在保存捏脸参数…",
     });
     try {
       const r = await api.jjLazyFaceLock({
@@ -1709,7 +1709,7 @@ function CreativeToolsPanel({
         setJustLocked((m) => ({ ...m, [activePack.id]: r.nodeIds }));
         setFaceMsg({
           kind: "ok",
-          text: `已审核通过并锁定「${assetName || activePack.name}」：三视图节点已建 ${r.nodeIds.length} 个（编号 ${r.nodeIds.join("、")}）。在画布或出图审核关逐张生成审核，之后每镜自动带身份参考，换装不换脸。`,
+          text: `已审核通过并锁定「${assetName || activePack.name}」：四视图节点已建 ${r.nodeIds.length} 个（编号 ${r.nodeIds.join("、")}）。在画布或出图审核关逐张生成审核，之后每镜自动带身份参考，换装不换脸。`,
         });
       } else {
         setFaceMsg({ kind: "ok", text: r.message });
@@ -1774,8 +1774,8 @@ function CreativeToolsPanel({
     <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-3">
       <p className="font-semibold">创作工具（一键，自动调用）</p>
       <div className="mt-3 space-y-4 text-sm leading-6">
-        <div aria-label="角色捏脸与三视图锁定">
-          <p className="font-semibold">角色捏脸 + 三视图锁定</p>
+        <div aria-label="角色捏脸与四视图锁定">
+          <p className="font-semibold">角色捏脸 + 四视图锁定</p>
           {packs.length ? (
             <>
               <div className="mt-1 flex flex-wrap items-center gap-2">
@@ -1795,7 +1795,7 @@ function CreativeToolsPanel({
                 <span className="text-xs text-[var(--dim)]">五字段已从角色锁定包自动带出（识别色默认带服装主色），可直接改；捏脸先交你审核，审核通过才锁定，之后每镜自动带身份参考，换装不换脸。</span>
                 {lockedNodeIds.length ? (
                   <span aria-label="捏脸已锁定状态" className="rounded-full border border-emerald-400/60 px-2.5 py-1 text-xs font-semibold text-emerald-300">
-                    已审核锁定 · 三视图节点 {lockedNodeIds.length} 个（编号 {lockedNodeIds.join("、")}）
+                    已审核锁定 · 四视图节点 {lockedNodeIds.length} 个（编号 {lockedNodeIds.join("、")}）
                   </span>
                 ) : (
                   <span aria-label="捏脸待审核状态" className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--dim)]">
@@ -1816,10 +1816,10 @@ function CreativeToolsPanel({
                   onClick={() => void submitFace(false)}>
                   {faceBusy === "save" ? "保存中…" : "保存捏脸（待我审核）"}
                 </button>
-                <button type="button" aria-label="审核通过锁定并生成三视图" className={btnPrimary}
+                <button type="button" aria-label="审核通过锁定并生成四视图" className={btnPrimary}
                   disabled={faceBusy !== ""}
                   onClick={() => void submitFace(true)}>
-                  {faceBusy === "approve" ? "处理中，正在锁定…" : "我审核通过，锁定并生成三视图"}
+                  {faceBusy === "approve" ? "处理中，正在锁定…" : "我审核通过，锁定并生成四视图"}
                 </button>
               </div>
               {faceMsg ? (
@@ -2828,8 +2828,14 @@ function RunDetail({
           });
         }
       }
-      const out = await api.jjLazyComposeEpisode({ runId: run.id });
-      return out.message;
+      /* 合成可续跑：每次调用编几镜，循环到 done 或报错，
+         进度逐次显示；关页面后点「只重试合成」续跑。 */
+      for (let step = 0; step < 40; step++) {
+        const out = await api.jjLazyComposeEpisode({ runId: run.id });
+        setNotice(out.message);
+        if (!out.ok || out.done) return out.message;
+      }
+      return "合成步数过多仍未完成，请点「只重试合成」继续。";
     });
 
   const downloadPack = () =>
@@ -3074,9 +3080,17 @@ function RunDetail({
             className={btn}
             disabled={busy !== ""}
             onClick={() =>
-              void runAction("单步重试", async () =>
-                (await api.jjLazyRetryStage({ runId: run.id, stage })).message,
-              )
+              void runAction("单步重试", async () => {
+                if (stage !== "compose") {
+                  return (await api.jjLazyRetryStage({ runId: run.id, stage })).message;
+                }
+                for (let step = 0; step < 40; step++) {
+                  const out = await api.jjLazyRetryStage({ runId: run.id, stage });
+                  setNotice(out.message);
+                  if (!out.ok || out.done) return out.message;
+                }
+                return "合成步数过多仍未完成，请再点「只重试合成」继续。";
+              })
             }
           >
             只重试{stage === "text" ? "大纲分镜" : stage === "images" ? "出图" : stage === "media" ? "视频配音" : "合成"}
