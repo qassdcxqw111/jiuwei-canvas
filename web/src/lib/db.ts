@@ -69,3 +69,6 @@ export async function mediaObjectUrl(id: string): Promise<string | null> {
   objectUrls.set(id, url);
   return url;
 }
+
+export const deleteMedia = (id: string) =>
+  tx("media", "readwrite", (s) => s.delete(id));

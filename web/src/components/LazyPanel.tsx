@@ -31,13 +31,34 @@ const QUESTIONS: Question[] = [
   { key: "conflict", ask: "最大的冲突 / 悬念是什么？", chips: ["守护重要之物", "查清一桩旧案", "逆袭翻身", "双向奔赴", "绝境求生"], placeholder: "或自己写" },
   { key: "scale", ask: "打算做多长？", chips: ["单集试播（约2分钟）", "10 集短季", "40 集长季", "60 集长篇"], placeholder: "或自己写" },
   { key: "ending", ask: "想要什么结局基调？", chips: ["圆满收尾", "留钩子续季", "意难平", "反转揭晓"], placeholder: "或自己写" },
+  { key: "audience", ask: "主要给谁看？发哪个平台？", chips: ["红果竖屏", "抖音竖屏", "B站横屏", "小红书竖屏"], placeholder: "或自己写" },
+  { key: "shots", ask: "第一集拆几镜？", chips: ["6 镜", "8 镜", "12 镜"], placeholder: "或自己写数字" },
 ];
+
+/* 合规体检：决策卡生成后自动扫红灯词（军事定性/未成年/血腥），
+   只提示不拦截，改不改由人拍板。 */
+const RED_WORDS = ["军令", "司令", "军装", "士兵", "部队", "格杀", "叛逃", "哗变", "灭门", "灭口", "通敌", "杀手", "追杀", "血溅", "断头", "未成年", "17岁", "16岁", "15岁", "少女", "萝莉"];
+export function complianceCheck(d: Decision): string[] {
+  const text = `${d.title}${d.logline}${d.characters.map((c) => c.name + c.desc).join("")}${d.shots.map((x) => x.title + x.prompt + x.dialogue).join("")}`;
+  const hits = RED_WORDS.filter((w) => text.includes(w));
+  const out: string[] = [];
+  if (hits.length) out.push(`检出敏感词：${hits.join("、")}——军事/血腥/未成年口径易被平台定性，建议换中性表述、全员成年、打斗卸械不伤人`);
+  if (!/岁/.test(text)) out.push("角色没写年龄：建议在角色描述里写明成年年龄（如 27 岁），过审更稳");
+  if (!out.length) out.push("合规体检通过：未检出军事/血腥/未成年红灯词");
+  return out;
+}
+function shotCount(answers: Record<string, string>): number {
+  const m = /\d+/.exec(answers.shots ?? "");
+  return Math.min(12, Math.max(4, m ? Number(m[0]) : 6));
+}
 
 function localDecision(answers: Record<string, string>, styleName: string): Decision {
   const idea = answers.idea || "一个还没想好的故事";
   const hero = answers.hero || "成年主角";
   const style = styleByName(styleName);
-  const shotTitles = ["开场钩子", "主角登场", "冲突浮现", "第一次交锋", "转折发现", "集尾钩子"];
+  const baseTitles = ["开场钩子", "主角登场", "冲突浮现", "第一次交锋", "转折发现", "集尾钩子"];
+  const n = shotCount(answers);
+  const shotTitles = Array.from({ length: n }, (_, i) => baseTitles[i] ?? `推进${i + 1}`);
   return {
     title: idea.slice(0, 12) || "未命名漫剧",
     logline: `${idea}。主角：${hero}；冲突：${answers.conflict || "待定"}；结局基调：${answers.ending || "待定"}。`,
@@ -69,11 +90,11 @@ async function aiDecision(
     {
       role: "system",
       content:
-        "你是 AI 漫剧策划。根据访谈答案输出严格 JSON，不要多余文字。字段：title, logline, genre, episodes, characters[{name,desc}]（2-4 个成年角色）, shots[{title,prompt,dialogue}]（6 镜，prompt 是竖屏生图提示词，必须包含给定画风锚点句，成年面孔，不伤人打斗）。",
+        "你是 AI 漫剧策划。根据访谈答案输出严格 JSON，不要多余文字。字段：title, logline, genre, episodes, characters[{name,desc}]（2-4 个成年角色）, shots[{title,prompt,dialogue}]（镜数按用户要求，prompt 是竖屏生图提示词，必须包含给定画风锚点句，成年面孔，不伤人打斗）。",
     },
     {
       role: "user",
-      content: `想法：${answers.idea}\n题材：${answers.genre}\n主角：${answers.hero}\n冲突：${answers.conflict}\n规模：${answers.scale}\n结局：${answers.ending}\n画风：${styleName}，锚点句：${style?.anchor ?? ""}，负面：${style?.negative ?? ""}`,
+      content: `想法：${answers.idea}\n题材：${answers.genre}\n主角：${answers.hero}\n冲突：${answers.conflict}\n规模：${answers.scale}\n结局：${answers.ending}\n平台：${answers.audience ?? "竖屏"}\n第一集镜数：${shotCount(answers)}\n画风：${styleName}，锚点句：${style?.anchor ?? ""}，负面：${style?.negative ?? ""}`,
     },
   ]);
   const jsonText = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
@@ -90,7 +111,7 @@ async function aiDecision(
       name: String(c.name ?? "角色"),
       desc: String(c.desc ?? ""),
     })),
-    shots: j.shots.slice(0, 8).map((s, i) => ({
+    shots: j.shots.slice(0, 12).map((s, i) => ({
       title: String(s.title ?? `镜${i + 1}`),
       prompt: String(s.prompt ?? ""),
       dialogue: String(s.dialogue ?? ""),
@@ -103,7 +124,7 @@ export function LazyPanel(props: {
   styleName: string;
   onStyleChange: (name: string) => void;
   configs: Record<string, ProviderConfig>;
-  onApply: (d: Decision) => void;
+  onApply: (d: Decision, mode: "replace" | "append") => void;
   onClose: () => void;
 }) {
   const [step, setStep] = useState(0);
@@ -201,23 +222,56 @@ export function LazyPanel(props: {
         ) : (
           <>
             <div className="decision-card">
-              <h3>《{decision.title}》</h3>
-              <p>{decision.logline}</p>
+              <label className="field"><span>剧名（可改）</span>
+                <input value={decision.title}
+                  onChange={(e) => setDecision({ ...decision, title: e.target.value })} />
+              </label>
+              <label className="field"><span>一句话故事（可改）</span>
+                <textarea rows={3} value={decision.logline}
+                  onChange={(e) => setDecision({ ...decision, logline: e.target.value })} />
+              </label>
               <div className="decision-meta">
                 <span>题材：{decision.genre}</span>
                 <span>画风：{decision.styleName}</span>
                 <span>规模：{decision.episodes}</span>
               </div>
-              <h4>角色</h4>
-              <ul>{decision.characters.map((c) => <li key={c.name}><b>{c.name}</b>：{c.desc}</li>)}</ul>
-              <h4>第一集分镜（{decision.shots.length} 镜）</h4>
-              <ol>{decision.shots.map((s) => <li key={s.title}><b>{s.title}</b> — {s.dialogue}</li>)}</ol>
+              <h4>角色（可改）</h4>
+              {decision.characters.map((c, i) => (
+                <div key={i} className="decision-edit-row">
+                  <input value={c.name} aria-label="角色名"
+                    onChange={(e) => setDecision({ ...decision, characters: decision.characters.map((x, j) => j === i ? { ...x, name: e.target.value } : x) })} />
+                  <input value={c.desc} aria-label="角色描述"
+                    onChange={(e) => setDecision({ ...decision, characters: decision.characters.map((x, j) => j === i ? { ...x, desc: e.target.value } : x) })} />
+                  <button className="btn ghost small" onClick={() => setDecision({ ...decision, characters: decision.characters.filter((_, j) => j !== i) })}>删</button>
+                </div>
+              ))}
+              <button className="btn ghost small" onClick={() => setDecision({ ...decision, characters: [...decision.characters, { name: "新角色", desc: "成年角色，写明年龄与身份" }] })}>+ 加角色</button>
+              <h4>第一集分镜（{decision.shots.length} 镜，可改）</h4>
+              {decision.shots.map((sh, i) => (
+                <div key={i} className="decision-shot">
+                  <div className="decision-edit-row">
+                    <input value={sh.title} aria-label="分镜标题"
+                      onChange={(e) => setDecision({ ...decision, shots: decision.shots.map((x, j) => j === i ? { ...x, title: e.target.value } : x) })} />
+                    <button className="btn ghost small" onClick={() => setDecision({ ...decision, shots: decision.shots.filter((_, j) => j !== i) })}>删镜</button>
+                  </div>
+                  <textarea rows={2} value={sh.prompt} aria-label="生图提示词"
+                    onChange={(e) => setDecision({ ...decision, shots: decision.shots.map((x, j) => j === i ? { ...x, prompt: e.target.value } : x) })} />
+                  <input value={sh.dialogue} aria-label="台词" placeholder="台词"
+                    onChange={(e) => setDecision({ ...decision, shots: decision.shots.map((x, j) => j === i ? { ...x, dialogue: e.target.value } : x) })} />
+                </div>
+              ))}
+              <button className="btn ghost small" onClick={() => setDecision({ ...decision, shots: [...decision.shots, { title: `镜${decision.shots.length + 1}`, prompt: "", dialogue: "" }] })}>+ 加一镜</button>
+              <div className="compliance-box">
+                {complianceCheck(decision).map((line) => <p key={line} className="small">{line}</p>)}
+              </div>
               <p className="muted small">来源：{decision.engine}</p>
               {note && <p className="warn small">{note}</p>}
             </div>
             <div className="panel-actions">
               <button className="btn" onClick={() => { setDecision(null); setStep(0); setAnswers({}); }}>重新访谈</button>
-              <button className="btn primary" onClick={() => props.onApply(decision)}>
+              <button className="btn" disabled={busy} onClick={() => void finish(answers)}>重新生成决策卡</button>
+              <button className="btn" onClick={() => props.onApply(decision, "append")}>追加到现有画布</button>
+              <button className="btn primary" onClick={() => props.onApply(decision, "replace")}>
                 一键铺画布（立项→角色→分镜→生图→视频→配音）
               </button>
             </div>

@@ -4,7 +4,7 @@ AI 漫剧无限画布的独立网页版：纯静态页面 + 浏览器直连免�
 
 ## 三种打开方式（互为备份）
 
-1. **单文件版（最省事）**：`dist-single/index.html`（约 491KB）双击就能打开，也能拖到任何免费静态托管（GitHub Pages / Cloudflare Pages / Netlify Drop）直接上线。
+1. **单文件版（最省事）**：`dist-single/index.html`（约 552KB）双击就能打开，也能拖到任何免费静态托管（GitHub Pages / Cloudflare Pages / Netlify Drop）直接上线。
 2. **本地服务版**：`./start.sh`（Windows 双击 `start.bat`），打开 http://127.0.0.1:4173/
 3. **托管版（GitHub Pages）**：本目录在 `qassdcxqw111/jiuwei-canvas` 的 `web/` 下，仓库根 `docs/` 是现成构建产物（与 `web/dist/` 同步）。开启只需仓库主人点一次：仓库 Settings → Pages → Build and deployment → Source 选 **Deploy from a branch** → Branch 选 **main**、文件夹选 **/docs** → Save，约 1 分钟后发布地址 https://qassdcxqw111.github.io/jiuwei-canvas/ 即可打开。Pages 未开启前，也可先用 CDN 直达单文件版 https://cdn.statically.io/gh/qassdcxqw111/jiuwei-canvas/main/web/dist-single/index.html 。（Actions 自动发布工作流文件因 GitHub App 无 workflow 权限未能推送，本地备在 `jiuwei-canvas/.github/workflows/pages.yml`，需要时由仓库主人在网页端新建该文件即可切换 Source 为 GitHub Actions。）相对路径 `base: './'`，子路径托管不用改配置。
 
@@ -12,13 +12,18 @@ AI 漫剧无限画布的独立网页版：纯静态页面 + 浏览器直连免�
 
 ## 功能
 
-- **画布**：React Flow（@xyflow/react，MIT）底座；文本/图片/视频/音频/资产五类节点；连线恒定线宽（`non-scaling-stroke`）+ 箭头，缩多小都看得清；全景/泳道两种布局；小地图、缩放、框选多选、网格吸附、连线改接、连接校验（禁自连/重复连）。
-- **懒人入口**：一问一答访谈（想法→题材→主角→冲突→规模→结局）→ 决策卡 → 一键铺画布（立项→角色资产→分镜→生图→视频→配音）。接了对话 API 时决策卡由 AI 生成，没接用本地模板并如实标注。
-- **画风库 24 种**：与九尾空间同一份数据（`src/data/styles.ts` 自空间版 `styleLibrary.ts` 迁移），锚点句/负面词/一致性难度/糊脸风险齐全；生图自动带锚点、避负面。
-- **API 通道**：对话/生图/生视频/配音四通道供应商预设（智谱、OpenRouter、Kilo 免 Key、Groq、硅基流动、百炼、魔搭、Pollinations、Agnes、Cloudflare、自定义 OpenAI 兼容）。Key 只填在设置页、只存浏览器 localStorage，绝不进代码/仓库/导出文件。2027-01-02 实测：智谱/硅基/百炼/Groq/OpenRouter/Kilo/Pollinations 的 `/models` 均返回 CORS 允许头，浏览器可直连；其余标「待实测」，设置页点「测试直连」当场验，不通如实提示需代理。生视频/配音本版先做配置与连通测试，异步生成待接（节点上会如实报错，不假装）。
-- **运行**：单节点 AI 生成（文本/资产走对话通道，生图走生图通道）；「运行整链」按拓扑序逐个跑，失败原因写回节点。
-- **本地持久化**：项目/节点/连线存 IndexedDB 自动保存；媒体是 Blob 存 IndexedDB、显示用 objectURL，绝不 base64 塞进状态。多项目切换/新建/删除。
-- **导入导出**：导出 `jiuwei-web` JSON（不含 Key、不含媒体本体）；导入兼容本格式、通用 `{nodes,edges}`、空间版风格 `{project,nodes,edges}` / `{data:{nodes,edges}}`，未知节点类型降级为文本节点，悬空连线自动丢弃。
+- **画布**：React Flow（@xyflow/react，MIT）底座；文本/图片/视频/音频/资产/分组六类节点；连线恒定线宽 + 箭头，曲线/折线/直线三走向、标签、流动动画；全景/泳道布局、一键拓扑整理、对齐/分布、小地图、框选多选、网格吸附、连线改接、连接校验（禁自连/重复/成环/连分组）。
+- **节点编辑**：选中浮动工具条（运行/复制/静音/旁路/折叠/删除）、边角拉伸、双击标题/内容节点内直接编辑、颜色标记、固定、历史版本回退、媒体下载/清除。
+- **分组**：框选 Ctrl+G 成组（拖框整组移动、整组运行、解组保留节点）；懒人铺画布自动整组框住流水线。
+- **建节点**：双击空白速建搜索、拖线落到空白处建节点并自动连线、节点库 10 个漫剧模板（立项/定妆/空镜/信物/分镜/生图/图生视频/配音/旁白/合规）点击或拖拽上画布、右键菜单、Ctrl+K 命令面板。
+- **懒人入口**：一问一答访谈 8 问（想法→题材→主角→冲突→规模→结局→平台→镜数）→ 可编辑决策卡（剧名/故事/角色/分镜逐项可改、加删镜、合规体检扫军事/血腥/未成年红灯词）→ 一键铺画布或追加到现有画布。接了对话 API 时决策卡由 AI 生成，没接用本地模板并如实标注。
+- **画风库 24 种**：与九尾空间同一份数据；生图/生视频自动带锚点、避负面。
+- **API 通道四条全接通**：对话/生图/生视频/配音供应商预设（智谱、OpenRouter、Kilo 免 Key、Groq、硅基流动、百炼、魔搭、Pollinations、Agnes、Cloudflare、自定义）。生视频异步提交→轮询→下载：智谱 CogVideoX（免费档）、Agnes（限时免费）、硅基 MiniMax-H3（付费约 ¥0.5/秒慎开），上游图片自动作首帧；配音 /audio/speech 同步合成（硅基 CosyVoice，音色/语速可调），台词取音频节点或上游分镜。Key 只存浏览器 localStorage，可一键复制到同地址其他通道。运行时一家失败自动换下一家已启用的（故障转移），全失败原因逐家写回节点。
+- **运行队列**：整链/选中/整组/单节点入队，Ctrl+Enter 入队、Ctrl+Shift+Enter 插队、Ctrl+Alt+Enter 中断；队列与运行历史侧栏（Q）；整链默认只重跑变化的节点（内容/上游/画风指纹，省额度），可切全部重跑；静音节点不跑、旁路节点上游直通下游。
+- **分镜表/资产清单**：按连线对齐分镜与其生图/视频/配音状态，导出 CSV/Markdown；资产清单看定妆/空镜完成度，点击跳转。
+- **快捷键**：Ctrl+K 命令面板、Ctrl+F 查找、Ctrl+G 分组、Ctrl+M 静音、Ctrl+B 旁路、Alt+C 折叠、P 固定、L 藏线、. 适配、方向键微移、Ctrl+S/O 导出导入、Ctrl+Z/Y 撤销重做、Ctrl+A/C/V/D。
+- **手机适配**：底部五键栏（懒人/加节点/运行/队列/更多）、单指拖动画布、双指缩放、检查器底部抽屉、大号连线把手。
+- **本地持久化**：项目/节点/连线/分组存 IndexedDB 自动保存；媒体 Blob 存 IndexedDB；多项目切换。导入导出 JSON（不含 Key、不含媒体本体），兼容空间版形状。
 
 ## 与空间版数据互通
 
@@ -28,10 +33,11 @@ AI 漫剧无限画布的独立网页版：纯静态页面 + 浏览器直连免�
 
 ## 借鉴的开源做法（只学架构/交互，不抄受限代码）
 
-- **React Flow / xyflow（MIT）官方示例与性能实践**：`nodeTypes`/`edgeTypes` 模块级定义、节点组件 `memo`、只渲染视口内元素（`onlyRenderVisibleElements`）、连接校验 `isValidConnection`、连线改接 `onReconnect`、MiniMap/Controls/Background。
-- **ComfyUI 前端 / litegraph（节点画布 UX）**：Ctrl+F 查找节点跳转、右键菜单加节点/运行/删除、删中间节点时连线自动绕接（keep links）、按类型分色、整链按拓扑序队列运行、泳道分组整理。
-- **tldraw / Excalidraw（只学架构，不用其代码与许可证受限部分）**：本地优先持久化、键盘优先（撤销/重做/复制粘贴/复制一份）、JSON 导入导出即搬家。
-- 明确排除：tldraw（源码可用但商用需授权）、Excalidraw（整包应用非节点底座）——与此前调研结论一致。
+- **React Flow / xyflow（MIT）官方示例**：NodeToolbar 浮动工具条、NodeResizer 拉伸、SubFlow 分组（parentId 相对坐标）、Add Node On Edge Drop 拖线建节点、连接校验防环、EdgeLabelRenderer 连线标签、节点库拖拽上画布、模块级 nodeTypes + memo + 只渲染视口内元素。
+- **ComfyUI 前端 / litegraph（节点画布 UX）**：运行队列+历史侧栏、Ctrl+Enter 入队/Ctrl+Shift+Enter 插队/Ctrl+Alt+Enter 中断、Ctrl+G 分组、Ctrl+M 静音、Ctrl+B 旁路、Alt+C 折叠、P 固定、L 藏线、双击空白速搜建节点、删中间节点连线绕接、只重跑变化节点、分组框标题栏。
+- **Flowise / Langflow（AI 工作流画布）**：左侧节点库+分类模板、右侧属性检查器、模板一键上画布。
+- **tldraw / Excalidraw（只学架构）**：本地优先持久化、键盘优先、JSON 导入导出即搬家。
+- 明确排除：tldraw（源码可用但商用需授权）、Excalidraw（整包应用非节点底座）。
 
 ## 开发
 

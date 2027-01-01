@@ -1,10 +1,20 @@
-/* 浏览器直连 OpenAI 兼容 API。没有后端、没有代理：
-   能不能直连取决于供应商的 CORS，失败时如实分类报错，
-   绝不把 Key 发到供应商地址以外的任何地方。 */
+/* 浏览器直连 API。没有后端、没有代理：能不能直连取决于供应商的 CORS，
+   失败时如实分类报错，绝不把 Key 发到供应商地址以外的任何地方。
+   生视频三家异步形状与九尾空间版已实测适配一致（只搬接口形状）：
+   - 智谱 CogVideoX：POST /videos/generations 拿 id，GET /async-result/{id}
+     轮询 task_status，成功取 video_result[0].url；
+   - Agnes：POST /videos 拿 video_id，GET {origin}/agnesapi?video_id=…
+     轮询，completed 取顶层 url；
+   - 硅基流动：POST /video/submit 拿 requestId，POST /video/status 轮询，
+     Succeed 取 results.videos[0].url；
+   - 其余 OpenAI 兼容网关：按智谱形 /videos/generations + /async-result 试，
+     不对如实报错。
+   配音：POST /audio/speech 同步合成（硅基 CosyVoice 音色形如
+   FunAudioLLM/CosyVoice2-0.5B:anna，只写 anna 时自动补模型前缀）。 */
 import type { ProviderConfig, ProviderPreset } from "../data/providers";
 
 export class ApiError extends Error {
-  kind: "cors" | "http" | "parse" | "config";
+  kind: "cors" | "http" | "parse" | "config" | "abort";
   constructor(kind: ApiError["kind"], message: string) {
     super(message);
     this.kind = kind;
@@ -23,26 +33,54 @@ function base(config: ProviderConfig): string {
   return b;
 }
 
+function hostOf(config: ProviderConfig): string {
+  try { return new URL(base(config)).hostname.toLowerCase(); } catch { return ""; }
+}
+
 async function call(url: string, init: RequestInit): Promise<Response> {
-  let res: Response;
   try {
-    res = await fetch(url, init);
-  } catch {
+    return await fetch(url, init);
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError")
+      throw new ApiError("abort", "已中断");
     throw new ApiError(
       "cors",
       "浏览器直连被拦截（多半是该供应商不允许跨域 CORS，或网络不通）。这家需要代理才能用，换一家标「直连实测通」的试试。",
     );
   }
-  return res;
 }
 
 async function readError(res: Response): Promise<string> {
   try {
     const t = await res.text();
+    try {
+      const j = JSON.parse(t) as { error?: { message?: string } | string; message?: string };
+      const m = typeof j.error === "string" ? j.error : j.error?.message ?? j.message;
+      if (m) return String(m).slice(0, 300);
+    } catch { /* 非 JSON 用原文 */ }
     return t.slice(0, 300) || res.statusText;
   } catch {
     return res.statusText;
   }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const t = window.setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      window.clearTimeout(t);
+      reject(new ApiError("abort", "已中断"));
+    }, { once: true });
+  });
+}
+
+export function blobToDataUri(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(new Error("参考图读取失败"));
+    r.readAsDataURL(blob);
+  });
 }
 
 /** 连通测试：GET /models。401/403 也算「直连通了、只是 Key 不对/没填」。 */
@@ -76,11 +114,13 @@ export async function testProvider(
 export async function chatComplete(
   config: ProviderConfig,
   messages: { role: "system" | "user" | "assistant"; content: string }[],
+  signal?: AbortSignal,
 ): Promise<string> {
   const res = await call(`${base(config)}/chat/completions`, {
     method: "POST",
     headers: headers(config),
     body: JSON.stringify({ model: config.model, messages, temperature: 0.7 }),
+    signal,
   });
   if (!res.ok)
     throw new ApiError("http", `对话接口回 ${res.status}：${await readError(res)}`);
@@ -97,11 +137,13 @@ export async function generateImage(
   config: ProviderConfig,
   prompt: string,
   size = "768x1344",
+  signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await call(`${base(config)}/images/generations`, {
     method: "POST",
     headers: headers(config),
     body: JSON.stringify({ model: config.model, prompt, size, n: 1 }),
+    signal,
   });
   if (!res.ok)
     throw new ApiError("http", `生图接口回 ${res.status}：${await readError(res)}`);
@@ -116,9 +158,172 @@ export async function generateImage(
     return new Blob([bytes], { type: "image/png" });
   }
   if (item?.url) {
-    const img = await call(item.url, {});
+    const img = await call(item.url, { signal });
     if (!img.ok) throw new ApiError("http", `图片下载失败 ${img.status}`);
     return img.blob();
   }
   throw new ApiError("parse", "生图接口没返回图片");
+}
+
+/** 配音：POST /audio/speech，响应体直接是音频字节 */
+export async function synthesizeSpeech(
+  config: ProviderConfig,
+  text: string,
+  opts: { voice?: string; speed?: number } = {},
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const host = hostOf(config);
+  let voice = (opts.voice ?? "").trim();
+  if (host.includes("siliconflow")) {
+    if (!voice) voice = `${config.model}:anna`;
+    else if (!voice.includes(":")) voice = `${config.model}:${voice}`;
+  } else if (!voice) voice = "alloy";
+  const res = await call(`${base(config)}/audio/speech`, {
+    method: "POST",
+    headers: headers(config),
+    body: JSON.stringify({
+      model: config.model,
+      input: text,
+      voice,
+      response_format: "mp3",
+      ...(opts.speed && opts.speed !== 1 ? { speed: opts.speed } : {}),
+    }),
+    signal,
+  });
+  if (!res.ok)
+    throw new ApiError("http", `配音接口回 ${res.status}：${await readError(res)}`);
+  const blob = await res.blob();
+  if (!blob.size) throw new ApiError("parse", "配音接口返回空音频");
+  if ((blob.type || "").includes("json")) {
+    const t = (await blob.text()).slice(0, 300);
+    throw new ApiError("parse", `配音接口返回的不是音频：${t}`);
+  }
+  return blob.type ? blob : new Blob([blob], { type: "audio/mpeg" });
+}
+
+export interface VideoOpts {
+  duration?: number;
+  aspect?: string;
+  /** 首帧参考图 data URI（上游图片节点） */
+  firstFrame?: string;
+  onProgress?: (msg: string, taskId?: string) => void;
+  signal?: AbortSignal;
+}
+
+async function downloadVideo(url: string, signal?: AbortSignal): Promise<Blob> {
+  const res = await call(url, { signal });
+  if (!res.ok) throw new ApiError("http", `成片下载失败 ${res.status}（链接可能已过期，重新生成）`);
+  const blob = await res.blob();
+  if (!blob.size) throw new ApiError("parse", "成片下载为空");
+  return blob.type ? blob : new Blob([blob], { type: "video/mp4" });
+}
+
+/** 生视频：提交→轮询→下载成片。轮询约 8 秒一次、上限 15 分钟，可中断。 */
+export async function generateVideo(
+  config: ProviderConfig,
+  prompt: string,
+  opts: VideoOpts = {},
+): Promise<Blob> {
+  const host = hostOf(config);
+  const duration = Math.min(15, Math.max(3, Math.round(opts.duration ?? 5)));
+  const aspect = opts.aspect || "9:16";
+  const deadline = Date.now() + 15 * 60 * 1000;
+  const tick = async (label: string, taskId?: string) => {
+    const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+    opts.onProgress?.(`${label}（剩约 ${Math.floor(left / 60)}分${left % 60}秒上限）`, taskId);
+    if (Date.now() > deadline)
+      throw new ApiError("http", "生视频轮询超过 15 分钟未出片，任务可能还在供应商队列里，稍后重新运行或去供应商控制台查");
+    await sleep(8000, opts.signal);
+  };
+
+  if (host.includes("agnes-ai")) {
+    const res = await call(`${base(config)}/videos`, {
+      method: "POST", headers: headers(config), signal: opts.signal,
+      body: JSON.stringify({
+        model: config.model, prompt,
+        mode: opts.firstFrame ? "reference" : "text",
+        seconds: String(Math.min(12, Math.max(4, duration))),
+        size: "720P", aspect_ratio: aspect, n: 1,
+        ...(opts.firstFrame ? { images: [opts.firstFrame] } : {}),
+      }),
+    });
+    if (!res.ok) throw new ApiError("http", `Agnes 提交回 ${res.status}：${await readError(res)}`);
+    const j = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    const videoId = String(j?.video_id ?? j?.id ?? j?.task_id ?? "");
+    if (!videoId) throw new ApiError("parse", "Agnes 没返回 video_id");
+    const origin = new URL(base(config)).origin;
+    for (;;) {
+      const q = await call(
+        `${origin}/agnesapi?video_id=${encodeURIComponent(videoId)}&model_name=${encodeURIComponent(config.model)}`,
+        { headers: headers(config), signal: opts.signal },
+      );
+      if (!q.ok) throw new ApiError("http", `Agnes 查询回 ${q.status}：${await readError(q)}`);
+      const s = (await q.json().catch(() => null)) as Record<string, unknown> | null;
+      const status = String(s?.status ?? "");
+      if (status === "completed" && typeof s?.url === "string")
+        return downloadVideo(s.url, opts.signal);
+      if (status === "failed")
+        throw new ApiError("http", `Agnes 生成失败：${JSON.stringify(s?.error ?? s).slice(0, 300)}`);
+      await tick(`Agnes 排队/生成中 ${status || "…"}`, videoId);
+    }
+  }
+
+  if (host.includes("siliconflow")) {
+    const res = await call(`${base(config)}/video/submit`, {
+      method: "POST", headers: headers(config), signal: opts.signal,
+      body: JSON.stringify({
+        model: config.model, prompt,
+        duration: Math.min(15, Math.max(5, duration)),
+        resolution: "768p", ratio: aspect,
+        ...(opts.firstFrame ? { images: [{ url: opts.firstFrame, role: "first_frame" }] } : {}),
+      }),
+    });
+    if (!res.ok) throw new ApiError("http", `硅基流动提交回 ${res.status}：${await readError(res)}`);
+    const j = (await res.json().catch(() => null)) as { requestId?: string } | null;
+    if (!j?.requestId) throw new ApiError("parse", "硅基流动没返回 requestId");
+    for (;;) {
+      const q = await call(`${base(config)}/video/status`, {
+        method: "POST", headers: headers(config), signal: opts.signal,
+        body: JSON.stringify({ requestId: j.requestId }),
+      });
+      if (!q.ok) throw new ApiError("http", `硅基流动查询回 ${q.status}：${await readError(q)}`);
+      const s = (await q.json().catch(() => null)) as {
+        status?: string; reason?: string;
+        results?: { videos?: { url?: string }[] };
+      } | null;
+      if (s?.status === "Succeed" && s.results?.videos?.[0]?.url)
+        return downloadVideo(s.results.videos[0].url, opts.signal);
+      if (s?.status === "Failed")
+        throw new ApiError("http", `硅基流动生成失败：${s.reason ?? "未知原因"}`);
+      await tick(`硅基流动 ${s?.status ?? "排队中"}`, j.requestId);
+    }
+  }
+
+  /* 智谱 CogVideoX 及同形网关 */
+  const res = await call(`${base(config)}/videos/generations`, {
+    method: "POST", headers: headers(config), signal: opts.signal,
+    body: JSON.stringify({
+      model: config.model, prompt,
+      duration: duration > 7 ? 10 : 5,
+      watermark_enabled: false,
+      ...(opts.firstFrame ? { image_url: opts.firstFrame } : {}),
+    }),
+  });
+  if (!res.ok) throw new ApiError("http", `生视频提交回 ${res.status}：${await readError(res)}`);
+  const j = (await res.json().catch(() => null)) as { id?: string } | null;
+  if (!j?.id) throw new ApiError("parse", "生视频接口没返回任务 id");
+  for (;;) {
+    const q = await call(`${base(config)}/async-result/${encodeURIComponent(j.id)}`, {
+      headers: headers(config), signal: opts.signal,
+    });
+    if (!q.ok) throw new ApiError("http", `生视频查询回 ${q.status}：${await readError(q)}`);
+    const s = (await q.json().catch(() => null)) as {
+      task_status?: string; video_result?: { url?: string }[];
+    } | null;
+    if (s?.task_status === "SUCCESS" && s.video_result?.[0]?.url)
+      return downloadVideo(s.video_result[0].url, opts.signal);
+    if (s?.task_status === "FAIL")
+      throw new ApiError("http", "生视频任务失败（FAIL），换提示词或稍后重试");
+    await tick(`生视频 ${s?.task_status ?? "处理中"}`, j.id);
+  }
 }

@@ -45,7 +45,7 @@ export function SettingsPanel(props: {
         <p className="muted">
           填你自己的免费 Key，只存在这台设备的浏览器里（localStorage），不上传、不进导出文件。
           浏览器直连供应商；标「待实测」的点测试当场验，不通会如实说需代理。
-          生视频 / 配音通道本版先做配置与连通测试，异步生成待接。
+          生视频（智谱/Agnes/硅基异步提交轮询）与配音（/audio/speech）已接通直连；一家失败运行时自动换下一家已启用的。付费模型（如硅基 MiniMax-H3）开之前看清免费说明。
         </p>
         <div className="chip-row">
           {(Object.keys(CHANNEL_LABEL) as Channel[]).map((c) => (
@@ -89,6 +89,27 @@ export function SettingsPanel(props: {
                     {testing === preset.id ? "测试中…" : "测试直连"}
                   </button>
                 </div>
+                {config.apiKey.trim() && (
+                  <button className="btn ghost small" onClick={() => {
+                    let host = "";
+                    try { host = new URL(config.baseUrl).hostname; } catch { /* 地址不完整 */ }
+                    if (!host) return;
+                    const next = { ...props.configs };
+                    let n = 0;
+                    for (const other of PROVIDER_PRESETS) {
+                      if (other.id === preset.id) continue;
+                      const oc = configFor(other, props.configs);
+                      try {
+                        if (new URL(oc.baseUrl).hostname === host && !oc.apiKey.trim()) {
+                          next[other.id] = { ...oc, apiKey: config.apiKey, enabled: true };
+                          n++;
+                        }
+                      } catch { /* 跳过地址不完整的 */ }
+                    }
+                    props.onChange(next);
+                    setResults((r) => ({ ...r, [preset.id]: n ? `已把 Key 复制到同地址的 ${n} 个通道并启用` : "同地址通道都已有 Key 或没有同地址通道" }));
+                  }}>把 Key 复制到同地址其他通道</button>
+                )}
                 {results[preset.id] && <p className="test-result">{results[preset.id]}</p>}
               </div>
             );

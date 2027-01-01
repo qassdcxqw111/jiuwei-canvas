@@ -43,11 +43,14 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   { id: "agnes-image", name: "Agnes Image", channel: "image", baseUrl: "https://apihub.agnes-ai.com/v1", model: "agnes-image-2.5-flash", freeNote: "限时免费（以官网为准）", cors: "待实测" },
   { id: "pollinations-image", name: "Pollinations 生图", channel: "image", baseUrl: "https://gen.pollinations.ai/v1", model: "flux", freeNote: "免 Key 共享额度很小", cors: "直连实测通（ACAO: *）", keyless: true },
   { id: "custom-image", name: "自定义（OpenAI 兼容）", channel: "image", baseUrl: "", model: "", freeNote: "填任意 OpenAI 兼容地址", cors: "待实测" },
-  // ---- 生视频（MVP 只做配置与连通测试，异步生成未接，如实标注）----
-  { id: "zhipu-video", name: "智谱 CogVideoX", channel: "video", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "cogvideox-flash", freeNote: "免费档；网页版异步生成待接", cors: "直连实测通（回显 Origin）" },
-  { id: "agnes-video", name: "Agnes Video", channel: "video", baseUrl: "https://apihub.agnes-ai.com/v1", model: "agnes-video-2.5-flash", freeNote: "限时免费；队列常满，网页版异步生成待接", cors: "待实测" },
-  // ---- 配音（MVP 只做配置与连通测试）----
-  { id: "siliconflow-voice", name: "硅基流动 CosyVoice", channel: "voice", baseUrl: "https://api.siliconflow.cn/v1", model: "FunAudioLLM/CosyVoice2-0.5B", freeNote: "约 ¥0.05/千字符走赠金；网页版合成待接", cors: "直连实测通（ACAO: *）" },
+  // ---- 生视频（异步提交→轮询→下载，已接通）----
+  { id: "zhipu-video", name: "智谱 CogVideoX", channel: "video", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "cogvideox-flash", freeNote: "免费档；异步生成已接通（5/10 秒两档）", cors: "直连实测通（回显 Origin）" },
+  { id: "agnes-video", name: "Agnes Video", channel: "video", baseUrl: "https://apihub.agnes-ai.com/v1", model: "agnes-video-2.5-flash", freeNote: "限时免费；队列常满，异步生成已接通", cors: "待实测" },
+  { id: "siliconflow-video", name: "硅基流动 MiniMax-H3", channel: "video", baseUrl: "https://api.siliconflow.cn/v1", model: "MiniMaxAI/MiniMax-H3", freeNote: "付费约 ¥0.5/秒，慎开；异步生成已接通", cors: "直连实测通（ACAO: *）" },
+  { id: "custom-video", name: "自定义（智谱同形异步）", channel: "video", baseUrl: "", model: "", freeNote: "按 /videos/generations + /async-result 形状调用", cors: "待实测" },
+  // ---- 配音（/audio/speech 同步合成，已接通）----
+  { id: "siliconflow-voice", name: "硅基流动 CosyVoice", channel: "voice", baseUrl: "https://api.siliconflow.cn/v1", model: "FunAudioLLM/CosyVoice2-0.5B", freeNote: "约 ¥0.05/千字符走赠金；合成已接通，音色 anna/bella/charles 等", cors: "直连实测通（ACAO: *）" },
+  { id: "custom-voice", name: "自定义（OpenAI 兼容 TTS）", channel: "voice", baseUrl: "", model: "", freeNote: "按 /audio/speech 形状调用", cors: "待实测" },
 ];
 
 export interface ProviderConfig {
@@ -81,6 +84,17 @@ export function configFor(
     apiKey: "",
     enabled: Boolean(preset.keyless),
   };
+}
+
+/** 全部可用供应商（按预设顺序）：运行时一家失败自动换下一家（故障转移） */
+export function usableList(
+  channel: Channel,
+  configs: Record<string, ProviderConfig>,
+): { preset: ProviderPreset; config: ProviderConfig }[] {
+  return PROVIDER_PRESETS.filter((p) => p.channel === channel)
+    .map((preset) => ({ preset, config: configFor(preset, configs) }))
+    .filter(({ preset, config }) =>
+      config.enabled && config.baseUrl.trim() && (preset.keyless || config.apiKey.trim()));
 }
 
 /** 找第一个可用的供应商：已启用且（免 Key 或已填 Key），按预设顺序 */
