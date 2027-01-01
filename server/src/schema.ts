@@ -560,3 +560,21 @@ export const jjLazyComposeSegments = sqliteTable(
     }),
   ],
 );
+
+/* 选题库（2027-01-01 短剧五缺口）：Keenable 搜索榜单/热点进池，
+   标注热度与改编难度，导演代理选题从池里选。只借题材类型，
+   不借具体作品，无授权 IP 不碰。 */
+export const jjTopicPool = sqliteTable("jj_topic_pool", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull().default(""),
+  genre: text("genre").notNull().default(""),
+  source: text("source").notNull().default(""),
+  sourceUrl: text("source_url").notNull().default(""),
+  heat: integer("heat").notNull().default(0),
+  difficulty: text("difficulty").notNull().default("中"),
+  difficultyNote: text("difficulty_note").notNull().default(""),
+  hook: text("hook").notNull().default(""),
+  picked: integer("picked").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
+});

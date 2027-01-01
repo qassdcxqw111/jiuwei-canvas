@@ -215,6 +215,7 @@ interface AdvValue {
   skillIds: number[];
   styleCard: string;
   styleAnchor: string;
+  dramaMode: "manhua" | "short";
 }
 const ADV_DEFAULTS: AdvValue = {
   title: "", episodesText: "12", durationText: "120", region: "中国大陆",
@@ -222,8 +223,20 @@ const ADV_DEFAULTS: AdvValue = {
   musicMood: "古风", voiceId: "female",
   negative: "文字、水印、logo、畸形手指、脸部漂移",
   promptStrength: 70, hd: true, fullAuto: false, autoStyleLab: true,
-  qcText: "70", skillIds: [], styleCard: "", styleAnchor: "",
+  qcText: "70", skillIds: [], styleCard: "", styleAnchor: "", dramaMode: "manhua",
 };
+/* 全自动两种模式默认口径（2027-01-01）：漫剧=3D国漫/12集/120秒/质检70；
+   短剧=真人感写实竖屏/24集/90秒/质检75+短剧工艺。切换只改未手动字段。 */
+const MODE_DEFAULTS = {
+  manhua: { style: "3D国漫", episodesText: "12", durationText: "120", qcText: "70" },
+  short: { style: "写实真人感", episodesText: "24", durationText: "90", qcText: "75" },
+} as const;
+function paywallMarks(total: number): { episode: number; mark: string }[] {
+  return Array.from({ length: total }, (_, i) => i + 1).map((ep) => {
+    const m = ["小爽"]; if (ep >= 4 && ep <= 8) m.push("强卡点"); if (ep % 4 === 0) m.push("大爽"); if (ep <= 3) m.push("立冲突");
+    return { episode: ep, mark: m.join("+") };
+  });
+}
 interface DecisionValue {
   title: string; genre: string; audience: string; style: StyleName;
   episodes: number; durationSec: number; aspect: Aspect;
@@ -585,7 +598,13 @@ export function LazyWorkshop({
   const [aiSnapshot, setAiSnapshot] = useState<DecisionValue | null>(null);
   const [disabledAutoSkills, setDisabledAutoSkills] = useState<number[]>([]);
   /* 高级设置单一状态 + 手动标记：手动字段 AI 绝不覆盖。 */
-  const [adv, setAdv] = useState<AdvValue>({ ...ADV_DEFAULTS, ...(formDraft?.adv ?? {}) });
+  const [adv, setAdv] = useState<AdvValue>(() => {
+    const base = { ...ADV_DEFAULTS, ...(formDraft?.adv ?? {}) };
+    if (!formDraft?.adv?.dramaMode) {
+      try { const m = window.localStorage.getItem("jiuwei.dramaMode"); if (m === "short" || m === "manhua") base.dramaMode = m; } catch { /* 默认漫剧 */ }
+    }
+    return base;
+  });
   const [manualFields, setManualFields] = useState<string[]>(formDraft?.manual ?? []);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [paidConfirmed, setPaidConfirmed] = useState(false);
@@ -710,6 +729,7 @@ export function LazyWorkshop({
         fullAuto: advIn.fullAuto,
         autoStyleLab: advIn.autoStyleLab,
         qcThreshold: parseIntIn(advIn.qcText, 0, 100) ?? 70,
+        dramaMode: advIn.dramaMode,
         styleCard: advIn.styleCard || decisionIn?.styleLab.card || "",
         styleAnchor: advIn.styleAnchor || decisionIn?.styleLab.anchor || "",
         decisionJson: syncedDecision ? JSON.stringify(syncedDecision) : "",
@@ -838,6 +858,7 @@ export function LazyWorkshop({
       fullAuto: cfg.fullAuto,
       autoStyleLab: cfg.autoStyleLab,
       qcThreshold: cfg.qcThreshold,
+      dramaMode: cfg.dramaMode,
       styleCard: cfg.styleCard,
       styleAnchor: cfg.styleAnchor,
       ...(decisionIn
@@ -960,7 +981,7 @@ export function LazyWorkshop({
             }
           } catch { /* 优化通道失败：用原想法继续，决策卡不宣称优化 */ }
         }
-        const r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId });
+        const r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId, mode: advIn.dramaMode });
         const d = r.decision;
         const aiDecision: DecisionValue = {
           ...d,
@@ -1129,6 +1150,26 @@ export function LazyWorkshop({
               优化提示词
             </button>
           </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2" aria-label="全自动模式选择">
+            <span className="text-sm font-semibold">全自动模式：</span>
+            {([["manhua", "漫剧模式（3D国漫·风格化）"], ["short", "短剧模式（真人感·前3秒钩子+卡点）"]] as const).map(([m, label]) => (
+              <button key={m} type="button" aria-label={label} aria-pressed={adv.dramaMode === m}
+                className={adv.dramaMode === m ? btnPrimary : btn}
+                onClick={() => {
+                  const d = MODE_DEFAULTS[m];
+                  setAdv((prev) => ({ ...prev, dramaMode: m,
+                    style: manualFields.includes("style") ? prev.style : (d.style as StyleName),
+                    episodesText: manualFields.includes("episodesText") ? prev.episodesText : d.episodesText,
+                    durationText: manualFields.includes("durationText") ? prev.durationText : d.durationText,
+                    qcText: manualFields.includes("qcText") ? prev.qcText : d.qcText }));
+                  try { window.localStorage.setItem("jiuwei.dramaMode", m); } catch { /* 记住失败不挡切换 */ }
+                  setNotice(m === "short" ? "已切短剧模式：真人感写实竖屏、24集×90秒、质检75，前3秒钩子/卡点规划/爽点编排/集末钩子按短剧工艺，存量托管不变。" : "已切漫剧模式：3D国漫风格化、12集×120秒、质检70，存量托管不变。");
+                }}>
+                {label}
+              </button>
+            ))}
+            <span className="text-xs text-[var(--dim)]">记住上次选择；两种模式都全员成年、卸械不伤人、出图先审、绝不自动发布。</span>
+          </div>
           <label className="mt-3 block text-sm font-semibold" htmlFor="lazy-story">
             故事（一句话 / 小说章节 / 灵感词）
           </label>
@@ -1145,6 +1186,7 @@ export function LazyWorkshop({
           {storyError ? (
             <p role="alert" className="mt-1 text-sm text-red-300">{storyError}</p>
           ) : null}
+          <TopicPoolPanel mode={adv.dramaMode} onPick={(idea) => { setStoryDraft(idea); setStoryError(""); }} />
           {showOptimizer ? (
             <div className="mt-3">
               <PromptOptimizerPanel
@@ -1268,6 +1310,16 @@ export function LazyWorkshop({
                       ))}
                     </tbody>
                   </table>
+                </div>
+                <div aria-label="卡点规划器" className="mt-2">
+                  <p className="font-semibold">卡点规划器（{adv.dramaMode === "short" ? "短剧" : "漫剧"}模式）：前3集立冲突 · 第4-8集强卡点 · 每集小爽 · 每3-5集大爽</p>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {paywallMarks(Math.min(40, parseIntIn(adv.episodesText, 1, 60) ?? decision.episodes)).map((x) => (
+                      <span key={x.episode} className={`rounded px-1.5 py-0.5 text-[11px] ${x.mark.includes("强卡点") ? "bg-[var(--accent)] font-bold text-black" : x.mark.includes("大爽") ? "border border-[var(--accent)]" : "border border-[var(--border)] text-[var(--dim)]"}`}>
+                        {x.episode}集·{x.mark}
+                      </span>
+                    ))}
+                  </div>
                 </div>
                 <p className="mt-2 font-semibold">镜头语言（具体参数，禁用玄学词）</p>
                 <ul className="list-disc pl-5">
@@ -1937,6 +1989,50 @@ function mouthOfChar(ch: string): (typeof MOUTH_STATES)[number] {
   if ("咬牙切齿".includes(ch)) return "咬牙";
   return "微张";
 }
+
+/* 选题库（短剧五缺口）：Keenable 榜单/热点进池，热度+改编难度，
+   点选填入想法，导演代理从池里选题材类型。 */
+function TopicPoolPanel({ mode, onPick }: { mode: "manhua" | "short"; onPick: (idea: string) => void }) {
+  const qc = useQueryClient();
+  const pool = useQuery({ queryKey: ["jj-topic-pool"], queryFn: () => api.jjTopicPoolList({}), staleTime: 30000 });
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const refresh = async () => {
+    setBusy(true); setMsg("");
+    try { const r = await api.jjTopicPoolRefresh({ query: "" }); setMsg(r.message); void qc.invalidateQueries({ queryKey: ["jj-topic-pool"] }); }
+    catch (e) { setMsg(`刷新选题池失败：${errText(e)}`); } finally { setBusy(false); }
+  };
+  return (
+    <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] p-3" aria-label="选题库">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="font-semibold">选题库（榜单/热点进池）</p>
+        <button type="button" aria-label="刷新选题池" className={btn} disabled={busy} onClick={() => void refresh()}>
+          {busy ? "搜榜单中…" : "用搜索通道刷新选题池"}
+        </button>
+        <span className="text-xs text-[var(--dim)]">热度按榜单排名，难度含合规风险；只借题材类型不借具体作品，导演思考自动参考热榜。</span>
+      </div>
+      {msg ? <p role="status" className="mt-1 text-sm">{msg}</p> : null}
+      {pool.data?.topics.length ? (
+        <ul className="mt-2 space-y-1.5 text-sm leading-6">
+          {pool.data.topics.slice(0, 12).map((t) => (
+            <li key={t.id} className="flex flex-wrap items-center gap-2">
+              <span className="rounded border border-[var(--accent)] px-1.5 text-xs">热度{t.heat}</span>
+              <span className="rounded border border-[var(--border)] px-1.5 text-xs">难度{t.difficulty}</span>
+              <span>{t.genre}·{t.title}{t.picked ? "（已选）" : ""}</span>
+              <button type="button" aria-label={`用选题${t.title}`} className={btn}
+                onClick={() => void api.jjTopicPoolPick({ id: t.id, mode }).then((r) => { if (r.ok) onPick(r.idea); setMsg(r.message); void qc.invalidateQueries({ queryKey: ["jj-topic-pool"] }); }).catch((e) => setMsg(errText(e)))}>
+                用这个选题
+              </button>
+              {t.sourceUrl ? <a href={t.sourceUrl} target="_blank" rel="noreferrer" className="text-xs underline">来源</a> : null}
+              <span className="w-full text-xs text-[var(--dim)]">{t.difficultyNote}{t.hook ? `｜${t.hook}` : ""}</span>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="mt-1 text-sm text-[var(--dim)]">池子还空着，点刷新用 Keenable 搜短剧/漫剧榜单热点进池。</p>}
+    </div>
+  );
+}
+
 function StudioPanel({
   run, shotImages, runAction, setNotice,
 }: {
@@ -1956,6 +2052,7 @@ function StudioPanel({
   const [amplitude, setAmplitude] = useState<"克制" | "正常" | "夸张">("正常");
   const [mouthIdx, setMouthIdx] = useState(-1);
   const [fx, setFx] = useState({ brow: true, sweat: true, lines: false });
+  const [scriptQc, setScriptQc] = useState<{ episode: number; score: number; hookType: string; cliffType: string; fluctuation: string; nextReaction: string; sliceOk: boolean; issues: string[] }[]>([]);
   const rhythm = useMemo(() => {
     try {
       const cfg = JSON.parse(run.configJson || "{}") as { decisionJson?: string };
@@ -2012,7 +2109,7 @@ function StudioPanel({
               <div className="mt-2 flex items-end gap-2" role="img" aria-label="全剧节奏波形">
                 {rhythm.map((r) => (
                   <div key={r.episode} className="flex flex-1 flex-col items-center gap-1">
-                    <span className="text-[10px] text-[var(--dim)]">{r.episode % 3 === 0 ? "追更点" : ""}</span>
+                    <span className="text-[10px] text-[var(--dim)]">{r.episode >= 4 && r.episode <= 8 ? "强卡点" : r.episode % 4 === 0 ? "大爽" : "小爽"}</span>
                     <div className="w-full rounded-t bg-[var(--accent)]" style={{ height: `${Math.max(14, intensityOf(r.episode))}px` }} />
                     <span className="text-xs">第{r.episode}集</span>
                     <input aria-label={`第${r.episode}集爽点强度`} type="range" min={0} max={100}
@@ -2032,6 +2129,28 @@ function StudioPanel({
               </button>
             </>
           ) : <p className="text-[var(--dim)]">一句话思考后这里出现全剧节奏波形（钩子/反转/悬念分布）。</p>}
+        </div>
+        <div aria-label="短剧每集检查表">
+          <p className="font-semibold">每集检查表自动打分（接质检）+ 中段切片截停</p>
+          <p className="text-xs text-[var(--dim)]">前3秒钩子五型、30秒波动、集末钩子五型+下集第一反应、任意一集单独打开前3秒是否成立；低于阈值运行中精准停在该集。</p>
+          <button type="button" aria-label="跑每集检查表打分" className={btnPrimary}
+            onClick={() => void runAction("检查表", async () => {
+              const r = await api.jjLazyScriptQc({ runId: run.id });
+              setScriptQc(r.episodes);
+              return r.message;
+            })}>
+            跑检查表打分
+          </button>
+          {scriptQc.length ? (
+            <ul className="mt-2 space-y-1.5">
+              {scriptQc.map((e) => (
+                <li key={e.episode} className="rounded border border-[var(--border)] p-2">
+                  第{e.episode}集 <b>{e.score}分</b>｜开场{e.hookType}｜集末{e.cliffType}｜{e.fluctuation}｜切片截停{e.sliceOk ? "成立✓" : "不成立✕"}
+                  <br /><span className="text-xs text-[var(--dim)]">{e.nextReaction}{e.issues.length ? `｜扣分：${e.issues.join("；")}` : ""}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
         <div aria-label="视觉包与高光演出模板">
           <p className="font-semibold">题材视觉包 + 高光演出模板</p>
@@ -2240,7 +2359,7 @@ function GuardPanel({
 }) {
   const [budget, setBudget] = useState("");
   const [shotId, setShotId] = useState(0);
-  const [metrics, setMetrics] = useState({ platform: "抖音", plays: "", finishRate: "", likes: "" });
+  const [metrics, setMetrics] = useState({ platform: "抖音", plays: "", finishRate: "", likes: "", episode: "", retention3s: "", paywallRate: "" });
   const [detail, setDetail] = useState("");
   const download = (name: string, text: string) => {
     const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
@@ -2344,7 +2463,7 @@ function GuardPanel({
           </div>
         ) : null}
         <div className="flex flex-wrap items-center gap-2" aria-label="数据回流">
-          <span className="font-semibold">数据回流</span>
+          <span className="font-semibold">复盘归因（按集完播分布+卡点转化，先3秒留存→15秒信息→集末钩子）</span>
           <select aria-label="数据平台" className={inputCls + " w-auto"} value={metrics.platform}
             onChange={(e) => setMetrics((m) => ({ ...m, platform: e.target.value }))}>
             <option>抖音</option><option>红果</option><option>快手</option><option>B站</option><option>小红书</option>
@@ -2355,11 +2474,20 @@ function GuardPanel({
             onChange={(e) => setMetrics((m) => ({ ...m, finishRate: e.target.value }))} className={inputCls + " w-24"} />
           <input aria-label="点赞数" type="number" {...FIELDS.jjLazyMetrics.likes} value={metrics.likes} placeholder="点赞"
             onChange={(e) => setMetrics((m) => ({ ...m, likes: e.target.value }))} className={inputCls + " w-24"} />
+          <input aria-label="复盘集数" type="number" {...FIELDS.jjLazyMetrics.episode} value={metrics.episode} placeholder="第几集"
+            onChange={(e) => setMetrics((m) => ({ ...m, episode: e.target.value }))} className={inputCls + " w-24"} />
+          <input aria-label="前3秒留存百分比" type="number" {...FIELDS.jjLazyMetrics.retention3s} value={metrics.retention3s} placeholder="3秒留存%"
+            onChange={(e) => setMetrics((m) => ({ ...m, retention3s: e.target.value }))} className={inputCls + " w-28"} />
+          <input aria-label="卡点转化率百分比" type="number" {...FIELDS.jjLazyMetrics.paywallRate} value={metrics.paywallRate} placeholder="卡点转化%"
+            onChange={(e) => setMetrics((m) => ({ ...m, paywallRate: e.target.value }))} className={inputCls + " w-28"} />
           <button type="button" aria-label="录入数据并分析" className={btn}
             onClick={() => void runAction("数据回流", async () => {
               const r = await api.jjLazyMetrics({
                 runId: run.id, platform: metrics.platform,
                 plays: Number(metrics.plays) || 0, finishRate: Number(metrics.finishRate) || 0, likes: Number(metrics.likes) || 0,
+                episode: Number(metrics.episode) || 0,
+                retention3s: metrics.retention3s === "" ? -1 : Number(metrics.retention3s),
+                paywallRate: metrics.paywallRate === "" ? -1 : Number(metrics.paywallRate),
               });
               setDetail(r.analysis);
               return r.message;
@@ -2439,6 +2567,7 @@ function advFromRun(run: LazyRun): { adv: AdvValue; decision: DecisionValue; raw
     skillIds: run.skillIds,
     styleCard: str(cfg["styleCard"], str(styleLabRaw["card"], "")),
     styleAnchor: str(cfg["styleAnchor"], str(styleLabRaw["anchor"], "")),
+    dramaMode: cfg["dramaMode"] === "short" ? "short" : "manhua",
   };
   const decision: DecisionValue = {
     title: adv.title,

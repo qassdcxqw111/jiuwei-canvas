@@ -4852,6 +4852,9 @@ const lazyConfigIn = z.object({
   autoStyleLab: z.boolean().default(true),
   /* 自动质检阈值（0-100）：一致性/合规/质量任一低于它精准停下。 */
   qcThreshold: z.number().int().min(0).max(100).default(70),
+  /* 全自动两种模式（2027-01-01）：manhua=漫剧（3D国漫风格化），
+     short=短剧（真人感写实竖屏+短剧工艺）。存量默认 manhua 不变。 */
+  dramaMode: z.enum(["manhua", "short"]).default("manhua"),
   styleCard: z.string().trim().max(40).default(""),
   styleAnchor: z.string().trim().max(500).default(""),
 });
@@ -7227,6 +7230,84 @@ async function lazyArchNodes(db: DB, run: LazyRunRow): Promise<NodeRow[]> {
 function lazyRoleOf(n: NodeRow): string { return parseSettings(n)["lazyRole"] ?? ""; }
 function lazyEpOf(n: NodeRow): number { return Number(parseSettings(n)["lazyEpisode"] ?? 0) || 0; }
 
+/* 短剧五缺口（2027-01-01，工艺源 short-drama-craft）：每集检查表
+   自动打分 / 卡点规划 / 选题库 / 复盘归因 / 中段切片截停。
+   合规沿用全员成年、卸械不伤人、无拜金擦边复仇：钩子五型里
+   羞辱耳光类一律按证据/身份/危机识别，不推荐羞辱打法。 */
+const HOOK_TYPES: { type: string; re: RegExp }[] = [
+  { type: "动作钩子", re: /撕|摔|推开|闯|冲|砸|掀|夺|拦|追|逃|撞|倒下|拔|卸/ },
+  { type: "身份钩子", re: /身份|真名|原来是|竟然是|隐藏|叫破|认出|少主|掌门|老板|继承人/ },
+  { type: "证据钩子", re: /证据|录音|监控|账本|信物|照片|记录|合同|文书|印章|验痕|对质/ },
+  { type: "关系钩子", re: /否认|转身|决裂|退婚|断绝|不认|离开|背叛|站队|选择.*他|选择.*她|情感暴击|没有替|承认当年/ },
+  { type: "危机钩子", re: /倒计时|来不及|危险|陷阱|中毒|失火|洪水|崩塌|追兵|期限|最后.*天|门被推开|敲门|悬念提问|离开镇子|天亮前/ },
+];
+const CLIFF_TYPES: { type: string; re: RegExp }[] = [
+  { type: "动作中断", re: /刚|正要|伸手|碰到|推开.*门|举起|停在|定格|危机升级|切黑|话未说完|未说完/ },
+  { type: "信息差", re: /不知|还不知道|暗中|背后|偷听|看见.*却|只有.*知道/ },
+  { type: "选择", re: /选|抉择|两难|代价|要么|或者|放弃|保.*还是/ },
+  { type: "反转", re: /原来|竟然|反转|救星|大敌|叛徒|真凶|幕后|新人物登场|连夜|另有去向/ },
+  { type: "证据未公开", re: /证据|账本|录音|信物|文书|印章|照片|记录|真相半露|缺页|撕走|编号/ },
+];
+function classifyBy(types: { type: string; re: RegExp }[], text: string): string {
+  return types.find((t) => t.re.test(text))?.type ?? "未识别";
+}
+const HOOK_TABOO = /清晨|早上醒来|旁白.*介绍|自报家门|空镜|街景|寒暄|你好啊|天气不错|标题卡/;
+interface EpQc { episode: number; score: number; hookType: string; cliffType: string; fluctuation: string; nextReaction: string; sliceOk: boolean; issues: string[] }
+function episodeScriptQc(run: LazyRunRow, nodes: NodeRow[]): EpQc[] {
+  const config = lazyConfigOf(run);
+  const decision = parseJsonObject(config.decisionJson);
+  const director = (decision["director"] ?? {}) as { rhythm?: { episode: number; hook: string; beats: string[]; reversal: string; cliffhanger: string }[] };
+  const rhythm = director.rhythm ?? [];
+  const dur = Math.max(30, config.durationSec || 120);
+  const needWaves = Math.max(1, Math.round(dur / 30));
+  const eps = new Set<number>(rhythm.map((r) => r.episode));
+  for (const n of nodes) { const e = lazyEpOf(n); if (e > 0) eps.add(e); }
+  if (!eps.size) for (let i = 1; i <= Math.min(run.totalEpisodes, 6); i++) eps.add(i);
+  return [...eps].sort((a, b) => a - b).map((ep) => {
+    const row = rhythm.find((r) => r.episode === ep);
+    const epNodes = nodes.filter((n) => lazyEpOf(n) === ep);
+    const script = epNodes.find((n) => lazyRoleOf(n) === "script");
+    const firstShot = epNodes.filter((n) => lazyRoleOf(n) === "shot-image").sort((a, b) => Number(parseSettings(a)["shot"] ?? 0) - Number(parseSettings(b)["shot"] ?? 0))[0];
+    const hookText = row?.hook ?? (script ? script.content.slice(0, 200) : firstShot ? `${firstShot.title} ${firstShot.prompt}` : "");
+    const cliffText = row?.cliffhanger ?? (script ? script.content.slice(-200) : "");
+    const beats = row?.beats ?? [];
+    const issues: string[] = [];
+    let score = 100;
+    const hookType = classifyBy(HOOK_TYPES, hookText);
+    if (!hookText.trim()) { score -= 40; issues.push("缺开场钩子：前3秒无冲突/悬念画面"); }
+    else if (HOOK_TABOO.test(hookText)) { score -= 35; issues.push("开场犯忌：铺垫/寒暄/空镜开场，前3秒截不停"); }
+    else if (hookType === "未识别") { score -= 20; issues.push("前3秒钩子五型未识别（动作/身份/证据/关系/危机），冲突不够具体"); }
+    const waves = beats.length + (row?.reversal ? 1 : 0);
+    const fluctuation = waves >= needWaves ? `30秒波动达标（${waves}/${needWaves}）` : `30秒波动不足（${waves}/${needWaves}），有平淡段`;
+    if (waves < needWaves) { score -= Math.min(25, (needWaves - waves) * 8); issues.push(fluctuation + "：每30秒须有爽/怒/疑/糖/虐任一波动"); }
+    if (!row?.reversal) { score -= 10; issues.push("缺小爽点/反转兑现（压迫+期待+兑现三零件）"); }
+    const cliffType = classifyBy(CLIFF_TYPES, cliffText);
+    if (!cliffText.trim()) { score -= 25; issues.push("缺集末钩子：结尾无悬念留扣"); }
+    else if (cliffType === "未识别") { score -= 15; issues.push("集末钩子五型未识别（动作中断/信息差/选择/反转/证据未公开），疑似假悬念"); }
+    const nextReaction = cliffType === "证据未公开" ? "下集第一反应：证据当众亮出，对方脸色骤变、盟友立刻站队核验"
+      : cliffType === "选择" ? "下集第一反应：主角当场做出选择并付代价，旁人反应分化"
+      : cliffType === "反转" ? "下集第一反应：众人核对新信息，主角改计划、盟友质疑后被证据说服"
+      : cliffType === "信息差" ? "下集第一反应：不知情一方继续行动，观众替主角捏汗，信息差在首场收窄"
+      : cliffType === "动作中断" ? "下集第一反应：中断动作直接续上，结果当场揭晓不拖"
+      : "下集第一反应写不出来（只能写众人愣住）=钩子不具体，须重写集末";
+    if (cliffType === "未识别") issues.push(nextReaction);
+    score = Math.max(0, score);
+    return { episode: ep, score, hookType, cliffType, fluctuation, nextReaction, sliceOk: hookType !== "未识别" && !HOOK_TABOO.test(hookText) && !!hookText.trim(), issues };
+  });
+}
+function paywallPlan(total: number): { episode: number; mark: string }[] {
+  const out: { episode: number; mark: string }[] = [];
+  for (let ep = 1; ep <= total; ep++) {
+    const marks: string[] = ["小爽"];
+    if (ep >= 4 && ep <= 8) marks.push("强卡点");
+    if (ep % 4 === 0) marks.push("大爽");
+    if (ep <= 3) marks.push("立冲突");
+    out.push({ episode: ep, mark: marks.join("+") });
+  }
+  return out;
+}
+
+
 async function lazyDocsOf(db: DB, run: LazyRunRow): Promise<{ docs: LazyDoc[]; memory: LazyDoc[] }> {
   const config = lazyConfigOf(run);
   const nodes = await lazyArchNodes(db, run);
@@ -7938,6 +8019,8 @@ const lazyActions = {
       /* 绑定的草稿 run：想法提交即先落库，思考状态/决策/失败
          都写回这条 run，刷新或请求失败不静默消失。 */
       runId: z.number().optional(),
+      /* 全自动两种模式：manhua 漫剧 / short 短剧，口径分开。 */
+      mode: z.enum(["manhua", "short"]).default("manhua"),
     }),
     response: z.object({
       usedSkills: z.array(z.object({ id: z.number(), name: z.string(), why: z.string() })),
@@ -8015,8 +8098,15 @@ const lazyActions = {
           sourceNote = `自动查公开资料失败（${e instanceof Error ? e.message : String(e)}），按技能库方法生成，不编造出处。`;
         }
       }
+      /* 选题库（五缺口）：导演代理选题从池里选——热榜题材喂进
+         思考，只借题材类型；池空不编造。复盘结论一并回流。 */
+      let poolBlock = "";
+      try {
+        const pool = await db.select().from(schema.jjTopicPool).orderBy(desc(schema.jjTopicPool.heat)).limit(5);
+        if (pool.length) poolBlock = `\n选题池热榜（从池里选题材类型，难度高者合规改写）：${pool.map((t) => `${t.genre}「${t.title}」热度${t.heat}/难度${t.difficulty}`).join("；")}`;
+      } catch { /* 池表未就绪不挡思考 */ }
       const decision = await ctx.inference.complete(
-        `用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/写实真人感/赛博 里选，默认3D国漫；不要2D：禁止2D国风/日系/韩漫/水墨/二次元/动态漫等一切平面二维画风，想法里提到2D也改3D国漫并在reasons画风项说明；画风基底铁律：风格化3D国漫立体建模基底——体积光影、轮廓立体，脸型嘴型不夸张；禁止平面二维插画、半写实电影CG/真人比例/强景深/材质写实（最易崩的恐怖谷区间），除非想法明确要求写实；赛博/都市题材也用3D国漫承载霓虹，不用半写实、不用平面二维；写实只留远景、背影、剪影、局部与空镜；全剧统一色温与光源方向，不逐镜跳色温），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
+        `${args.mode === "short" ? "【短剧模式】真人感写实竖屏短剧工艺：画风选写实真人感，集数24-40、单集60-120秒；每集前3秒钩子五型（动作/身份/证据/关系/危机）选一型、禁铺垫寒暄空镜，前15秒新信息、30秒立麻烦，每30秒一波动，每集至少1小爽、每3-5集1大爽，集末钩子五型（动作中断/信息差/选择/反转/证据未公开）且下集第一反应写得出；卡点规划：前3集立冲突、第4-8集强卡点放情绪最强处，rhythm 里逐集体现卡点与大爽；任意一集单独打开前3秒也要成立（中段切片截停）。爽点落点守护/证据/克制兑现，不写羞辱打脸复仇。" : "【漫剧模式】3D国漫风格化流水线：画风默认3D国漫，集数6-24、单集110-130秒；同样守前3秒钩子、30秒波动、集末留扣与卡点规划（第4-8集强卡点、每3-5集大爽）。"}用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}${poolBlock}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/写实真人感/赛博 里选，默认3D国漫；不要2D：禁止2D国风/日系/韩漫/水墨/二次元/动态漫等一切平面二维画风，想法里提到2D也改3D国漫并在reasons画风项说明；画风基底铁律：风格化3D国漫立体建模基底——体积光影、轮廓立体，脸型嘴型不夸张；禁止平面二维插画、半写实电影CG/真人比例/强景深/材质写实（最易崩的恐怖谷区间），除非想法明确要求写实；赛博/都市题材也用3D国漫承载霓虹，不用半写实、不用平面二维；写实只留远景、背影、剪影、局部与空镜；全剧统一色温与光源方向，不逐镜跳色温），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
         {
           schema: z.object({
             title: z.string().min(1).max(40),
@@ -8179,6 +8269,7 @@ const lazyActions = {
       fullAuto: z.boolean().optional(),
       autoStyleLab: z.boolean().optional(),
       qcThreshold: z.number().int().min(0).max(100).optional(),
+      dramaMode: z.enum(["manhua", "short"]).optional(),
       styleCard: z.string().trim().max(40).optional(),
       styleAnchor: z.string().trim().max(500).optional(),
       genre: z.string().trim().max(60).optional(),
@@ -8200,7 +8291,7 @@ const lazyActions = {
       const topKeys = [
         "title", "style", "episodes", "durationSec", "aspect", "region",
         "channelMode", "paidConfirmed", "negative", "promptStrength", "hd",
-        "musicMood", "voiceId", "fullAuto", "autoStyleLab", "qcThreshold",
+        "musicMood", "voiceId", "fullAuto", "autoStyleLab", "qcThreshold", "dramaMode",
         "styleCard", "styleAnchor",
       ] as const;
       for (const k of topKeys) {
@@ -8554,6 +8645,26 @@ const lazyActions = {
           stage: run.stage,
           message: run.message,
         };
+      }
+      /* 每集检查表自动接进质检（短剧五缺口）：文本阶段后自动打分，
+         当前集低于阈值精准停在该集，不进出图烧额度。 */
+      {
+        const cfg2 = lazyConfigOf(run);
+        const qcNodes = await lazyArchNodes(db, run);
+        const eps = episodeScriptQc(run, qcNodes);
+        const cur = eps.find((e) => e.episode === run.currentEpisode);
+        const st2 = parseJsonObject(run.stateJson);
+        if (cur && cur.score < cfg2.qcThreshold) {
+          run = await updateLazyRun(ctx, db, run.id, {
+            status: "paused",
+            stateJson: JSON.stringify({ ...st2, scriptQc: { at: new Date().toISOString(), threshold: cfg2.qcThreshold, episodes: eps } }),
+            message: `剧本检查表精准停：第${cur.episode}集 ${cur.score} 分低于阈值 ${cfg2.qcThreshold}（${cfg2.dramaMode === "short" ? "短剧" : "漫剧"}模式）。${cur.issues.join("；")}改完点继续，未进出图。`,
+          });
+          return { ok: false, status: run.status, stage: run.stage, message: run.message };
+        }
+        run = await updateLazyRun(ctx, db, run.id, {
+          stateJson: JSON.stringify({ ...st2, scriptQc: { at: new Date().toISOString(), threshold: cfg2.qcThreshold, episodes: eps } }),
+        });
       }
       if (run.status !== "waiting_image_review" || args.stopAfterText) {
         return {
@@ -9586,6 +9697,109 @@ const lazyActions = {
     },
   }),
 
+
+  jjLazyScriptQc: defineAction({
+    description: "短剧每集检查表自动打分并接进质检：前3秒钩子五型识别（动作/身份/证据/关系/危机，铺垫寒暄空镜犯忌）、30秒波动检测、集末钩子五型分类+下集第一反应生成、中段切片截停检查（任意一集单独打开前3秒是否成立）；任一集低于质检阈值且托管运行中则精准停在该集并写明扣分与改法。漫剧/短剧两种模式共用，阈值取托管配置。",
+    request: z.object({ runId: z.number() }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(), threshold: z.number(), mode: z.string(),
+      episodes: z.array(z.object({ episode: z.number(), score: z.number(), hookType: z.string(), cliffType: z.string(), fluctuation: z.string(), nextReaction: z.string(), sliceOk: z.boolean(), issues: z.array(z.string()) })),
+      paywall: z.array(z.object({ episode: z.number(), mark: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const config = lazyConfigOf(run);
+      const nodes = await lazyArchNodes(db, run);
+      const episodes = episodeScriptQc(run, nodes);
+      const threshold = config.qcThreshold;
+      const failed = episodes.filter((e) => e.score < threshold);
+      const state = parseJsonObject(run.stateJson);
+      const patch: Partial<typeof schema.jjLazyRuns.$inferInsert> = { stateJson: JSON.stringify({ ...state, scriptQc: { at: new Date().toISOString(), threshold, episodes } }) };
+      let stopped = "";
+      if (failed.length && run.status === "running") {
+        const f = failed[0]!;
+        patch["status"] = "paused";
+        patch["message"] = `剧本检查表精准停：第${f.episode}集 ${f.score} 分低于阈值 ${threshold}。${f.issues.join("；")}`;
+        stopped = `已精准停在第${f.episode}集，改完再继续。`;
+      }
+      await updateLazyRun(ctx, db, run.id, patch);
+      return {
+        ok: failed.length === 0, threshold, mode: config.dramaMode, episodes,
+        paywall: paywallPlan(run.totalEpisodes),
+        message: failed.length
+          ? `检查表：${episodes.length} 集里 ${failed.length} 集低于阈值 ${threshold}（${failed.map((f) => `第${f.episode}集${f.score}分`).join("、")}）。${stopped}`
+          : `检查表全过：${episodes.length} 集钩子/波动/集末钩子/切片截停均达标（阈值 ${threshold}）。`,
+      };
+    },
+  }),
+
+  jjTopicPoolList: defineAction({
+    description: "选题库列表：Keenable 榜单/热点进池的题材条目，带热度、改编难度与来源链接，按热度排序。只借题材类型不借具体作品。",
+    request: z.object({}),
+    response: z.object({ topics: z.array(z.object({ id: z.number(), title: z.string(), genre: z.string(), source: z.string(), sourceUrl: z.string(), heat: z.number(), difficulty: z.string(), difficultyNote: z.string(), hook: z.string(), picked: z.boolean() })) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjTopicPool).orderBy(desc(schema.jjTopicPool.heat), desc(schema.jjTopicPool.id)).limit(60);
+      return { topics: rows.map((r) => ({ id: r.id, title: r.title, genre: r.genre, source: r.source, sourceUrl: r.sourceUrl, heat: r.heat, difficulty: r.difficulty, difficultyNote: r.difficultyNote, hook: r.hook, picked: r.picked === 1 })) };
+    },
+  }),
+
+  jjTopicPoolRefresh: defineAction({
+    description: "用 Keenable 搜索通道真搜短剧/漫剧榜单与热点题材进选题池：标注热度（按榜单排名与来源）与改编难度（军事/未成年/真人IP等高难度并注明合规风险），去重入库。搜索失败如实报错，不编造榜单。",
+    request: z.object({ query: z.string().trim().max(80).default("") }),
+    response: z.object({ ok: z.boolean(), message: z.string(), added: z.number(), total: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const cfg = await loadSearchConfig(db);
+      const queries = args.query
+        ? [`${args.query} 短剧 漫剧 热门题材`]
+        : ["短剧 热门题材 榜单 2026", "AI漫剧 爆款 题材 趋势", "微短剧 播放量 排行 题材"];
+      const existing = await db.select().from(schema.jjTopicPool);
+      const seen = new Set(existing.map((r) => r.sourceUrl || r.title));
+      let added = 0; const notes: string[] = [];
+      for (const q of queries) {
+        const r = await keenableSearch(cfg, q, 8);
+        notes.push(r.keyless ? "免Key限速档" : "已填Key");
+        for (const [i, item] of r.items.entries()) {
+          const key = item.url || item.title;
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          const text = `${item.title} ${item.snippet ?? ""}`;
+          const hard = /军事|军旅|未成年|校园恋爱|真人|明星|IP改编|小说改编/.test(text);
+          const mid = /古装|仙侠|玄幻|科幻|悬疑|年代/.test(text);
+          const genre = /武侠|江湖/.test(text) ? "武侠" : /都市|职场/.test(text) ? "都市" : /古装|宫廷/.test(text) ? "古装" : /悬疑|探案/.test(text) ? "悬疑" : /治愈|日常/.test(text) ? "治愈" : /科幻|赛博|未来/.test(text) ? "科幻" : "综合";
+          await db.insert(schema.jjTopicPool).values({
+            title: item.title.slice(0, 120), genre, source: q, sourceUrl: item.url ?? "",
+            heat: Math.max(10, 100 - i * 9 - (queries.indexOf(q)) * 5),
+            difficulty: hard ? "高" : mid ? "中" : "低",
+            difficultyNote: hard ? "含军事/未成年/真人IP等合规高风险，只借题材类型、全员成年改写" : mid ? "场景/服化成本中，注意一致性锚定" : "现代日常场景为主，易落地",
+            hook: (item.snippet ?? "").slice(0, 160),
+            createdAt: new Date(), updatedAt: new Date(),
+          });
+          added++;
+        }
+      }
+      const total = (await db.select().from(schema.jjTopicPool)).length;
+      return { ok: true, added, total, message: `选题池已刷新（Keenable ${notes[0] ?? ""}）：新增 ${added} 条，池里共 ${total} 条。只借题材类型，不借具体作品。` };
+    },
+  }),
+
+  jjTopicPoolPick: defineAction({
+    description: "从选题池选一条生成一句话想法（题材+钩子，合规改写全员成年/守护落点），供懒人入口填入后导演代理思考；标记已选。",
+    request: z.object({ id: z.number(), mode: z.enum(["manhua", "short"]).default("manhua") }),
+    response: z.object({ ok: z.boolean(), message: z.string(), idea: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjTopicPool).where(eq(schema.jjTopicPool.id, args.id));
+      const t = rows[0];
+      if (!t) return { ok: false, message: "选题不存在，先刷新选题池。", idea: "" };
+      await db.update(schema.jjTopicPool).set({ picked: 1, updatedAt: new Date() }).where(eq(schema.jjTopicPool.id, args.id));
+      const idea = `${args.mode === "short" ? "短剧" : "漫剧"}选题：${t.genre}题材，灵感来自榜单「${t.title}」的题材类型（不借具体作品）。${t.hook ? `热点切口：${t.hook}` : ""}主角全员成年，冲突靠证据与守护兑现，前3秒钩子抓人、集末留扣。`;
+      return { ok: true, message: `已选「${t.title}」（热度${t.heat}/难度${t.difficulty}），想法已填入，点思考让导演代理从池里定题。`, idea };
+    },
+  }),
+
   jjLazyMetrics: defineAction({
     description:
       "数据回流：发布后手动录入播放/完播/点赞，自动分析哪类钩子题材表现好，反哺导演代理选题与节奏编排（写入托管状态）。",
@@ -9595,6 +9809,9 @@ const lazyActions = {
       plays: z.number().int().min(0).default(0),
       finishRate: z.number().min(0).max(100).default(0),
       likes: z.number().int().min(0).default(0),
+      episode: z.number().int().min(0).max(60).default(0),
+      retention3s: z.number().min(0).max(100).default(-1),
+      paywallRate: z.number().min(0).max(100).default(-1),
     }),
     response: z.object({ ok: z.boolean(), message: z.string(), analysis: z.string() }),
     async handler(ctx, args) {
@@ -9602,16 +9819,32 @@ const lazyActions = {
       const run = await getLazyRun(db, args.runId);
       const state = parseJsonObject(run.stateJson);
       const history = (Array.isArray(state["metrics"]) ? state["metrics"] : []) as Record<string, unknown>[];
-      const entry = { platform: args.platform, plays: args.plays, finishRate: args.finishRate, likes: args.likes, episode: run.currentEpisode, at: new Date().toISOString() };
+      const ep = args.episode > 0 ? args.episode : run.currentEpisode;
+      const entry = { platform: args.platform, plays: args.plays, finishRate: args.finishRate, likes: args.likes, episode: ep, retention3s: args.retention3s, paywallRate: args.paywallRate, at: new Date().toISOString() };
       const next = [...history, entry];
       const likeRate = args.plays ? (args.likes / args.plays) * 100 : 0;
+      /* 复盘归因面板（短剧五缺口）：按集完播分布不看均值 +
+         卡点转化 + 归因顺序（先3秒留存→15秒信息→集末钩子→
+         画面配音），结论回流节奏编排 state.rhythmFeedback。 */
+      const byEp = new Map<number, number[]>();
+      for (const h of next) { const e = Number(h["episode"] ?? 0); if (e > 0) byEp.set(e, [...(byEp.get(e) ?? []), Number(h["finishRate"] ?? 0)]); }
+      const dist = [...byEp.entries()].sort((a, b) => a[0] - b[0]).map(([e, v]) => `第${e}集${Math.round(v.reduce((a, b) => a + b, 0) / v.length)}%`).join("、");
+      const weakEps = [...byEp.entries()].filter(([, v]) => v.reduce((a, b) => a + b, 0) / v.length < 20).map(([e]) => e);
+      const attribution = [
+        args.retention3s >= 0 ? (args.retention3s < 50 ? `①前3秒留存${args.retention3s}%弱：先换钩子型（证据/危机/身份），首镜直接冲突` : `①前3秒留存${args.retention3s}%过关`) : "①前3秒留存未录：下次录入先看它，归因第一顺位",
+        "②15秒新信息：前15秒须给新信息、30秒立住谁遇什么麻烦，缺了就前置信息点",
+        args.paywallRate >= 0 ? (args.paywallRate < 10 ? `③卡点转化${args.paywallRate}%低：先查卡点前钩子与卡点后兑现，不只怪位置；强卡点放第4-8集情绪最强处` : `③卡点转化${args.paywallRate}%健康，保持卡点位置`) : "③集末钩子/卡点转化未录：录入后判断留扣是否具体",
+        "④最后才查画面配音质量，不拿画质掩盖钩子问题",
+      ];
+      const feedback = weakEps.length ? `弱集${weakEps.join("、")}：下一轮节奏编排加密30秒波动、集末钩子换型；强集钩子型放大到选题池` : "各集完播分布无塌方：保持钩子型与卡点位，下一部同题材放大";
       const analysis = [
-        args.finishRate >= 40 ? "完播强：钩子与节奏有效，下一集保持同型钩子并加密反转" : args.finishRate >= 20 ? "完播中：开场3秒钩子再前置，节拍间隔缩短" : "完播弱：换钩子类型（证据亮相/危机倒计时），首镜直接冲突",
+        `按集完播分布：${dist || "暂无"}（看分布不看均值）`,
+        ...attribution,
         likeRate >= 5 ? "点赞率高：题材与人设受欢迎，可加同类爽点" : "点赞率一般：加强守护落点与名场面台词",
-        `已录入 ${next.length} 条数据，反哺导演代理选题与节奏编排（下次思考自动参考）。`,
-      ].join("；");
+        `回流节奏编排：${feedback}。已录入 ${next.length} 条，下次导演思考自动参考。`,
+      ].join("\n");
       await updateLazyRun(ctx, db, run.id, {
-        stateJson: JSON.stringify({ ...state, metrics: next, metricsAnalysis: analysis }),
+        stateJson: JSON.stringify({ ...state, metrics: next, metricsAnalysis: analysis, rhythmFeedback: feedback }),
       });
       return { ok: true, message: `已录入${args.platform}数据：播放 ${args.plays}、完播 ${args.finishRate}%、点赞 ${args.likes}。`, analysis };
     },
