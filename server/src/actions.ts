@@ -469,7 +469,7 @@ async function upstreamNodes(db: DB, node: NodeRow): Promise<NodeRow[]> {
     .filter((r): r is NodeRow => r != null && r.projectId === node.projectId);
 }
 
-function parseSettings(node: NodeRow): Record<string, string> {
+function parseSettings(node: { settingsJson: string }): Record<string, string> {
   try {
     const parsed: unknown = JSON.parse(node.settingsJson);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -8696,14 +8696,18 @@ const lazyActions = {
       const db = ctx.db<typeof schema>();
       const run = await getLazyRun(db, args.runId);
       const projectRows = await db
-        .select()
+        .select({ name: schema.jjProjects.name })
         .from(schema.jjProjects)
         .where(eq(schema.jjProjects.id, run.projectId))
         .limit(1);
       const nodes = await lazyArchNodes(db, run);
       const nodeIds = new Set(nodes.map((n) => n.id));
       const edgeRows = await db
-        .select()
+        .select({
+          id: schema.jjEdges.id,
+          fromNodeId: schema.jjEdges.fromNodeId,
+          toNodeId: schema.jjEdges.toNodeId,
+        })
         .from(schema.jjEdges)
         .where(eq(schema.jjEdges.projectId, run.projectId));
       const packIds = new Set(
@@ -8711,7 +8715,12 @@ const lazyActions = {
           .map((n) => Number(parseSettings(n)["characterPackId"] ?? 0))
           .filter((id) => id > 0),
       );
-      const packRows = await db.select().from(schema.jjCharacterPacks);
+      const packRows = packIds.size
+        ? await db
+            .select()
+            .from(schema.jjCharacterPacks)
+            .where(inArray(schema.jjCharacterPacks.id, [...packIds]))
+        : [];
       /* 捏脸回退解析要看同项目全部节点（导入的定妆图/资产
          节点可能不在本 run 的 lazyRunId 名下）。 */
       const projectNodes = await db
@@ -17788,7 +17797,7 @@ async function kitNodeOut(ctx: Ctx, n: NodeRow): Promise<z.infer<typeof kitNodeS
     tags: parseTagsJson(n.tagsJson),
   };
 }
-function kitData<T extends Record<string, unknown>>(r: KitRecordRow | undefined): T {
+function kitData<T extends Record<string, unknown>>(r: { dataJson: string } | undefined): T {
   try {
     const v: unknown = JSON.parse(r?.dataJson || "{}");
     return (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as T;
@@ -19120,14 +19129,20 @@ const CINE_KINDS = [
 ] as const;
 type CineKind = (typeof CINE_KINDS)[number];
 
-async function cineRecords(db: DB, projectId: number, kind?: CineKind): Promise<KitRecordRow[]> {
-const rows = await db.select().from(schema.jjKitRecords)
-.where(eq(schema.jjKitRecords.projectId, projectId))
+type CineRecordRow = Pick<KitRecordRow, "id" | "kind" | "title" | "projectId" | "dataJson" | "createdAt" | "updatedAt">;
+async function cineRecords(db: DB, projectId: number, kinds?: CineKind | CineKind[]): Promise<CineRecordRow[]> {
+const wanted = kinds ? (Array.isArray(kinds) ? kinds : [kinds]) : [...CINE_KINDS];
+return db.select({
+id: schema.jjKitRecords.id, kind: schema.jjKitRecords.kind,
+title: schema.jjKitRecords.title, projectId: schema.jjKitRecords.projectId,
+dataJson: schema.jjKitRecords.dataJson, createdAt: schema.jjKitRecords.createdAt,
+updatedAt: schema.jjKitRecords.updatedAt,
+}).from(schema.jjKitRecords)
+.where(and(eq(schema.jjKitRecords.projectId, projectId),
+inArray(schema.jjKitRecords.kind, wanted)))
 .orderBy(asc(schema.jjKitRecords.id)).limit(600);
-return rows.filter((r) => (CINE_KINDS as readonly string[]).includes(r.kind)
-&& (!kind || r.kind === kind));
 }
-function cineLatest(rows: KitRecordRow[], kind: CineKind): KitRecordRow | undefined {
+function cineLatest(rows: CineRecordRow[], kind: CineKind): CineRecordRow | undefined {
 const list = rows.filter((r) => r.kind === kind);
 return list[list.length - 1];
 }
@@ -19284,15 +19299,32 @@ const cineRecordShape = z.object({
 id: z.number(), kind: z.string(), title: z.string(),
 dataJson: z.string(), updatedAt: z.number(),
 });
+const cineRecordIndexShape = z.object({
+id: z.number(), kind: z.string(), title: z.string(), updatedAt: z.number(),
+});
+/* 轻量节点：面板只用 id/kind/title/status 与 settings 里
+lazyRole/assetId/assetTier/reviewStatus 四个键。content/prompt
+全文与逐节点 blobs.getUrl 曾让 jjCineHome 在大项目超平台时限
+（could not confirm），首屏一律不回；预演图走 jjCineAnimaticBuild。 */
 const cineNodeShape = z.object({
 id: z.number(), kind: z.string(), title: z.string(), status: z.string(),
-mediaUrl: z.string().nullable(), settingsJson: z.string(),
-content: z.string(), prompt: z.string(),
+settingsJson: z.string(),
 });
+function cineNodeSettings(settingsJson: string): string {
+try {
+const v: unknown = JSON.parse(settingsJson || "{}");
+if (!v || typeof v !== "object" || Array.isArray(v)) return "{}";
+const src = v as Record<string, unknown>;
+const out: Record<string, string> = {};
+for (const k of ["lazyRole", "assetId", "assetTier", "reviewStatus"])
+if (typeof src[k] === "string") out[k] = src[k] as string;
+return JSON.stringify(out);
+} catch { return "{}"; }
+}
 
 const cineActions = {
 jjCineHome: defineAction({
-description: "精品流水线面板数据（按需加载）：双档状态、世界观/章节/映射/四台账/镜头卡/预演/单集台账/访谈决策记录、门禁状态、未回收伏笔计数与项目节点轻量清单。",
+description: "精品流水线面板轻量首屏（按需加载）：双档状态、门禁、未回收伏笔计数、记录轻量索引（不含正文）、节点轻量清单与批量汇总；记录全文走 jjCineRecords 按区展开再拉。",
 request: z.object({ projectId: z.number()}),
 response: z.object({
 projectName: z.string(),
@@ -19303,7 +19335,7 @@ chapterCount: z.number(), mappingConfirmed: z.boolean(),
 animaticStatus: z.string(), animaticPassed: z.boolean(),
 }),
 unrecovered: z.number(),
-records: z.array(cineRecordShape),
+recordIndex: z.array(cineRecordIndexShape),
 nodes: z.array(cineNodeShape),
 batchSummary: z.array(z.object({
 kind: z.string(), count: z.number(), done: z.number(), estYuan: z.number(),
@@ -19316,10 +19348,17 @@ const g = await cineGates(db, args.projectId, null);
 const unrecovered = g.rows.filter((r) => r.kind === "cine_ledger"
 && kitData<{ ledgerType?: string; status?: string}>(r).ledgerType === "foreshadow"
 && kitData<{ status?: string}>(r).status!== "done").length;
-const nodeRows = await db.select().from(schema.jjNodes)
+const nodeRows = await db.select({
+id: schema.jjNodes.id, kind: schema.jjNodes.kind,
+title: schema.jjNodes.title, status: schema.jjNodes.status,
+settingsJson: schema.jjNodes.settingsJson,
+}).from(schema.jjNodes)
 .where(eq(schema.jjNodes.projectId, args.projectId))
 .orderBy(asc(schema.jjNodes.id)).limit(400);
-const tasks = await db.select().from(schema.jjBatchTasks)
+const tasks = await db.select({
+kind: schema.jjBatchTasks.kind, status: schema.jjBatchTasks.status,
+estYuan: schema.jjBatchTasks.estYuan,
+}).from(schema.jjBatchTasks)
 .where(eq(schema.jjBatchTasks.projectId, args.projectId)).limit(500);
 const byKind = new Map<string, { kind: string; count: number; done: number; estYuan: number}>();
 for (const t of tasks) {
@@ -19338,17 +19377,39 @@ chapterCount: g.chapterCount, mappingConfirmed: g.mappingConfirmed,
 animaticStatus: g.animaticStatus, animaticPassed: g.animaticPassed,
 },
 unrecovered,
-records: g.rows.map((r) => ({
-id: r.id, kind: r.kind, title: r.title,
-dataJson: r.dataJson, updatedAt: r.updatedAt.getTime(),
+recordIndex: g.rows.map((r) => ({
+id: r.id, kind: r.kind, title: r.title, updatedAt: r.updatedAt.getTime(),
 })),
-nodes: await Promise.all(nodeRows.map(async (n) => ({
+nodes: nodeRows.map((n) => ({
 id: n.id, kind: n.kind, title: n.title, status: n.status,
-mediaUrl: n.blobKey? await ctx.blobs.getUrl(n.blobKey): null,
-settingsJson: n.settingsJson,
-content: n.content.slice(0, 600), prompt: n.prompt.slice(0, 400),
-}))),
+settingsJson: cineNodeSettings(n.settingsJson),
+})),
 batchSummary: [...byKind.values()],
+};
+},
+}),
+
+jjCineRecords: defineAction({
+description: "精品流水线记录全文按需分段加载：只拉指定 kind（世界观/章节/台账/镜头卡/预演/单集台账/访谈）的记录正文，面板展开对应区时才调用，避免首屏全量超时。预演记录不回 report 明细（面板只看版数/状态，明细在拼预演时返回）。",
+request: z.object({
+projectId: z.number(),
+kinds: z.array(z.enum(CINE_KINDS)).min(1).max(9),
+}),
+response: z.object({ records: z.array(cineRecordShape) }),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+const rows = await cineRecords(db, args.projectId, [...new Set(args.kinds)]);
+return {
+records: rows.map((r) => {
+let dataJson = r.dataJson;
+if (r.kind === "cine_animatic") {
+const d = kitData<Record<string, unknown>>(r);
+delete d["report"];
+dataJson = JSON.stringify(d);
+}
+return { id: r.id, kind: r.kind, title: r.title, dataJson, updatedAt: r.updatedAt.getTime() };
+}),
 };
 },
 }),
@@ -19669,7 +19730,8 @@ scannedChars: z.number(), message: z.string(),
 async handler(ctx, args) {
 const db = ctx.db<typeof schema>();
 await kitProject(db, args.projectId);
-const nodes = await db.select().from(schema.jjNodes)
+const nodes = await db.select({ kind: schema.jjNodes.kind, title: schema.jjNodes.title, content: schema.jjNodes.content, settingsJson: schema.jjNodes.settingsJson })
+.from(schema.jjNodes)
 .where(eq(schema.jjNodes.projectId, args.projectId)).limit(400);
 const textNodes = nodes.filter((n) => n.kind === "text" && n.content.trim());
 const corpus = [
@@ -19846,7 +19908,10 @@ message: z.string(),
 async handler(ctx, args) {
 const db = ctx.db<typeof schema>();
 await kitProject(db, args.projectId);
-const nodes = await db.select().from(schema.jjNodes)
+const nodes = await db.select({
+id: schema.jjNodes.id, title: schema.jjNodes.title,
+blobKey: schema.jjNodes.blobKey, settingsJson: schema.jjNodes.settingsJson,
+}).from(schema.jjNodes)
 .where(eq(schema.jjNodes.projectId, args.projectId))
 .orderBy(asc(schema.jjNodes.id)).limit(500);
 const shots = nodes.filter((n) => {
@@ -20036,7 +20101,8 @@ qs.push({ key: `foreshadow-${r.id}`, stage: "连续性台账", question: `伏笔
 }
 if (g.tier === "premium" && g.mappingConfirmed &&!g.animaticPassed)
 qs.push({ key: "animatic", stage: "预演门", question: "分镜节奏还没听过：先拼预演粗剪听一遍再批量出图，还是这集走量产跳过？", options: ["先拼预演", "这集量产跳过"], recommend: "先拼预演"});
-const nodes = await db.select().from(schema.jjNodes)
+const nodes = await db.select({ settingsJson: schema.jjNodes.settingsJson })
+.from(schema.jjNodes)
 .where(eq(schema.jjNodes.projectId, args.projectId)).limit(400);
 const shots = nodes.filter((n) => parseSettings(n)["lazyRole"] === "shot-image");
 const unlinked = shots.filter((n) =>!parseSettings(n)["assetIds"]);

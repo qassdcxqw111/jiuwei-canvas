@@ -157,7 +157,22 @@ export function InterviewWizard(props: {
 }
 
 type CineHome = ApiResponse<typeof api, "jjCineHome">;
-type CineRecord = CineHome["records"][number];
+type CineRecord = ApiResponse<typeof api, "jjCineRecords">["records"][number];
+type CineKind = "cine_tier" | "cine_world" | "cine_chapter" | "cine_mapping"
+  | "cine_ledger" | "cine_camera" | "cine_animatic"
+  | "cine_episode_ledger" | "cine_interview";
+/* 英文平台/网络报错统一映射成中文人话，绝不直出原文；
+   中文业务报错（门禁/校验）保留原文。 */
+function cineErrText(e: unknown): string {
+  const m = e instanceof Error ? e.message : String(e ?? "");
+  if (/could not confirm|deadline|timed out|timeout/i.test(m))
+    return "这次没等到服务器确认，大纲和已生成内容都还在，点重试即可，不用重填。";
+  if (/failed to fetch|network|load failed|connection|econn|socket/i.test(m))
+    return "网络没连上，大纲和已生成内容都还在，检查网络后点重试。";
+  if (/[\u4e00-\u9fff]/.test(m)) return m;
+  return "暂时没成功，大纲和已生成内容都还在，点重试即可。";
+}
+const cineRetryDelay = (attempt: number) => Math.min(1000 * 2 ** attempt, 8000);
 function dataOf<T extends Record<string, unknown>>(r: CineRecord | undefined): T {
   try {
     const v: unknown = JSON.parse(r?.dataJson || "{}");
@@ -193,10 +208,38 @@ export function CinematicPanel(props: {
   currentEpisode: number;
 }) {
   const queryClient = useQueryClient();
+  /* 轻量首屏 + 自动重试 + 保留上次成功数据：托管生成中节点在涨，
+     精品区刷新/重试时不闪空、不丢大纲与已填表单；失败只在本区
+     就地提示，不影响上方大纲与托管轮询。 */
   const home = useQuery({
     queryKey: ["jj-cine-home", props.projectId],
     queryFn: () => api.jjCineHome({ projectId: props.projectId }),
     staleTime: 15000,
+    retry: 3,
+    retryDelay: cineRetryDelay,
+    /* 只保留同一项目的上次数据，切换项目不串显旧项目精品区 */
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === props.projectId ? prev : undefined,
+  });
+  /* 记录全文分段加载：世界观/访谈首屏后拉（表单预填+决策卡），
+     章节/台账/镜头卡/预演/单集台账展开对应区才拉该 kind。 */
+  const [openedKinds, setOpenedKinds] = useState<CineKind[]>(["cine_world", "cine_interview"]);
+  const needKind = (kind: CineKind) =>
+    setOpenedKinds((prev) => (prev.includes(kind) ? prev : [...prev, kind]));
+  useEffect(() => {
+    if (home.data?.gates.worldFrozen && !home.data.gates.mappingConfirmed)
+      needKind("cine_chapter");
+  }, [home.data?.gates.worldFrozen, home.data?.gates.mappingConfirmed]);
+  const recordsQuery = useQuery({
+    queryKey: ["jj-cine-records", props.projectId, [...openedKinds].sort().join(",")],
+    queryFn: () => api.jjCineRecords({ projectId: props.projectId, kinds: openedKinds }),
+    enabled: !!home.data,
+    staleTime: 15000,
+    retry: 3,
+    retryDelay: cineRetryDelay,
+    /* 只保留同一项目的上次数据，切换项目不串显旧项目精品区 */
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === props.projectId ? prev : undefined,
   });
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState("");
@@ -205,13 +248,14 @@ export function CinematicPanel(props: {
     try {
       setNotice(await fn());
       await queryClient.invalidateQueries({ queryKey: ["jj-cine-home", props.projectId] });
+      await queryClient.invalidateQueries({ queryKey: ["jj-cine-records", props.projectId] });
       await queryClient.invalidateQueries({ queryKey: ["jj-lazy-run"] });
     } catch (e) {
-      setNotice(`${label}失败：${e instanceof Error ? e.message : String(e)}`);
+      setNotice(`${label}失败：${cineErrText(e)}`);
     } finally { setBusy(""); }
   };
   const data = home.data;
-  const records = useMemo(() => data?.records ?? [], [data]);
+  const records = useMemo(() => recordsQuery.data?.records ?? [], [recordsQuery.data]);
   const byKind = (kind: string) => records.filter((r) => r.kind === kind);
   const world = byKind("cine_world").at(-1);
   const chapters = byKind("cine_chapter");
@@ -224,8 +268,9 @@ export function CinematicPanel(props: {
 
   const [worldForm, setWorldForm] = useState({ rules: "", factions: "", forbidden: "", visual: "" });
   const worldLoaded = useRef(0);
+  const worldDirty = useRef(false);
   useEffect(() => {
-    if (world && worldLoaded.current !== world.id) {
+    if (world && worldLoaded.current !== world.id && !worldDirty.current) {
       worldLoaded.current = world.id;
       const w = dataOf<{ rules?: string; factions?: string; forbidden?: string; visual?: string }>(world);
       setWorldForm({ rules: w.rules ?? "", factions: w.factions ?? "", forbidden: w.forbidden ?? "", visual: w.visual ?? "" });
@@ -260,9 +305,30 @@ export function CinematicPanel(props: {
   const [questions, setQuestions] = useState<ApiResponse<typeof api, "jjCineAskMissing">["questions"]>([]);
   const [rename, setRename] = useState<Record<number, string>>({});
 
-  if (home.isLoading) return <p className="mt-3 text-sm text-[var(--dim)]">精品流水线加载中…</p>;
-  if (home.isError || !data)
-    return <p className="mt-3 text-sm text-red-300">精品流水线加载失败：{home.error instanceof Error ? home.error.message : "未知错误"}</p>;
+  if (!data && (home.isLoading || home.isFetching))
+    return (
+      <section aria-label="精品流水线加载中" className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-4">
+        <p className="text-sm text-[var(--dim)]">精品流水线加载中…大纲和托管进度在上方，不受影响。</p>
+        <div className="mt-3 space-y-2" aria-hidden="true">
+          <div className="h-3 w-2/3 animate-pulse rounded bg-[var(--surface)]" />
+          <div className="h-3 w-1/2 animate-pulse rounded bg-[var(--surface)]" />
+          <div className="h-3 w-3/5 animate-pulse rounded bg-[var(--surface)]" />
+        </div>
+      </section>
+    );
+  if (!data)
+    return (
+      <section aria-label="精品流水线" className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-4">
+        <p className="text-sm leading-6">
+          精品流水线暂时没加载出来。{cineErrText(home.error)}
+        </p>
+        <button type="button" className={`${btnPrimary} mt-3`} aria-label="重试加载精品流水线"
+          disabled={home.isFetching}
+          onClick={() => void home.refetch()}>
+          {home.isFetching ? "重试中…" : "重试"}
+        </button>
+      </section>
+    );
 
   const g = data.gates;
   const stageDone = [
@@ -358,6 +424,27 @@ export function CinematicPanel(props: {
           ))}
         </div>
       ) : null}
+      {home.isError ? (
+        <p role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-sm leading-6">
+          精品流水线暂时没刷新出来，下面是上次加载的内容，大纲都还在。
+          <button type="button" className={btn} aria-label="重试刷新精品流水线"
+            disabled={home.isFetching} onClick={() => void home.refetch()}>
+            {home.isFetching ? "重试中…" : "重试"}
+          </button>
+        </p>
+      ) : null}
+      {recordsQuery.isError ? (
+        <p role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-sm leading-6">
+          精品记录暂时没加载出来，已填内容都还在。
+          <button type="button" className={btn} aria-label="重试加载精品记录"
+            disabled={recordsQuery.isFetching} onClick={() => void recordsQuery.refetch()}>
+            {recordsQuery.isFetching ? "重试中…" : "重试"}
+          </button>
+        </p>
+      ) : null}
+      {recordsQuery.isFetching && records.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">精品记录加载中…</p>
+      ) : null}
       {notice ? <p role="status" className="mt-2 text-sm leading-6">{notice}</p> : null}
 
       {answers.length ? (
@@ -373,13 +460,13 @@ export function CinematicPanel(props: {
         </details>
       ) : null}
 
-      <details className="mt-3" open={data.tier === "premium" && !g.worldFrozen}>
+      <details className="mt-3" open={data.tier === "premium" && !g.worldFrozen} onToggle={(e) => { if (e.currentTarget.open) needKind("cine_world"); }}>
         <summary className="cursor-pointer text-sm font-bold">1. 世界观圣经卡{g.worldFrozen ? "（已冻结）" : "（未冻结——冻结前小说/剧本锁定）"}</summary>
         <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
           {([["rules", "世界规则（什么成立/不成立）"], ["factions", "势力与关系"], ["forbidden", "禁区表"], ["visual", "视觉世界（画风/主色/光影/标志符号）"]] as const).map(([k, label]) => (
             <label key={k} className="text-sm">{label}
               <textarea aria-label={label} className={`${inputCls} mt-1`} rows={3}
-                value={worldForm[k]} onChange={(e) => setWorldForm({ ...worldForm, [k]: e.target.value })} />
+                value={worldForm[k]} onChange={(e) => { worldDirty.current = true; setWorldForm({ ...worldForm, [k]: e.target.value }); }} />
             </label>
           ))}
         </div>
@@ -389,6 +476,7 @@ export function CinematicPanel(props: {
             onClick={() => void act("生成世界观", async () => {
               const out = await api.jjCineGenerate({ projectId: props.projectId, what: "world", story: props.story, title: props.title, style: props.style, episodes: props.episodes });
               worldLoaded.current = 0;
+              worldDirty.current = false;
               return out.message;
             })}>
             {busy === "生成世界观" ? "AI 生成中…" : "AI 生成世界观卡"}
@@ -407,7 +495,7 @@ export function CinematicPanel(props: {
         </div>
       </details>
 
-      <details className="mt-3" open={g.worldFrozen && !g.mappingConfirmed}>
+      <details className="mt-3" open={g.worldFrozen && !g.mappingConfirmed} onToggle={(e) => { if (e.currentTarget.open) needKind("cine_chapter"); }}>
         <summary className="cursor-pointer text-sm font-bold">2. 分章小说 + 章节↔集映射{g.mappingConfirmed ? "（已确认，剧本解锁）" : "（确认前剧本锁定）"}</summary>
         {chapters.length ? (
           <div className="mt-2 overflow-x-auto">
@@ -474,7 +562,7 @@ export function CinematicPanel(props: {
         </div>
       </details>
 
-      <details className="mt-3">
+      <details className="mt-3" onToggle={(e) => { if (e.currentTarget.open) needKind("cine_ledger"); }}>
         <summary className="cursor-pointer text-sm font-bold">
           3. 连续性台账（伏笔/时间线/关系/道具{data.unrecovered ? ` · 未回收伏笔 ${data.unrecovered} 条` : ""}）
         </summary>
@@ -611,7 +699,7 @@ export function CinematicPanel(props: {
         ) : null}
       </details>
 
-      <details className="mt-3">
+      <details className="mt-3" onToggle={(e) => { if (e.currentTarget.open) needKind("cine_animatic"); }}>
         <summary className="cursor-pointer text-sm font-bold">5. 预演粗剪门 animatic{g.animaticPassed ? "（已通过）" : "（精品档未通过不批量出图）"}</summary>
         <div className="mt-2 flex flex-wrap gap-2">
           <button type="button" className={btn} aria-label="拼预演粗剪" disabled={busy !== ""}
@@ -680,14 +768,14 @@ export function CinematicPanel(props: {
               ))}
             </ol>
           </div>
-        ) : animatics.length ? (
+        ) : Math.max(animatics.length, data.recordIndex.filter((r) => r.kind === "cine_animatic").length) ? (
           <p className="mt-2 text-sm text-[var(--dim)]">
-            已有预演记录 {animatics.length} 版，最新状态：{g.animaticStatus}。重新拼一版可看节奏报告。
+            已有预演记录 {Math.max(animatics.length, data.recordIndex.filter((r) => r.kind === "cine_animatic").length)} 版，最新状态：{g.animaticStatus}。重新拼一版可看节奏报告。
           </p>
         ) : null}
       </details>
 
-      <details className="mt-3">
+      <details className="mt-3" onToggle={(e) => { if (e.currentTarget.open) needKind("cine_camera"); }}>
         <summary className="cursor-pointer text-sm font-bold">6. 电影感镜头卡（景别序列/光影变体/运镜动机/氛围基准图）</summary>
         {cameras.length ? (
           <ul className="mt-2 space-y-1 text-sm leading-6">
@@ -741,7 +829,7 @@ export function CinematicPanel(props: {
         </div>
       </details>
 
-      <details className="mt-3">
+      <details className="mt-3" onToggle={(e) => { if (e.currentTarget.open) needKind("cine_episode_ledger"); }}>
         <summary className="cursor-pointer text-sm font-bold">7. 单集额度/工时台账（只记真实发生，无数据显空）</summary>
         {data.batchSummary.length ? (
           <p className="mt-2 text-sm leading-6">
