@@ -8,6 +8,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
+import { CinematicPanel } from "./cinematicKit";
 const FIELDS = actionFields<typeof Actions>();
 
 type Home = ApiResponse<typeof api, "jjKitHome">;
@@ -298,7 +299,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
         <div className="flex flex-wrap items-center gap-3">
           <button type="button" aria-label="返回九尾首页" className={btn} onClick={onBack}>← 返回首页</button>
           <h1 className="text-2xl font-black sm:text-3xl">制作升级包</h1>
-          <span className="text-sm text-[var(--dim)]">设定图 · 定妆选型 · 场景一致性 · 后期 · 流程</span>
+          <span className="text-sm text-[var(--dim)]">流水线定位：资产/分镜/成片阶段 · 设定图 · 定妆选型 · 场景一致性 · 后期 · 流程</span>
         </div>
         <p className={hint}>出图一律停审核关，不自动锁定、不批量推进；不生成红果/抖音封面；每镜参考上限角色≤2+场景1+道具1 不放松；风格库24种可选（16立体/写实+8种2D），懒人默认仍3D国漫。</p>
         <div className="mt-4 flex flex-wrap items-end gap-3">
@@ -318,6 +319,10 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
         </nav>
         {notice ? <p role="status" className="mt-4 whitespace-pre-wrap rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm leading-6">{notice}</p> : null}
         {projects.length === 0 ? <p className={`${card} mt-5 text-sm`}>还没有项目：先在懒人模式或画布建一个项目，再回来用升级包。</p> : null}
+        {pid ? (
+          <CinematicPanel projectId={pid} story="" title={projects.find((x) => x.id === pid)?.name ?? ""}
+            style="3D国漫" episodes={12} currentEpisode={1} />
+        ) : null}
 
         <section id="kit-review" aria-label="待审核" className={`${card} mt-6`}>
           <h2 className="text-lg font-bold">待审核（升级包出图）· {pending.length} 张</h2>

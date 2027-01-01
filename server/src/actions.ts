@@ -4906,6 +4906,12 @@ const lazyConfigIn = z.object({
   /* 全自动两种模式（2027-01-01）：manhua=漫剧（3D国漫风格化），
      short=短剧（真人感写实竖屏+短剧工艺）。存量默认 manhua 不变。 */
   dramaMode: z.enum(["manhua", "short"]).default("manhua"),
+  /* 精品/量产双档（2027-01-02）：默认量产（现有路线不变），
+     精品为可选增项——世界观冻结门+小说映射确认+预演门必过、
+     英雄镜配额更高。存量 run 无此字段时按量产读回。 */
+  qualityTier: z.enum(["mass", "premium"]).default("mass"),
+  /* 单集档位覆盖：{"1":"premium"}，没写的集跟项目档位。 */
+  episodeTiers: z.record(z.string(), z.enum(["mass", "premium"])).default({}),
   styleCard: z.string().trim().max(40).default(""),
   styleAnchor: z.string().trim().max(500).default(""),
   /* 所选风格的库负面词（服务端按 style 派生回填，客户端
@@ -5724,6 +5730,21 @@ async function lazyTextStage(
       error: "",
     });
   }
+  /* 精品路线冻结门（2027-01-02）：精品档未冻结世界观或未确认
+     章节↔集映射时，剧本拆分锁定——不瞎猜推进，停下主动提问
+     引导用户去精品面板确认。量产档完全不受影响。 */
+  {
+    const cineBlock = await cineScriptBlock(db, run);
+    if (cineBlock) {
+      return updateLazyRun(ctx, db, run.id, {
+        status: "paused",
+        stage: "outline",
+        progress: Math.max(run.progress, 8),
+        message: cineBlock,
+        error: "",
+      });
+    }
+  }
   const estimate = await lazyEstimate(db, config);
   if (estimate.needsPaidConfirm) {
     return updateLazyRun(ctx, db, run.id, {
@@ -5789,6 +5810,7 @@ async function lazyTextStage(
     });
   }
   const shotsTarget = estimate.shotsPerEpisode;
+  const cineBlock = await cinePromptBlock(db, run);
   const completeOnce = () =>
     inferenceComplete(ctx,
       [
@@ -5801,6 +5823,7 @@ async function lazyTextStage(
         : "",
       styleAnchorBlock,
       lazyDecisionBlock(config),
+      cineBlock,
       directorBlockOf(config, run.currentEpisode),
       "请完成：全剧大纲、每集标题与梗概、当前集完整剧本、角色/场景/道具资产清单、当前集分镜表。",
       "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
@@ -8403,6 +8426,7 @@ const lazyActions = {
       autoStyleLab: z.boolean().optional(),
       qcThreshold: z.number().int().min(0).max(100).optional(),
       dramaMode: z.enum(["manhua", "short"]).optional(),
+      qualityTier: z.enum(["mass", "premium"]).optional(),
       styleCard: z.string().trim().max(40).optional(),
       styleAnchor: z.string().trim().max(500).optional(),
       genre: z.string().trim().max(60).optional(),
@@ -8425,7 +8449,7 @@ const lazyActions = {
         "title", "style", "episodes", "durationSec", "aspect", "region",
         "channelMode", "paidConfirmed", "negative", "promptStrength", "hd",
         "musicMood", "voiceId", "fullAuto", "autoStyleLab", "qcThreshold", "dramaMode",
-        "styleCard", "styleAnchor",
+        "qualityTier", "styleCard", "styleAnchor",
       ] as const;
       for (const k of topKeys) {
         if (args[k] !== undefined) {
@@ -8784,8 +8808,9 @@ const lazyActions = {
         };
       }
       /* 每集检查表自动接进质检（短剧五缺口）：文本阶段后自动打分，
-         当前集低于阈值精准停在该集，不进出图烧额度。 */
-      {
+         当前集低于阈值精准停在该集，不进出图烧额度。精品冻结门/
+         合规/付费确认等已暂停时不跑质检，不覆盖门禁提示。 */
+      if (run.status === "waiting_image_review") {
         const cfg2 = lazyConfigOf(run);
         const qcNodes = await lazyArchNodes(db, run);
         const eps = episodeScriptQc(run, qcNodes);
@@ -8829,6 +8854,16 @@ const lazyActions = {
           stage: run.stage,
           message: "图片已经生成完，停在出图审核关，不重复生成。",
         };
+      }
+      /* 精品预演门：animatic 未通过不批量出图（量产可跳过）。 */
+      {
+        const animBlock = await cineAnimaticBlock(db, run.projectId, run);
+        if (animBlock) {
+          run = await updateLazyRun(ctx, db, run.id, {
+            status: "paused", stage: "storyboard", message: animBlock, error: "",
+          });
+          return { ok: false, status: run.status, stage: run.stage, message: animBlock };
+        }
       }
       run = await lazySpawnAgent(ctx, db, run, "images");
       return {
@@ -10806,6 +10841,8 @@ const lazyActions = {
         }
       }
       if (args.stage === "images") {
+        const animBlock = await cineAnimaticBlock(db, run.projectId, run);
+        if (animBlock) return { ok: false, done: false, message: animBlock };
         run = await lazySpawnAgent(ctx, db, run, "images");
         return { ok: run.status !== "failed", done: run.status !== "failed", message: run.message };
       }
@@ -15927,6 +15964,16 @@ const jinjieActions = {
          存量项目不受影响，门禁可在制作升级包配置开关。 */
       const gateBlock = await kitTrialGateBlock(db, args.projectId, new Set(args.nodeIds).size);
       if (gateBlock) throw new Error(gateBlock);
+      /* 精品预演门：精品档 animatic 未通过时批量生图（≥2 张图）
+         拦截；单张试图与量产档不受影响。 */
+      {
+        const imgCount = (await Promise.all([...new Set(args.nodeIds)].map((id) => getNode(db, id))))
+          .filter((n) => n && n.kind === "image").length;
+        if (imgCount >= 2) {
+          const animBlock = await cineAnimaticBlock(db, args.projectId, null);
+          if (animBlock) throw new Error(animBlock);
+        }
+      }
       const rules = await loadPriceRules(db);
       const batchId = `b${Date.now()}`;
       let enqueued = 0;
@@ -18768,9 +18815,959 @@ const kitActions = {
   }),
 };
 
+
+/* ============ 电影级精品层 + 主动提问引导（2027-01-02） ============
+依据 ai_manhua_production/references/cinematic-manhua-workflow.md：
+世界观→小说→剧本→资产→分镜→预演→成片。精品为可选增项，
+默认量产路线不变；出图审核关不变；不生成封面。
+编排记录复用 jj_kit_records（cine_* kind，只做加法、无迁移），
+产物仍是原有 jj_nodes/jj_edges：世界观卡/小说章节/镜头卡/
+预演报告都是可连线可编辑的文本节点，资产是带稳定 assetId
+的节点，分镜以 assetIds（逗号串）挂接，改名不断链。 */
+const CINE_KINDS = [
+"cine_tier", "cine_world", "cine_chapter", "cine_mapping",
+"cine_ledger", "cine_camera", "cine_animatic",
+"cine_episode_ledger", "cine_interview",
+] as const;
+type CineKind = (typeof CINE_KINDS)[number];
+
+async function cineRecords(db: DB, projectId: number, kind?: CineKind): Promise<KitRecordRow[]> {
+const rows = await db.select().from(schema.jjKitRecords)
+.where(eq(schema.jjKitRecords.projectId, projectId))
+.orderBy(asc(schema.jjKitRecords.id)).limit(600);
+return rows.filter((r) => (CINE_KINDS as readonly string[]).includes(r.kind)
+&& (!kind || r.kind === kind));
+}
+function cineLatest(rows: KitRecordRow[], kind: CineKind): KitRecordRow | undefined {
+const list = rows.filter((r) => r.kind === kind);
+return list[list.length - 1];
+}
+async function cineTierOf(
+db: DB, projectId: number, run?: LazyRunRow | null,
+): Promise<{ tier: "mass" | "premium"; episodeTiers: Record<string, string>; heroQuota: number}> {
+const rows = await cineRecords(db, projectId, "cine_tier");
+const rec = cineLatest(rows, "cine_tier");
+const d = kitData<{ tier?: string; episodeTiers?: Record<string, string>; heroQuota?: number}>(rec);
+let tier: "mass" | "premium" = d.tier === "premium"? "premium": "mass";
+let episodeTiers: Record<string, string> = d.episodeTiers?? {};
+if (run) {
+const cfg = lazyConfigOf(run);
+if (!rec) tier = cfg.qualityTier;
+episodeTiers = {...cfg.episodeTiers,...episodeTiers};
+}
+const epTier = run? episodeTiers[String(run.currentEpisode)]: undefined;
+return {
+tier: epTier === "premium" || epTier === "mass"? epTier: tier,
+episodeTiers,
+heroQuota: typeof d.heroQuota === "number"? d.heroQuota: tier === "premium"? 5: 2,
+};
+}
+async function cineGates(db: DB, projectId: number, run?: LazyRunRow | null) {
+const rows = await cineRecords(db, projectId);
+const world = cineLatest(rows, "cine_world");
+const worldData = kitData<{ frozen?: boolean}>(world);
+const mapping = cineLatest(rows, "cine_mapping");
+const mappingData = kitData<{ confirmed?: boolean}>(mapping);
+const chapters = rows.filter((r) => r.kind === "cine_chapter");
+const animatics = rows.filter((r) => r.kind === "cine_animatic");
+const animPassed = animatics.some(
+(r) => kitData<{ status?: string}>(r).status === "passed",
+);
+const { tier, heroQuota} = await cineTierOf(db, projectId, run);
+return {
+tier, heroQuota, rows,
+worldFrozen: worldData.frozen === true,
+hasWorld:!!world,
+chapterCount: chapters.length,
+mappingConfirmed: mappingData.confirmed === true,
+animaticPassed: animPassed,
+animaticStatus: animatics.length
+? String(kitData<{ status?: string}>(animatics[animatics.length - 1]).status?? "pending")
+: "none",
+};
+}
+/* 精品剧本锁：未冻结世界观 / 未确认映射 → 剧本拆分不解锁。
+返回给用户看的主动提问式提示（问什么、去哪答），不瞎猜。 */
+async function cineScriptBlock(db: DB, run: LazyRunRow): Promise<string> {
+const g = await cineGates(db, run.projectId, run);
+if (g.tier!== "premium") return "";
+if (!g.hasWorld)
+return "精品路线先问你：这个世界的规则是什么（什么成立、什么不成立）？还没建世界观圣经卡，剧本拆分先锁定。打开下方「精品流水线」答完访谈/生成世界观卡，冻结后再继续。量产档可直接开工。";
+if (!g.worldFrozen)
+return "精品路线确认一下：世界观规则、势力关系、禁区表就这样定吗？世界观还没冻结，小说与剧本先锁定。打开「精品流水线」看世界观卡，改好点「冻结世界观」再继续。";
+if (g.chapterCount === 0)
+return "世界观已冻结。下一步先分章小说：打开「精品流水线」生成/填写分章底稿（每章核心事件+章末钩子），章节↔集映射确认后才解锁剧本拆分。";
+if (!g.mappingConfirmed)
+return "小说章节有了，还差一步确认：哪章对应哪集、哪章是卡点章？打开「精品流水线」核对章节↔集映射表，点「确认映射」后剧本拆分自动解锁。";
+return "";
+}
+async function cineAnimaticBlock(
+db: DB, projectId: number, run: LazyRunRow | null,
+): Promise<string> {
+const g = await cineGates(db, projectId, run);
+if (g.tier!== "premium" || g.animaticPassed) return "";
+return "精品预演门未过：先拼一版预演粗剪（animatic）听节奏——总时长、台词密度、钩子位置过关后点「预演通过」，才解锁批量出图。打开「精品流水线」→预演粗剪。量产档可跳过此门；单张试图不受影响，出图审核关照旧。";
+}
+/* 精品上下文注入文本阶段：已定决策（访谈答案/世界观/章节映射/
+台账未回收伏笔/镜头卡）喂给剧本与分镜，不与答案矛盾。 */
+async function cinePromptBlock(db: DB, run: LazyRunRow): Promise<string> {
+const rows = await cineRecords(db, run.projectId);
+if (rows.length === 0) return "";
+const lines: string[] = [];
+const interview = cineLatest(rows, "cine_interview");
+const answers = kitData<{ answers?: { q: string; answer: string; source: string}[]}>(interview).answers?? [];
+if (answers.length)
+lines.push(`【访谈已定决策（用户答的优先，不得矛盾）】\n${answers.map((a) => `- ${a.q}：${a.answer}（${a.source === "skip"? "跳过用AI推荐": "用户定的"}）`).join("\n")}`);
+const world = cineLatest(rows, "cine_world");
+if (world) {
+const w = kitData<{ rules?: string; factions?: string; forbidden?: string; visual?: string; frozen?: boolean}>(world);
+lines.push(`【世界观圣经${w.frozen? "（已冻结）": ""}】规则：${w.rules?? ""}\n势力：${w.factions?? ""}\n禁区：${w.forbidden?? ""}\n视觉世界：${w.visual?? ""}`);
+}
+const chapters = rows.filter((r) => r.kind === "cine_chapter");
+if (chapters.length)
+lines.push(`【分章小说底稿与章节↔集映射（剧本是改编不是重写）】\n${chapters.map((r) => {
+const c = kitData<{ chapter?: number; event?: string; hook?: string; episodeFrom?: number; episodeTo?: number; paywall?: boolean}>(r);
+return `第${c.chapter}章《${r.title}》→第${c.episodeFrom}-${c.episodeTo}集${c.paywall? "（卡点章）": ""}：${c.event}；章末钩子：${c.hook}`;
+}).join("\n")}`);
+const open = rows.filter((r) => r.kind === "cine_ledger"
+&& kitData<{ ledgerType?: string; status?: string}>(r).ledgerType === "foreshadow"
+&& kitData<{ status?: string}>(r).status!== "done");
+if (open.length)
+lines.push(`【连续性台账·未回收伏笔 ${open.length} 条（本集涉及的要推进或回收，不新埋无回收计划的伏笔）】\n${open.map((r) => {
+const c = kitData<{ plantEpisode?: number; payoffEpisode?: number; method?: string}>(r);
+return `- ${r.title}：第${c.plantEpisode?? "?"}集埋、第${c.payoffEpisode?? "?"}集收（${c.method?? ""}）`;
+}).join("\n")}`);
+const cam = cineLatest(rows, "cine_camera");
+if (cam) {
+const c = kitData<{ sequence?: string[]; lightVariants?: string[]; cameraMotives?: string[]}>(cam);
+lines.push(`【电影感镜头卡《${cam.title}》】景别序列：${(c.sequence?? []).join("→")}；每场至少一个空间建立镜+一个反应镜。光影变体：${(c.lightVariants?? []).join("；")}。运镜动机：${(c.cameraMotives?? []).join("；")}；无动机运镜不要写。`);
+}
+const { tier, heroQuota} = await cineTierOf(db, run.projectId, run);
+if (tier === "premium")
+lines.push(`【精品档】英雄镜配额 ${heroQuota} 镜（给钩子/卡点/情绪峰值，其余镜量产口径不烧额度）；审核密度更高，资产与分镜逐张可审。`);
+return lines.join("\n\n").slice(0, 9000);
+}
+function cineAffectedEpisodes(data: Record<string, unknown>): number[] {
+const eps = new Set<number>();
+for (const k of ["plantEpisode", "payoffEpisode", "episode", "episodeFrom", "episodeTo"]) {
+const v = data[k];
+if (typeof v === "number" && v > 0) eps.add(v);
+}
+const from = data["episodeFrom"], to = data["episodeTo"];
+if (typeof from === "number" && typeof to === "number")
+for (let e = from; e <= Math.min(to, from + 20); e++) eps.add(e);
+if (Array.isArray(data["episodes"]))
+for (const v of data["episodes"] as unknown[])
+if (typeof v === "number" && v > 0) eps.add(v);
+return [...eps].sort((a, b) => a - b);
+}
+async function cineSyncNode(
+db: DB, projectId: number, role: string, title: string, content: string,
+existingNodeId: number, settings: Record<string, string>,
+): Promise<number> {
+if (existingNodeId > 0) {
+const node = await getNode(db, existingNodeId);
+if (node && node.projectId === projectId) {
+await db.update(schema.jjNodes)
+.set({ title: title.slice(0, 160), content})
+.where(eq(schema.jjNodes.id, node.id));
+return node.id;
+}
+}
+const place = await kitPlace(db, projectId);
+const node = await kitCreateNode(db, {
+projectId, kind: "text", title, prompt: "", content,
+settings: { cineRole: role,...settings},
+x: place.x, y: place.y, z: place.z,
+});
+return node.id;
+}
+async function cineEnsureEdge(db: DB, projectId: number, from: number, to: number) {
+if (from === to || from <= 0 || to <= 0) return;
+const dup = await db.select({ id: schema.jjEdges.id}).from(schema.jjEdges)
+.where(and(eq(schema.jjEdges.projectId, projectId),
+eq(schema.jjEdges.fromNodeId, from), eq(schema.jjEdges.toNodeId, to))).limit(1);
+if (dup.length === 0)
+await db.insert(schema.jjEdges).values({ projectId, fromNodeId: from, toNodeId: to});
+}
+
+const cineRecordShape = z.object({
+id: z.number(), kind: z.string(), title: z.string(),
+dataJson: z.string(), updatedAt: z.number(),
+});
+const cineNodeShape = z.object({
+id: z.number(), kind: z.string(), title: z.string(), status: z.string(),
+mediaUrl: z.string().nullable(), settingsJson: z.string(),
+content: z.string(), prompt: z.string(),
+});
+
+const cineActions = {
+jjCineHome: defineAction({
+description: "精品流水线面板数据（按需加载）：双档状态、世界观/章节/映射/四台账/镜头卡/预演/单集台账/访谈决策记录、门禁状态、未回收伏笔计数与项目节点轻量清单。",
+request: z.object({ projectId: z.number()}),
+response: z.object({
+projectName: z.string(),
+tier: z.string(), heroQuota: z.number(),
+gates: z.object({
+hasWorld: z.boolean(), worldFrozen: z.boolean(),
+chapterCount: z.number(), mappingConfirmed: z.boolean(),
+animaticStatus: z.string(), animaticPassed: z.boolean(),
+}),
+unrecovered: z.number(),
+records: z.array(cineRecordShape),
+nodes: z.array(cineNodeShape),
+batchSummary: z.array(z.object({
+kind: z.string(), count: z.number(), done: z.number(), estYuan: z.number(),
+})),
+}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const proj = await kitProject(db, args.projectId);
+const g = await cineGates(db, args.projectId, null);
+const unrecovered = g.rows.filter((r) => r.kind === "cine_ledger"
+&& kitData<{ ledgerType?: string; status?: string}>(r).ledgerType === "foreshadow"
+&& kitData<{ status?: string}>(r).status!== "done").length;
+const nodeRows = await db.select().from(schema.jjNodes)
+.where(eq(schema.jjNodes.projectId, args.projectId))
+.orderBy(asc(schema.jjNodes.id)).limit(400);
+const tasks = await db.select().from(schema.jjBatchTasks)
+.where(eq(schema.jjBatchTasks.projectId, args.projectId)).limit(500);
+const byKind = new Map<string, { kind: string; count: number; done: number; estYuan: number}>();
+for (const t of tasks) {
+const cur = byKind.get(t.kind)?? { kind: t.kind, count: 0, done: 0, estYuan: 0};
+cur.count += 1;
+if (t.status === "done") cur.done += 1;
+cur.estYuan += t.estYuan;
+byKind.set(t.kind, cur);
+}
+return {
+projectName: proj.name,
+tier: g.tier, heroQuota: g.heroQuota,
+gates: {
+hasWorld: g.hasWorld, worldFrozen: g.worldFrozen,
+chapterCount: g.chapterCount, mappingConfirmed: g.mappingConfirmed,
+animaticStatus: g.animaticStatus, animaticPassed: g.animaticPassed,
+},
+unrecovered,
+records: g.rows.map((r) => ({
+id: r.id, kind: r.kind, title: r.title,
+dataJson: r.dataJson, updatedAt: r.updatedAt.getTime(),
+})),
+nodes: await Promise.all(nodeRows.map(async (n) => ({
+id: n.id, kind: n.kind, title: n.title, status: n.status,
+mediaUrl: n.blobKey? await ctx.blobs.getUrl(n.blobKey): null,
+settingsJson: n.settingsJson,
+content: n.content.slice(0, 600), prompt: n.prompt.slice(0, 400),
+}))),
+batchSummary: [...byKind.values()],
+};
+},
+}),
+
+jjCineSaveRecord: defineAction({
+description: "保存一条精品层结构化记录（世界观卡/小说章节/连续性台账/镜头卡/单集台账/访谈决策），世界观与章节同步落画布文本节点；返回牵连受影响的集号，不静默改其他内容。",
+request: z.object({
+projectId: z.number(),
+kind: z.enum(CINE_KINDS),
+id: z.number().default(0),
+title: z.string().trim().min(1).max(160),
+dataJson: z.string().max(30000).default("{}"),
+}),
+response: z.object({
+id: z.number(), nodeId: z.number(),
+affectedEpisodes: z.array(z.number()), message: z.string(),
+}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+let data: Record<string, unknown> = {};
+try {
+const v: unknown = JSON.parse(args.dataJson || "{}");
+if (v && typeof v === "object" &&!Array.isArray(v)) data = v as Record<string, unknown>;
+} catch { throw new Error("dataJson 不是合法 JSON");}
+let recordId = args.id;
+if (recordId > 0) {
+const rows = await db.select().from(schema.jjKitRecords)
+.where(eq(schema.jjKitRecords.id, recordId)).limit(1);
+const row = rows[0];
+if (!row || row.projectId!== args.projectId || row.kind!== args.kind)
+throw new Error("记录不存在或不属于这个项目");
+await kitUpdateRecord(db, recordId, data, args.title);
+} else {
+recordId = await kitInsertRecord(db, args.kind, args.title, args.projectId, data);
+}
+let nodeId = typeof data["nodeId"] === "number"? data["nodeId"]: 0;
+if (args.kind === "cine_world") {
+const content = [
+`【世界观圣经】${args.title}${data["frozen"]? "（已冻结）": "（未冻结）"}`,
+`世界规则：${String(data["rules"]?? "")}`,
+`势力与关系：${String(data["factions"]?? "")}`,
+`禁区表：${String(data["forbidden"]?? "")}`,
+`视觉世界：${String(data["visual"]?? "")}`,
+].join("\n\n");
+nodeId = await cineSyncNode(db, args.projectId, "world", `世界观圣经·${args.title}`, content, nodeId, {});
+}
+if (args.kind === "cine_chapter") {
+const content = [
+`第${String(data["chapter"]?? "")}章《${args.title}》→第${String(data["episodeFrom"]?? "?")}-${String(data["episodeTo"]?? "?")}集${data["paywall"]? "（卡点章）": ""}`,
+`核心事件：${String(data["event"]?? "")}`,
+`章末钩子：${String(data["hook"]?? "")}`,
+String(data["body"]?? ""),
+].filter(Boolean).join("\n\n");
+nodeId = await cineSyncNode(db, args.projectId, "chapter", `小说·第${String(data["chapter"]?? "")}章 ${args.title}`, content, nodeId,
+{ chapter: String(data["chapter"]?? "")});
+const world = cineLatest(await cineRecords(db, args.projectId, "cine_world"), "cine_world");
+const worldNodeId = world? kitData<{ nodeId?: number}>(world).nodeId?? 0: 0;
+if (worldNodeId) await cineEnsureEdge(db, args.projectId, worldNodeId, nodeId);
+}
+if (args.kind === "cine_camera") {
+const seq = Array.isArray(data["sequence"])? (data["sequence"] as string[]).join(" → "): "";
+const content = [
+`【电影感镜头卡】${args.title}`,
+`景别序列：${seq}（每场至少空间建立镜+反应镜）`,
+`光影变体：${Array.isArray(data["lightVariants"])? (data["lightVariants"] as string[]).join("；"): ""}`,
+`运镜动机：${Array.isArray(data["cameraMotives"])? (data["cameraMotives"] as string[]).join("；"): ""}`,
+`氛围基准图节点：${String(data["moodNodeId"]?? "未选")} ${String(data["moodNote"]?? "")}`,
+].join("\n\n");
+nodeId = await cineSyncNode(db, args.projectId, "camera-card", `镜头卡·${args.title}`, content, nodeId, {});
+}
+if (nodeId > 0 && data["nodeId"]!== nodeId) {
+data["nodeId"] = nodeId;
+await kitUpdateRecord(db, recordId, data, args.title);
+}
+const affected = cineAffectedEpisodes(data);
+ctx.invalidateQueries();
+return {
+id: recordId, nodeId, affectedEpisodes: affected,
+message: affected.length
+? `已保存。牵连集：第 ${affected.join("、")} 集——这些集的剧本/分镜如已生成，请回查一致性（没有静默改动它们）。`
+: "已保存。",
+};
+},
+}),
+
+jjCineDeleteRecord: defineAction({
+description: "删除一条精品层记录（台账/章节/镜头卡等记录行；画布节点保留不删）。",
+request: z.object({ projectId: z.number(), id: z.number()}),
+response: z.object({ ok: z.literal(true), affectedEpisodes: z.array(z.number())}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.jjKitRecords)
+.where(eq(schema.jjKitRecords.id, args.id)).limit(1);
+const row = rows[0];
+if (!row || row.projectId!== args.projectId) throw new Error("记录不存在");
+const affected = cineAffectedEpisodes(kitData(row));
+await db.delete(schema.jjKitRecords).where(eq(schema.jjKitRecords.id, args.id));
+ctx.invalidateQueries();
+return { ok: true as const, affectedEpisodes: affected};
+},
+}),
+
+jjCineSetTier: defineAction({
+description: "切换精品/量产双档（项目档或单集档），落库并同步懒人托管配置；精品=世界观冻结门+映射确认+预演门+英雄镜配额5，量产=现有路线直达。",
+request: z.object({
+projectId: z.number(),
+runId: z.number().default(0),
+tier: z.enum(["mass", "premium"]),
+episode: z.number().int().min(0).max(60).default(0),
+}),
+response: z.object({ tier: z.string(), heroQuota: z.number(), message: z.string()}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+const rows = await cineRecords(db, args.projectId, "cine_tier");
+const rec = cineLatest(rows, "cine_tier");
+const prev = kitData<{ tier?: string; episodeTiers?: Record<string, string>}>(rec);
+const episodeTiers = {...(prev.episodeTiers?? {})};
+let tier = prev.tier === "premium"? "premium": "mass";
+if (args.episode > 0) episodeTiers[String(args.episode)] = args.tier;
+else tier = args.tier;
+const heroQuota = tier === "premium"? 5: 2;
+const data = { tier, episodeTiers, heroQuota, reviewDensity: tier === "premium"? "逐张审核": "批量审核"};
+if (rec) await kitUpdateRecord(db, rec.id, data, "双档开关");
+else await kitInsertRecord(db, "cine_tier", "双档开关", args.projectId, data);
+if (args.runId > 0) {
+const run = await getLazyRun(db, args.runId);
+if (run.projectId === args.projectId) {
+const cfg = lazyConfigOf(run);
+cfg.qualityTier = tier as "mass" | "premium";
+cfg.episodeTiers = episodeTiers as Record<string, "mass" | "premium">;
+await updateLazyRun(ctx, db, run.id, { configJson: JSON.stringify(cfg)});
+}
+}
+ctx.invalidateQueries();
+return {
+tier, heroQuota,
+message: args.episode > 0
+? `第 ${args.episode} 集已切${args.tier === "premium"? "精品": "量产"}档（项目档${tier === "premium"? "精品": "量产"}不变），刷新不丢。`
+: tier === "premium"
+? "已切精品档：世界观冻结门、章节映射确认、预演门必过，英雄镜配额 5。出图审核关照旧。"
+: "已切量产档：现有懒人路线直达，精品门禁不拦。已建的世界观/台账保留。",
+};
+},
+}),
+
+jjCineFreezeWorld: defineAction({
+description: "世界观冻结门：确认/解冻世界观圣经卡。冻结前校验规则/势力/禁区/视觉四项齐全；未冻结时精品档小说与剧本锁定。",
+request: z.object({ projectId: z.number(), frozen: z.boolean()}),
+response: z.object({ frozen: z.boolean(), message: z.string()}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const rows = await cineRecords(db, args.projectId, "cine_world");
+const rec = cineLatest(rows, "cine_world");
+if (!rec) throw new Error("还没建世界观圣经卡，先答访谈或点「AI 生成世界观卡」");
+const data = kitData<Record<string, unknown>>(rec);
+if (args.frozen) {
+const missing = ["rules", "factions", "forbidden", "visual"]
+.filter((k) =>!String(data[k]?? "").trim());
+if (missing.length)
+throw new Error(`世界观还缺：${missing.join("、")}。补齐再冻结——我先问你这几项定不定，不替你瞎定。`);
+}
+data["frozen"] = args.frozen;
+data["frozenAt"] = args.frozen? new Date().toISOString(): "";
+data["version"] = (typeof data["version"] === "number"? data["version"]: 1) + (args.frozen? 0: 1);
+await kitUpdateRecord(db, rec.id, data, rec.title);
+const nodeId = typeof data["nodeId"] === "number"? data["nodeId"]: 0;
+if (nodeId > 0) {
+const node = await getNode(db, nodeId);
+if (node) await db.update(schema.jjNodes)
+.set({ content: node.content.replace(/（未冻结）|（已冻结）/, args.frozen? "（已冻结）": "（未冻结）")})
+.where(eq(schema.jjNodes.id, nodeId));
+}
+ctx.invalidateQueries();
+return {
+frozen: args.frozen,
+message: args.frozen
+? "世界观已冻结，小说分章解锁。改规则=全剧级变更，解冻后请回查已产集。"
+: "已解冻：小说/剧本重新锁定，改完重新冻结。",
+};
+},
+}),
+
+jjCineConfirmMapping: defineAction({
+description: "章节↔集映射确认门：核对每章对应集数与卡点章后确认，确认后精品档剧本拆分解锁。",
+request: z.object({ projectId: z.number(), confirmed: z.boolean()}),
+response: z.object({ confirmed: z.boolean(), message: z.string()}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const chapters = await cineRecords(db, args.projectId, "cine_chapter");
+if (args.confirmed) {
+if (chapters.length === 0) throw new Error("还没有小说章节，先分章再确认映射");
+const unmapped = chapters.filter((r) => {
+const c = kitData<{ episodeFrom?: number; episodeTo?: number}>(r);
+return!c.episodeFrom ||!c.episodeTo;
+});
+if (unmapped.length)
+throw new Error(`还有 ${unmapped.length} 章没定对应集数（${unmapped.map((r) => r.title).join("、")}），先在映射表填好再确认，我不替你猜。`);
+}
+const rows = await cineRecords(db, args.projectId, "cine_mapping");
+const rec = cineLatest(rows, "cine_mapping");
+const data = { confirmed: args.confirmed, at: new Date().toISOString(), chapterCount: chapters.length};
+if (rec) await kitUpdateRecord(db, rec.id, data, "章节↔集映射");
+else await kitInsertRecord(db, "cine_mapping", "章节↔集映射", args.projectId, data);
+ctx.invalidateQueries();
+return {
+confirmed: args.confirmed,
+message: args.confirmed
+? `映射已确认（${chapters.length} 章），剧本拆分解锁。回懒人点继续托管，剧本按小说改编不重写。`
+: "映射确认已撤回，剧本拆分重新锁定。",
+};
+},
+}),
+
+jjCineGenerate: defineAction({
+description: "AI 生成世界观圣经卡或分章小说底稿（引用访谈已定决策）。生成结果停在待确认：世界观不自动冻结、映射不自动确认；世界观未冻结时拒绝生成小说。",
+request: z.object({
+projectId: z.number(),
+what: z.enum(["world", "chapters"]),
+story: z.string().trim().min(1).max(20000),
+title: z.string().trim().max(60).default(""),
+style: z.string().trim().max(40).default("3D国漫"),
+episodes: z.number().int().min(1).max(60).default(12),
+}),
+response: z.object({ message: z.string(), count: z.number()}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+const rows = await cineRecords(db, args.projectId);
+const interview = cineLatest(rows, "cine_interview");
+const answers = kitData<{ answers?: { q: string; answer: string}[]}>(interview).answers?? [];
+const answerBlock = answers.length
+? `访谈已定决策（不得矛盾）：\n${answers.map((a) => `- ${a.q}：${a.answer}`).join("\n")}`
+: "";
+if (args.what === "world") {
+const out = await inferenceComplete(ctx,
+[
+`故事：${args.story}`,
+`剧名：${args.title || "待定"}；画风：${args.style}；集数：${args.episodes}`,
+answerBlock,
+"生成世界观圣经卡，只写会被剧情用到的规则：rules 一句话世界规则（什么成立、什么不成立，须能生成冲突）；factions 势力与关系（谁与谁对立/同盟/欠债，关系变化触发点）；forbidden 禁区表（世界内禁区+合规：无军事符号/未成年/擦边/拜金/迷信，主角全部成年）；visual 视觉世界（画风/主色调/光影基调/标志性视觉符号）。",
+].filter(Boolean).join("\n\n"),
+{
+system: "你是精品漫剧的世界观架构师。只输出结构化成品，具体可执行，不写百科全书。",
+schema: z.object({
+rules: z.string().min(10).max(1200),
+factions: z.string().min(10).max(1500),
+forbidden: z.string().min(10).max(1000),
+visual: z.string().min(10).max(1000),
+}),
+timeout_secs: 90,
+});
+const prev = cineLatest(rows, "cine_world");
+const data = {...out, frozen: false, version: 1, nodeId: prev? kitData<{ nodeId?: number}>(prev).nodeId?? 0: 0};
+const content = `【世界观圣经】${args.title || "未命名"}（未冻结）\n\n世界规则：${out.rules}\n\n势力与关系：${out.factions}\n\n禁区表：${out.forbidden}\n\n视觉世界：${out.visual}`;
+const nodeId = await cineSyncNode(db, args.projectId, "world", `世界观圣经·${args.title || "未命名"}`, content, data.nodeId, {});
+data.nodeId = nodeId;
+if (prev) await kitUpdateRecord(db, prev.id, data, args.title || prev.title);
+else await kitInsertRecord(db, "cine_world", args.title || "世界观圣经", args.projectId, data);
+ctx.invalidateQueries();
+return { count: 1, message: "世界观卡已生成（未冻结）。先看规则/势力/禁区/视觉对不对，改好点「冻结世界观」——冻结前我不会替你往下写小说。"};
+}
+const g = await cineGates(db, args.projectId, null);
+if (!g.worldFrozen)
+throw new Error("世界观还没冻结，小说分章锁定。先确认世界观卡并冻结，我再按冻结规则分章，不瞎写。");
+const world = cineLatest(rows, "cine_world");
+const w = kitData<{ rules?: string; factions?: string}>(world);
+const out = await inferenceComplete(ctx,
+[
+`故事：${args.story}`,
+`剧名：${args.title || "待定"}；总集数 ${args.episodes}，单集约120秒。`,
+`已冻结世界观规则：${w.rules?? ""}\n势力：${w.factions?? ""}`,
+answerBlock,
+"生成分章小说底稿：每章对应一集或半集（episodeFrom-episodeTo），chapter 章号、title 章名、event 核心事件一句话、hook 章末钩子、body 可视化小说段落（情绪落到动作/物件/对话，300-600字）、paywall 是否卡点章（前3集立冲突、第4-8集强卡点）。章节数与集数匹配，最多16章。伏笔在 event/body 里自然埋设。",
+].filter(Boolean).join("\n\n"),
+{
+system: "你是精品漫剧小说底稿作者。先有可读叙事再谈镜头，动机因果伏笔在文本层立住。",
+schema: z.object({
+chapters: z.array(z.object({
+chapter: z.number().int().min(1).max(60),
+title: z.string().min(1).max(60),
+event: z.string().min(5).max(300),
+hook: z.string().min(5).max(200),
+body: z.string().min(50).max(2000),
+episodeFrom: z.number().int().min(1).max(60),
+episodeTo: z.number().int().min(1).max(60),
+paywall: z.boolean(),
+})).min(1).max(16),
+}),
+timeout_secs: 90,
+});
+const worldNodeId = world? kitData<{ nodeId?: number}>(world).nodeId?? 0: 0;
+for (const ch of out.chapters) {
+const content = `第${ch.chapter}章《${ch.title}》→第${ch.episodeFrom}-${ch.episodeTo}集${ch.paywall? "（卡点章）": ""}\n\n核心事件：${ch.event}\n\n章末钩子：${ch.hook}\n\n${ch.body}`;
+const nodeId = await cineSyncNode(db, args.projectId, "chapter", `小说·第${ch.chapter}章 ${ch.title}`, content, 0, { chapter: String(ch.chapter)});
+if (worldNodeId) await cineEnsureEdge(db, args.projectId, worldNodeId, nodeId);
+await kitInsertRecord(db, "cine_chapter", ch.title, args.projectId, {...ch, nodeId});
+}
+ctx.invalidateQueries();
+return { count: out.chapters.length, message: `已生成 ${out.chapters.length} 章小说底稿+映射（未确认）。核对哪章对哪集、卡点章对不对，点「确认映射」才解锁剧本。`};
+},
+}),
+
+jjCineExtractAssets: defineAction({
+description: "剧本资产自动提取：扫描剧本/世界观/小说节点文本，提取角色/场景/道具清单并按出场频次分级（主角全套/常驻标准/一次性只锁文字串）。只出清单给用户看，不建节点不生图。",
+request: z.object({
+projectId: z.number(),
+extraText: z.string().max(30000).default(""),
+}),
+response: z.object({
+items: z.array(z.object({
+name: z.string(), type: z.enum(["character", "scene", "prop"]),
+count: z.number(), tier: z.string(), desc: z.string(),
+})),
+scannedChars: z.number(), message: z.string(),
+}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+const nodes = await db.select().from(schema.jjNodes)
+.where(eq(schema.jjNodes.projectId, args.projectId)).limit(400);
+const textNodes = nodes.filter((n) => n.kind === "text" && n.content.trim());
+const corpus = [
+...textNodes.map((n) => n.content),
+args.extraText,
+].join("\n").slice(0, 120000);
+if (!corpus.trim())
+throw new Error("项目里还没有剧本/小说文本可扫描。先生成剧本，或在提取框粘贴剧本文本再扫。");
+const found = new Map<string, { name: string; type: "character" | "scene" | "prop"; desc: string}>();
+const add = (name: string, type: "character" | "scene" | "prop", desc = "") => {
+const clean = name.trim().replace(/[《》「」『』\s]/g, "");
+if (clean.length < 2 || clean.length > 16) return;
+const key = `${type}:${clean}`;
+if (!found.has(key)) found.set(key, { name: clean, type, desc});
+};
+const labelMap: [RegExp, "character" | "scene" | "prop"][] = [
+/(?:角色|人物|出场角色|主角|配角)[:：]\s*([^\n。；;]+)/g, "character",
+] as never;
+void labelMap;
+const scanLabels = (re: RegExp, type: "character" | "scene" | "prop") => {
+for (const m of corpus.matchAll(re)) {
+for (const part of (m[1]?? "").split(/[、,，/]/)) {
+const seg = part.split(/[（(：:]/)[0]?? "";
+add(seg, type, part.trim());
+}
+}
+};
+scanLabels(/(?:角色|人物|出场角色|主角|配角)[:：]\s*([^\n。；;]+)/g, "character");
+scanLabels(/(?:场景|地点|常驻场景)[:：]\s*([^\n。；;]+)/g, "scene");
+scanLabels(/(?:道具|关键道具|信物)[:：]\s*([^\n。；;]+)/g, "prop");
+/* 台词说话人：「林澈：……」行首 2-5 字 + 冒号 */
+for (const m of corpus.matchAll(/(?:^|\n)\s*([一-龥]{2,5})[:：]/g)) {
+const name = m[1]?? "";
+if (!/^(场景|地点|角色|人物|道具|旁白|字幕|画面|镜头|景别|运镜|台词|核心事件|章末钩子|世界规则|势力|势力与关系|禁区|禁区表|视觉|视觉世界|动作|资产|音色|服装|面部|发型|五官|体型|标志物|标题|简介|话题|画风|规格|一句话|两个审核关|通道|本轮技能|分集梗概|负面词|固定布局|光线|形状|材质|标志|涉及资产|出图提示词|视频提示词|时长|钩子|反转|爽点|第.+集|第.+章)$/.test(name))
+add(name, "character");
+}
+/* 场景段标题：第X场/【地点】 */
+for (const m of corpus.matchAll(/第[一二三四五六七八九十\d]+场[·\s]*([一-龥]{2,10})/g))
+add(m[1]?? "", "scene");
+/* 已有资产节点/角色包名字也纳入频次统计 */
+for (const n of nodes) {
+const st = parseSettings(n);
+if (st["assetId"] || st["lazyRole"] === "asset")
+add(n.title.replace(/^(角色|场景|道具)[·:：]/, ""), "character");
+}
+const items = [...found.values()].map((it) => {
+const count = corpus.split(it.name).length - 1;
+const tier = it.type === "character"
+? count >= 8? "主角全套": count >= 3? "常驻标准": "一次性只锁文字串"
+: count >= 5? "常驻标准": count >= 2? "常驻标准": "一次性只锁文字串";
+return {...it, count, tier};
+}).filter((it) => it.count > 0)
+.sort((a, b) => b.count - a.count).slice(0, 60);
+return {
+items, scannedChars: corpus.length,
+message: items.length
+? `扫描 ${corpus.length} 字，提取 ${items.length} 项（角色 ${items.filter((i) => i.type === "character").length}/场景 ${items.filter((i) => i.type === "scene").length}/道具 ${items.filter((i) => i.type === "prop").length}）。先看清单分级对不对，勾选后一键建资产节点——不会擅自生图。`
+: "没扫到带标注的角色/场景/道具。剧本里用「角色：…/场景：…/道具：…」标注或台词说话人格式，再扫一次。",
+};
+},
+}),
+
+jjCineBuildAssets: defineAction({
+description: "按提取清单一键建资产节点（稳定 assetId、停审核关不自动生图；一次性只锁文字串建文本节点），并按名字把分镜以 assetIds 挂接资产+连线，改名不断链。",
+request: z.object({
+projectId: z.number(),
+items: z.array(z.object({
+name: z.string().trim().min(1).max(40),
+type: z.enum(["character", "scene", "prop"]),
+tier: z.string().max(30).default("常驻标准"),
+desc: z.string().max(600).default(""),
+})).min(1).max(60),
+}),
+response: z.object({
+created: z.array(z.object({ nodeId: z.number(), assetId: z.string(), name: z.string()})),
+linkedShots: z.number(), message: z.string(),
+}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+const nodes = await db.select().from(schema.jjNodes)
+.where(eq(schema.jjNodes.projectId, args.projectId)).limit(500);
+const existing = new Map<string, NodeRow>();
+for (const n of nodes) {
+const st = parseSettings(n);
+if (st["assetId"] && st["assetName"]) existing.set(`${st["assetType"]}:${st["assetName"]}`, n);
+}
+const created: { nodeId: number; assetId: string; name: string}[] = [];
+const assetNodes: { node: NodeRow; name: string; assetId: string}[] = [];
+for (const item of args.items) {
+const dup = existing.get(`${item.type}:${item.name}`);
+if (dup) {
+assetNodes.push({ node: dup, name: item.name, assetId: parseSettings(dup)["assetId"]?? `asset-${dup.id}`});
+continue;
+}
+const textOnly = item.tier.includes("只锁文字");
+const place = await kitPlace(db, args.projectId);
+const typeLabel = item.type === "character"? "角色": item.type === "scene"? "场景": "道具";
+const node = await kitCreateNode(db, {
+projectId: args.projectId,
+kind: textOnly? "text": "image",
+title: `${typeLabel}·${item.name}`,
+prompt: textOnly? "": `${item.name}，${item.desc || typeLabel + "设定图"}，主体单一居中、轮廓完整、标志特征清晰、无文字无水印`,
+content: textOnly? `${item.name}（${item.tier}）：${item.desc}`: "",
+settings: {
+cineRole: "asset", assetName: item.name, assetType: item.type,
+assetTier: item.tier, reviewStatus: "pending",
+},
+x: place.x, y: place.y + created.length * 260, z: place.z,
+});
+const assetId = `asset-${node.id}`;
+const st = parseSettings(node);
+await db.update(schema.jjNodes)
+.set({ settingsJson: JSON.stringify({...st, assetId})})
+.where(eq(schema.jjNodes.id, node.id));
+created.push({ nodeId: node.id, assetId, name: item.name});
+assetNodes.push({ node, name: item.name, assetId});
+}
+/* 分镜 ID 挂接：分镜图/视频节点提示词或资产名清单命中资产名
+→ settings.assetIds 追加稳定ID + 资产→分镜连线。 */
+const fresh = await db.select().from(schema.jjNodes)
+.where(eq(schema.jjNodes.projectId, args.projectId)).limit(500);
+let linkedShots = 0;
+for (const shot of fresh) {
+const st = parseSettings(shot);
+if (!["shot-image", "shot-video"].includes(st["lazyRole"]?? "")
+&& st["cineRole"]!== "shot") continue;
+const hay = `${shot.title}\n${shot.prompt}\n${shot.content}\n${st["assetNames"]?? ""}`;
+const ids = new Set((st["assetIds"]?? "").split(",").filter(Boolean));
+let changed = false;
+for (const a of assetNodes) {
+if (hay.includes(a.name) &&!ids.has(a.assetId)) {
+ids.add(a.assetId);
+changed = true;
+await cineEnsureEdge(db, args.projectId, a.node.id, shot.id);
+}
+}
+if (changed) {
+linkedShots += 1;
+await db.update(schema.jjNodes)
+.set({ settingsJson: JSON.stringify({...st, assetIds: [...ids].join(",")})})
+.where(eq(schema.jjNodes.id, shot.id));
+}
+}
+ctx.invalidateQueries();
+return {
+created, linkedShots,
+message: `建资产节点 ${created.length} 个（已存在的跳过），分镜以 assetId 挂接 ${linkedShots} 镜。资产图停在审核关，未自动生图；改资产名挂接不断链（认 ID 不认名字）。`,
+};
+},
+}),
+
+jjCineAnimaticBuild: defineAction({
+description: "预演粗剪（animatic）：按分镜图节点顺序+台词字数计时拼粗剪清单，输出节奏报告（总时长/每镜时长/台词密度/钩子位置/临时配音覆盖），落预演节点与门状态（待通过）。",
+request: z.object({
+projectId: z.number(),
+episode: z.number().int().min(1).max(60).default(1),
+}),
+response: z.object({
+recordId: z.number(), nodeId: z.number(),
+report: z.object({
+totalSec: z.number(), shotCount: z.number(),
+dialogueChars: z.number(), densityPerMin: z.number(),
+hookAtSec: z.number(), cliffAtSec: z.number(),
+voiceCovered: z.number(),
+shots: z.array(z.object({
+nodeId: z.number(), title: z.string(), sec: z.number(),
+dialogue: z.string(), mediaUrl: z.string().nullable(),
+})),
+issues: z.array(z.string()),
+}),
+message: z.string(),
+}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+const nodes = await db.select().from(schema.jjNodes)
+.where(eq(schema.jjNodes.projectId, args.projectId))
+.orderBy(asc(schema.jjNodes.id)).limit(500);
+const shots = nodes.filter((n) => {
+const st = parseSettings(n);
+return st["lazyRole"] === "shot-image"
+&& Number(st["lazyEpisode"]?? args.episode) === args.episode;
+}).sort((a, b) => Number(parseSettings(a)["shot"]?? a.id) - Number(parseSettings(b)["shot"]?? b.id));
+if (shots.length === 0)
+throw new Error(`第 ${args.episode} 集还没有分镜图节点，拼不了预演。先出分镜表（文本阶段），再来拼粗剪听节奏。`);
+const audioShots = new Set(nodes
+.filter((n) => parseSettings(n)["lazyRole"] === "shot-audio" && n.blobKey)
+.map((n) => parseSettings(n)["shot"]?? ""));
+let totalSec = 0, dialogueChars = 0, voiceCovered = 0;
+const shotRows = await Promise.all(shots.map(async (n) => {
+const st = parseSettings(n);
+const dialogue = (st["dialogue"]?? "") + (st["narration"]?? "");
+const sec = Number(st["durationSec"]?? 0) > 0
+? Number(st["durationSec"])
+: Math.max(3, Math.min(15, Math.ceil(dialogue.length / 3.5) || 5));
+totalSec += sec;
+dialogueChars += dialogue.length;
+if (audioShots.has(st["shot"]?? "")) voiceCovered += 1;
+return {
+nodeId: n.id, title: n.title, sec,
+dialogue: dialogue.slice(0, 200),
+mediaUrl: n.blobKey? await ctx.blobs.getUrl(n.blobKey): null,
+};
+}));
+const issues: string[] = [];
+if (totalSec < 60) issues.push(`总时长 ${totalSec} 秒偏短，单集目标 110-130 秒，考虑补镜或拉长情绪镜`);
+if (totalSec > 150) issues.push(`总时长 ${totalSec} 秒偏长，考虑删镜或压缩台词`);
+const density = totalSec > 0? Math.round(dialogueChars / (totalSec / 60)): 0;
+if (density > 260) issues.push(`台词密度 ${density} 字/分钟偏密，观众跟不上，删台词或加反应镜`);
+if (density < 60 && dialogueChars > 0) issues.push(`台词密度 ${density} 字/分钟偏疏，检查是否有无信息空镜`);
+const first = shotRows[0];
+if (first &&!first.dialogue && first.sec > 4) issues.push("开场镜无台词且超过4秒，前3秒钩子弱");
+if (voiceCovered < shotRows.length)
+issues.push(`临时配音覆盖 ${voiceCovered}/${shotRows.length} 镜，其余按字幕计时播放；配音优先走免费 TTS 通道`);
+const report = {
+totalSec, shotCount: shotRows.length, dialogueChars,
+densityPerMin: density, hookAtSec: 0,
+cliffAtSec: Math.max(0, totalSec - (shotRows[shotRows.length - 1]?.sec?? 0)),
+voiceCovered, shots: shotRows, issues,
+};
+const content = [
+`【预演粗剪·第${args.episode}集】总时长 ${totalSec} 秒 / ${shotRows.length} 镜 / 台词 ${dialogueChars} 字（${density} 字/分钟）`,
+`钩子位置：开场 0-${first?.sec?? 0} 秒；集末悬念约第 ${report.cliffAtSec} 秒起。临时配音覆盖 ${voiceCovered}/${shotRows.length} 镜。`,
+...shotRows.map((s, i) => `镜${i + 1}（${s.sec}秒）${s.title}${s.dialogue? `｜台词：${s.dialogue}`: ""}`),
+issues.length? `节奏问题：\n${issues.map((x) => `- ${x}`).join("\n")}`: "节奏检查：无明显问题。",
+].join("\n");
+const nodeId = await cineSyncNode(db, args.projectId, "animatic",
+`预演粗剪·第${args.episode}集`, content, 0, { episode: String(args.episode)});
+const recordId = await kitInsertRecord(db, "cine_animatic",
+`预演粗剪·第${args.episode}集`, args.projectId,
+{ episode: args.episode, status: "pending", nodeId, report: {...report, shots: shotRows.map((s) => ({...s, mediaUrl: null}))}, at: new Date().toISOString()});
+ctx.invalidateQueries();
+return {
+recordId, nodeId, report,
+message: `预演粗剪已拼好：${shotRows.length} 镜共 ${totalSec} 秒。点播放按字幕计时看一遍，节奏对了点「预演通过」解锁批量出图；不对先改分镜，别烧出图额度。`,
+};
+},
+}),
+
+jjCineAnimaticPass: defineAction({
+description: "预演门确认：用户点通过/驳回 animatic。精品档通过后解锁批量出图；量产档可跳过（记录 skipped）。门状态落库刷新不丢。",
+request: z.object({
+projectId: z.number(),
+episode: z.number().int().min(1).max(60).default(1),
+pass: z.boolean(),
+skip: z.boolean().default(false),
+}),
+response: z.object({ status: z.string(), message: z.string()}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const rows = await cineRecords(db, args.projectId, "cine_animatic");
+const rec = [...rows].reverse().find(
+(r) => kitData<{ episode?: number}>(r).episode === args.episode,
+)?? rows[rows.length - 1];
+const status = args.skip? "skipped": args.pass? "passed": "pending";
+if (rec) {
+const data = {...kitData<Record<string, unknown>>(rec), status, passedAt: new Date().toISOString()};
+await kitUpdateRecord(db, rec.id, data, rec.title);
+} else {
+await kitInsertRecord(db, "cine_animatic", `预演粗剪·第${args.episode}集`,
+args.projectId, { episode: args.episode, status, at: new Date().toISOString()});
+}
+ctx.invalidateQueries();
+return {
+status,
+message: status === "passed"
+? "预演已通过，批量出图解锁（出图审核关照旧，图先审才进视频/合成）。"
+: status === "skipped"
+? "已记录跳过预演（量产档口径）。精品档批量出图仍需预演通过。"
+: "预演未通过，批量出图继续锁定。改完分镜重新拼一版再确认。",
+};
+},
+}),
+
+jjCineApplyCamera: defineAction({
+description: "把电影感镜头卡套用到分镜节点：景别序列/光影变体/运镜动机/氛围基准图引用写入分镜提示词（幂等标记）并连线，校验每场空间建立镜+反应镜。",
+request: z.object({
+projectId: z.number(),
+cardId: z.number(),
+nodeIds: z.array(z.number()).min(1).max(60),
+}),
+response: z.object({
+applied: z.number(), warnings: z.array(z.string()), message: z.string(),
+}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.jjKitRecords)
+.where(eq(schema.jjKitRecords.id, args.cardId)).limit(1);
+const card = rows[0];
+if (!card || card.projectId!== args.projectId || card.kind!== "cine_camera")
+throw new Error("镜头卡不存在");
+const c = kitData<{ sequence?: string[]; lightVariants?: string[]; cameraMotives?: string[]; moodNodeId?: number; nodeId?: number}>(card);
+const marker = `【镜头卡·${card.title}】`;
+const block = `${marker}景别序列 ${(c.sequence?? []).join("→")}；光影 ${(c.lightVariants?? []).join("；")}；运镜动机 ${(c.cameraMotives?? []).join("；")}${c.moodNodeId? `；氛围基准图节点${c.moodNodeId}校色`: ""}。`;
+let applied = 0;
+const warnings: string[] = [];
+const seqText = (c.sequence?? []).join(" ");
+if (!/远景|全景|建立/.test(seqText)) warnings.push("景别序列缺空间建立镜（远景/全景），每场至少一个");
+if (!/特写|反应/.test(seqText)) warnings.push("景别序列缺反应镜/特写，情绪落点可能弱");
+for (const id of args.nodeIds) {
+const node = await getNode(db, id);
+if (!node || node.projectId!== args.projectId) continue;
+const st = parseSettings(node);
+const prompt = node.prompt.includes(marker)
+? node.prompt.replace(new RegExp(`${marker}[^。]*。`), block)
+: `${node.prompt}\n${block}`.trim();
+if (/推|拉|摇|移|跟/.test(node.prompt) &&!/动机|逼近|揭示|跟随/.test(node.prompt))
+warnings.push(`「${node.title}」有运镜但没写动机，已用镜头卡动机词表补齐口径`);
+await db.update(schema.jjNodes).set({
+prompt,
+settingsJson: JSON.stringify({...st, cameraCardId: String(card.id)}),
+}).where(eq(schema.jjNodes.id, node.id));
+if (c.nodeId) await cineEnsureEdge(db, args.projectId, c.nodeId, node.id);
+applied += 1;
+}
+ctx.invalidateQueries();
+return {
+applied, warnings: [...new Set(warnings)].slice(0, 8),
+message: `镜头卡已套用 ${applied} 个分镜节点（提示词已注入、连线已建）。${warnings.length? "校验提示见下方。": "景别序列校验通过。"}`,
+};
+},
+}),
+
+jjCineAskMissing: defineAction({
+description: "主动追问：检查精品层缺失/冲突信息（世界观未定项、章节未映射、伏笔未回收、资产未挂接、预演未过），生成具体问题+选项+推荐；答过的决策不再重复问。",
+request: z.object({ projectId: z.number()}),
+response: z.object({
+questions: z.array(z.object({
+key: z.string(), stage: z.string(), question: z.string(),
+options: z.array(z.string()), recommend: z.string(),
+})),
+message: z.string(),
+}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+await kitProject(db, args.projectId);
+const g = await cineGates(db, args.projectId, null);
+const rows = g.rows;
+const interview = cineLatest(rows, "cine_interview");
+const answered = new Set(
+(kitData<{ answers?: { key: string}[]}>(interview).answers?? []).map((a) => a.key),
+);
+const qs: { key: string; stage: string; question: string; options: string[]; recommend: string}[] = [];
+const world = cineLatest(rows, "cine_world");
+const w = kitData<{ rules?: string; factions?: string; forbidden?: string; visual?: string}>(world);
+if (g.tier === "premium" && !world)
+        qs.push({ key: "world-build", stage: "世界观", question: answered.has("world-rule") ? "世界规则你已经定了，还没建世界观圣经卡。现在按你定的规则生成卡、你确认冻结吗？" : "先问你：这个世界什么成立、什么不成立？一句话规则定下来，后面每集冲突都从它长出来。", options: ["靠手艺/证据解决冲突，不能靠武力", "有特殊能力但有明确代价", "完全现实世界，只靠人物选择"], recommend: "靠手艺/证据解决冲突，不能靠武力"});
+if (world &&!g.worldFrozen)
+qs.push({ key: "world-freeze", stage: "世界观冻结门", question: `世界观就这样定吗？规则「${(w.rules?? "").slice(0, 60)}…」势力与禁区都看过了？`, options: ["就这样，冻结", "规则要改", "势力关系要改", "禁区要补"], recommend: "就这样，冻结"});
+const chapters = rows.filter((r) => r.kind === "cine_chapter");
+const unmapped = chapters.filter((r) =>!kitData<{ episodeFrom?: number}>(r).episodeFrom);
+if (chapters.length && unmapped.length)
+qs.push({ key: "mapping", stage: "小说映射", question: `有 ${unmapped.length} 章还没定对应哪集（${unmapped.map((r) => r.title).join("、")}），一章一集还是半集一章？`, options: ["一章一集", "卡点章拆两集", "两章合一集"], recommend: "一章一集"});
+if (chapters.length &&!g.mappingConfirmed && unmapped.length === 0)
+qs.push({ key: "mapping-confirm", stage: "小说映射", question: "章节↔集映射和卡点章就这样定吗？确认后剧本拆分才解锁。", options: ["确认映射", "卡点章要挪", "集数要调整"], recommend: "确认映射"});
+const open = rows.filter((r) => r.kind === "cine_ledger"
+&& kitData<{ ledgerType?: string; status?: string}>(r).ledgerType === "foreshadow"
+&& kitData<{ status?: string}>(r).status!== "done");
+for (const r of open.slice(0, 3)) {
+const c = kitData<{ payoffEpisode?: number}>(r);
+if (!c.payoffEpisode)
+qs.push({ key: `foreshadow-${r.id}`, stage: "连续性台账", question: `伏笔「${r.title}」还没定哪集回收，埋了不收观众会骂。定在哪集？`, options: ["3集内回收", "卡点集回收", "卷末回收"], recommend: "卡点集回收"});
+}
+if (g.tier === "premium" && g.mappingConfirmed &&!g.animaticPassed)
+qs.push({ key: "animatic", stage: "预演门", question: "分镜节奏还没听过：先拼预演粗剪听一遍再批量出图，还是这集走量产跳过？", options: ["先拼预演", "这集量产跳过"], recommend: "先拼预演"});
+const nodes = await db.select().from(schema.jjNodes)
+.where(eq(schema.jjNodes.projectId, args.projectId)).limit(400);
+const shots = nodes.filter((n) => parseSettings(n)["lazyRole"] === "shot-image");
+const unlinked = shots.filter((n) =>!parseSettings(n)["assetIds"]);
+if (shots.length && unlinked.length === shots.length &&!answered.has("asset-link"))
+qs.push({ key: "asset-link", stage: "资产挂接", question: `有 ${shots.length} 个分镜还没挂资产 ID，改名会断链。要我先提取资产清单给你看吗？`, options: ["先提取清单", "暂时不挂"], recommend: "先提取清单"});
+return {
+questions: qs,
+message: qs.length
+? `我先问你 ${qs.length} 个会影响后面的问题，答完再推进，不替你瞎猜。`
+: "关键信息都定齐了，没有需要追问的。按已定决策推进。",
+};
+},
+}),
+};
+
+
 export const Actions = {
   ...jinjieActions,
   ...lazyActions,
   ...kitActions,
+  ...cineActions,
   ...directorActions,
 } satisfies ActionsModule;

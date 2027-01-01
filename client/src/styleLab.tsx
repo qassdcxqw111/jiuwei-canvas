@@ -64,7 +64,7 @@ export function StyleLab({ onBack }: { onBack: () => void }) {
         <div className="flex flex-wrap items-center gap-3">
           <button type="button" aria-label="返回九尾首页" className={btn} onClick={onBack}>← 返回首页</button>
           <h1 className="text-2xl font-black sm:text-3xl">画风实验室</h1>
-          <span className="text-sm text-[var(--dim)]">选型、对比、校验、定版</span>
+          <span className="text-sm text-[var(--dim)]">流水线定位：世界观·视觉世界 + 资产选型阶段（世界观→小说→剧本→资产→分镜→预演→成片）</span>
         </div>
         {notice ? <p role="status" className="mt-4 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm">{notice}</p> : null}
 

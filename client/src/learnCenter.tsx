@@ -89,7 +89,7 @@ export function LearnCenter({ onBack, onOpenStyle }: { onBack: () => void; onOpe
           </button>
           <h1 className="text-2xl font-black sm:text-3xl">学习中心</h1>
           <span className="text-sm text-[var(--dim)]">
-            学开源与教程，只读不运行代码，沉淀成技能
+            按精品流水线阶段学：世界观/小说/剧本/资产/分镜/预演/成片，只读不运行代码，沉淀成技能
           </span>
           {onOpenStyle ? <button type="button" aria-label="打开画风实验室" className={btn} onClick={onOpenStyle}>画风实验室</button> : null}
         </div>

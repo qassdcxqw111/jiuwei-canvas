@@ -12,6 +12,7 @@ import { api, type ApiResponse } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { saveMediaFile } from "./mediaDownload";
 import { PromptOptimizerPanel } from "./promptOptimizer";
+import { CinematicPanel, InterviewWizard, type InterviewAnswer } from "./cinematicKit";
 import {
   STYLE_CATEGORIES,
   STYLE_LIBRARY,
@@ -233,6 +234,7 @@ interface AdvValue {
   styleCard: string;
   styleAnchor: string;
   dramaMode: "manhua" | "short";
+  qualityTier: "mass" | "premium";
 }
 const ADV_DEFAULTS: AdvValue = {
   title: "", episodesText: "12", durationText: "120", region: "中国大陆",
@@ -240,7 +242,7 @@ const ADV_DEFAULTS: AdvValue = {
   musicMood: "古风", voiceId: "female",
   negative: "文字、水印、logo、畸形手指、脸部漂移",
   promptStrength: 70, hd: true, fullAuto: false, autoStyleLab: true,
-  qcText: "70", skillIds: [], styleCard: "", styleAnchor: "", dramaMode: "manhua",
+  qcText: "70", skillIds: [], styleCard: "", styleAnchor: "", dramaMode: "manhua", qualityTier: "mass",
 };
 /* 全自动两种模式默认口径（2027-01-01）：漫剧=3D国漫/12集/120秒/质检70；
    短剧=真人感写实竖屏/24集/90秒/质检75+短剧工艺。切换只改未手动字段。 */
@@ -673,6 +675,7 @@ export function LazyWorkshop({
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [autoOptimize, setAutoOptimize] = useState(true);
   const [showOptimizer, setShowOptimizer] = useState(false);
+  const [interviewOpen, setInterviewOpen] = useState(false);
   const [busy, setBusy] = useState("");
   const [storyError, setStoryError] = useState("");
   const fullAuto = adv.fullAuto;
@@ -775,6 +778,8 @@ export function LazyWorkshop({
         autoStyleLab: advIn.autoStyleLab,
         qcThreshold: parseIntIn(advIn.qcText, 0, 100) ?? 70,
         dramaMode: advIn.dramaMode,
+        qualityTier: advIn.qualityTier,
+        episodeTiers: {},
         styleCard: advIn.styleCard || decisionIn?.styleLab.card || styleByName(advIn.style)?.name || "",
         styleAnchor: advIn.styleAnchor || decisionIn?.styleLab.anchor || styleByName(advIn.style)?.anchor || "",
         styleNegative: styleByName(advIn.style)?.negative ?? "",
@@ -905,6 +910,7 @@ export function LazyWorkshop({
       autoStyleLab: cfg.autoStyleLab,
       qcThreshold: cfg.qcThreshold,
       dramaMode: cfg.dramaMode,
+      qualityTier: cfg.qualityTier,
       styleCard: cfg.styleCard,
       styleAnchor: cfg.styleAnchor,
       ...(decisionIn
@@ -945,6 +951,44 @@ export function LazyWorkshop({
     setSelectedRunId(created.runId);
     invalidate();
     return created.runId;
+  };
+
+  /* 访谈完成：答案落决策卡+托管草稿+精品层记录，再按档位引导
+     下一步（精品先世界观冻结，量产可直接托管）。 */
+  const finishInterview = async (answers: InterviewAnswer[]) => {
+    setInterviewOpen(false);
+    const get = (k: string) => answers.find((a) => a.key === k)?.answer ?? "";
+    const story = (get("story") || storyDraft).trim();
+    const tierAnswer = get("tier");
+    const tier: "mass" | "premium" = tierAnswer.includes("量产") && !tierAnswer.includes("精品")
+      ? "mass" : tierAnswer.includes("精品") ? "premium" : adv.qualityTier;
+    const styleAnswer = get("style");
+    const epMatch = get("episodes").match(/(\d+)集\s*[×x]\s*(\d+)秒/);
+    const nextAdv: AdvValue = {
+      ...adv, qualityTier: tier,
+      ...(styleAnswer && STYLES.some((x) => x.name === styleAnswer) ? stylePatch(styleAnswer) : {}),
+      ...(epMatch ? { episodesText: epMatch[1] ?? adv.episodesText, durationText: epMatch[2] ?? adv.durationText } : {}),
+    };
+    setAdv(nextAdv);
+    setStoryDraft(story);
+    void runAction("访谈决策落库", async () => {
+      const runId = await ensureDraft(story, nextAdv, decision, {
+        thinkState: "done",
+        message: tier === "premium"
+          ? "访谈决策已保存。下一步在下方托管详情「精品流水线」生成世界观卡并冻结，我会一步步问你确认。"
+          : "访谈决策已保存。点「一键托管」按已定决策开工。",
+      });
+      const detailOut = await api.jjLazyGetRun({ runId });
+      const projectId = detailOut.run.projectId;
+      await api.jjCineSaveRecord({
+        projectId, kind: "cine_interview", id: 0, title: "访谈决策卡",
+        dataJson: JSON.stringify({ answers, tier }),
+      });
+      await api.jjCineSetTier({ projectId, runId, tier, episode: 0 });
+      return tier === "premium"
+        ? "访谈答完了，决策已落卡。往下看托管详情「精品流水线」：先生成世界观卡，我问你冻结不冻结，再分章小说。"
+        : "访谈答完了，决策已落卡。点「一键托管」开工，后续生成按你定的走。";
+    });
   };
 
   const createAndStart = (stopAfterText: boolean) => {
@@ -1196,7 +1240,7 @@ export function LazyWorkshop({
         <section aria-label="一句话开剧" className={`${cardCls} mt-5`}>
           <h2 className="text-lg font-bold">1. 只说一个想法，AI 自己思考生成</h2>
           <p className="mt-1 text-sm text-[var(--dim)]">
-            一句话就行。AI 自动判断题材、起名、选画风、定集数、设计主角冲突并出大纲，不反问你；高级设置可手动调整，你改过的 AI 绝不覆盖，只补没改的。想先看再改，点「只思考，先改高级再托管」。
+            一句话就行。想被 AI 一步步问着定，点「AI 主动提问引导」；不想被问，一句话 AI 自动判断题材、起名、选画风、定集数、设计主角冲突并出大纲；高级设置可手动调整，你改过的 AI 绝不覆盖，只补没改的。想先看再改，点「只思考，先改高级再托管」。
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             {["雨夜守桥的修桥匠", "夜市里修旧物的姑娘和灯匠", "失忆剑客在小镇开面馆"].map((idea) => (
@@ -1232,6 +1276,29 @@ export function LazyWorkshop({
             ))}
             <span className="text-xs text-[var(--dim)]">记住上次选择；两种模式都全员成年、卸械不伤人、出图先审、绝不自动发布。</span>
           </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2" aria-label="精品量产双档选择">
+            <span className="text-sm font-semibold">档位：</span>
+            {([["mass", "量产档（默认·直达剧本出图）"], ["premium", "精品档（世界观→小说→预演门）"]] as const).map(([t, label]) => (
+              <button key={t} type="button" aria-label={label} aria-pressed={adv.qualityTier === t}
+                className={adv.qualityTier === t ? btnPrimary : btn}
+                onClick={() => { patchAdv({ qualityTier: t }, "qualityTier"); setNotice(t === "premium" ? "精品档：AI 先主动问你定决策，再建世界观圣经冻结、分章小说确认映射、预演通过才批量出图。点「AI 主动提问引导」开始。" : "量产档：现有路线不变，一句话直达；也可点访谈精简版先定关键项。"); }}>
+                {label}
+              </button>
+            ))}
+            <button type="button" aria-label="AI主动提问引导" className={`${btn} border-[var(--accent)] font-bold`}
+              onClick={() => setInterviewOpen((v) => !v)}>
+              🎙 AI 主动提问引导（一步步问你定）
+            </button>
+            <span className="text-xs text-[var(--dim)]">不想被问就跳过，继续一句话生成。</span>
+          </div>
+          {interviewOpen ? (
+            <InterviewWizard
+              initialStory={storyDraft}
+              tier={adv.qualityTier}
+              onClose={() => setInterviewOpen(false)}
+              onDone={(answers) => { void finishInterview(answers); }}
+            />
+          ) : null}
           <label className="mt-3 block text-sm font-semibold" htmlFor="lazy-story">
             故事（一句话 / 小说章节 / 灵感词）
           </label>
@@ -2632,6 +2699,7 @@ function advFromRun(run: LazyRun): { adv: AdvValue; decision: DecisionValue; raw
     styleCard: str(cfg["styleCard"], str(styleLabRaw["card"], "")),
     styleAnchor: str(cfg["styleAnchor"], str(styleLabRaw["anchor"], "")),
     dramaMode: cfg["dramaMode"] === "short" ? "short" : "manhua",
+    qualityTier: cfg["qualityTier"] === "premium" ? "premium" : "mass",
   };
   const decision: DecisionValue = {
     title: adv.title,
@@ -3195,6 +3263,15 @@ function RunDetail({
         );
       })()}
       <RunAdvancedPanel run={run} skills={skills} busy={busy} runAction={runAction} setNotice={setNotice} />
+      <CinematicPanel
+        projectId={run.projectId}
+        runId={run.id}
+        story={run.story}
+        title={run.title}
+        style={String(parseJson<Record<string, unknown>>(run.configJson, {})["style"] ?? "3D国漫")}
+        episodes={run.totalEpisodes}
+        currentEpisode={ep}
+      />
       <DocsPanel runId={run.id} setNotice={setNotice} />
       <CreativeToolsPanel runId={run.id} packs={packs} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />
       <StudioPanel run={run} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />

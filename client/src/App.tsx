@@ -10387,6 +10387,10 @@ function Canvas({
         >
           {fourViewBusy ? "补四视图中…" : "补四视图"}
         </button>
+        <span aria-label="画布流水线定位：资产分镜预演成片阶段"
+          className="whitespace-nowrap rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-semibold text-[var(--accent)] shadow">
+          流水线：世界观→小说→剧本→资产→分镜→预演→成片
+        </span>
         <button
           type="button"
           aria-label="打开快捷键帮助与开源学习说明（快捷键问号）"
@@ -14298,19 +14302,19 @@ function PortalHome({
     {
       view: "learn" as const,
       title: "学习中心 · 代码升级",
-      sub: "学开源沉淀技能；空间内发起改代码",
+      sub: "按流水线阶段学开源沉淀技能；空间内发起改代码",
       label: "进入学习中心与代码升级：学开源沉淀技能，空间内发起改代码",
     },
     {
       view: "style" as const,
       title: "画风实验室",
-      sub: "画风卡库、A/B对比、锚点校验、一致性定版",
+      sub: "世界观·视觉世界+资产选型：画风卡库、A/B、锚点校验",
       label: "进入画风实验室：画风选型与一致性定版",
     },
     {
       view: "kit" as const,
       title: "制作升级包",
-      sub: "设定图模板、定妆A/B、场景四视角、方位锚点、后期体检、五关看板",
+      sub: "资产/分镜/成片阶段：设定图、定妆A/B、场景四视角、后期体检",
       label: "进入制作升级包：设定图模板、定妆选型、场景一致性、后期与流程",
     },
     {
@@ -14348,8 +14352,8 @@ function PortalHome({
             懒人模式 · 一键漫剧
           </span>
           <span className="mt-1 block text-sm leading-6 text-[var(--dim)]">
-            一句话开剧：大纲、剧本、资产、分镜、出图、视频、配音、字幕、合成整集全托管，
-            只留出图审核和发布确认两个关。生成前先报成本，优先免费通道。
+            AI 会主动问你：点进去选「AI 主动提问引导」，一步步问你定世界观、主角、档位；
+            不想被问就一句话开剧。量产档直达，精品档走世界观→小说→预演门。只留出图审核和发布确认两个关，优先免费通道。
           </span>
           <span className="mt-2 block text-xs text-[var(--dim)]">
             {lazyHome.data
@@ -14361,6 +14365,21 @@ function PortalHome({
               : "点开开始一句话开剧"}
           </span>
         </button>
+        <nav aria-label="精品流水线阶段" className="mb-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-sm">
+          {["世界观", "小说", "剧本", "资产", "分镜", "预演", "成片"].map((stage, i) => (
+            <span key={stage} className="flex items-center gap-2">
+              <button type="button" aria-label={`精品流水线${stage}阶段，去懒人模式`}
+                className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 font-semibold hover:border-[var(--accent)]"
+                onClick={() => onEnter("lazy")}>
+                {stage}
+              </button>
+              {i < 6 ? <span aria-hidden="true" className="text-[var(--dim)]">→</span> : null}
+            </span>
+          ))}
+          <span className="w-full text-center text-xs text-[var(--dim)]">
+            电影级精品流水线 · 默认量产档照常一句话开工，精品档可选：AI 主动提问定决策，冻结门/预演门一步步确认
+          </span>
+        </nav>
         <PortalChat
           onOpenLearn={() => onEnter("learn")}
           onOpenLazy={(story) => {
