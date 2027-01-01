@@ -58,6 +58,11 @@ const LazyWorkshop = lazy(async () => ({
 const StyleLab = lazy(async () => ({
   default: (await import("./styleLab")).StyleLab,
 }));
+/* 制作升级包按需加载：设定图模板/定妆A/B/场景四视角/方位锚点/
+   后期体检/流程看板，点开才拉代码，不拖首屏。 */
+const ProductionKit = lazy(async () => ({
+  default: (await import("./productionKit")).ProductionKit,
+}));
 const LearnCenter = lazy(async () => ({
   default: (await import("./learnCenter")).LearnCenter,
 }));
@@ -14025,7 +14030,7 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
 function PortalHome({
   onEnter,
 }: {
-  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt") => void;
+  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit") => void;
 }) {
   /* 懒人入口轻量汇总：只发一次 jjLazyHome（计数+最近项目名），
      不拉技能正文、不初始化 3D、不轮询。 */
@@ -14065,6 +14070,12 @@ function PortalHome({
       title: "画风实验室",
       sub: "画风卡库、A/B对比、锚点校验、一致性定版",
       label: "进入画风实验室：画风选型与一致性定版",
+    },
+    {
+      view: "kit" as const,
+      title: "制作升级包",
+      sub: "设定图模板、定妆A/B、场景四视角、方位锚点、后期体检、五关看板",
+      label: "进入制作升级包：设定图模板、定妆选型、场景一致性、后期与流程",
     },
     {
       view: "prompt" as const,
@@ -16339,7 +16350,7 @@ export function JinjieApp({
 /* 空间入口：先到门户首页（九尾），点「九尾画布」才进九尾。 */
 export function App() {
   const [view, setView] = useState<
-    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt"
+    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit"
   >("home");
   const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
   if (view === "lazy") {
@@ -16395,6 +16406,19 @@ export function App() {
     return (
       <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">画风实验室加载中…</div>}>
         <StyleLab onBack={() => setView("home")} />
+      </Suspense>
+    );
+  }
+  if (view === "kit") {
+    return (
+      <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">制作升级包加载中…</div>}>
+        <ProductionKit
+          onBack={() => setView("home")}
+          onOpenCanvas={(projectId) => {
+            setCanvasProjectId(projectId);
+            setView("canvas");
+          }}
+        />
       </Suspense>
     );
   }

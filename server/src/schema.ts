@@ -578,3 +578,23 @@ export const jjTopicPool = sqliteTable("jj_topic_pool", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(new Date(0)),
 });
+
+/* 制作升级包记录（2027-01-01，6 项可升级项升进九尾）：
+   设定图模板版本/定妆选型/场景四视角包/方位锚点/后期工序/
+   素材版本/额度台账/试产门禁等编排记录统一落这里，kind 区分，
+   data_json 存结构化明细。产物本身仍是原有 jj_nodes/jj_edges/
+   jj_character_packs 行，本表只记版本、选型、台账与门禁状态，
+   不改存量项目/节点/供应商/技能。 */
+export const jjKitRecords = sqliteTable("jj_kit_records", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind").notNull(),
+  title: text("title").notNull().default(""),
+  projectId: integer("project_id"),
+  dataJson: text("data_json").notNull().default("{}"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+});

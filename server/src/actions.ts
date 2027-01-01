@@ -2046,6 +2046,7 @@ async function extChatOnce(
   throw new Error("外部接口返回成功，但回复正文是空的（choices 里没有文本内容）");
 }
 
+
 /* 对话通道自动故障转移（2026-12-31 使用者报障：选 OpenRouter
    免费模型发消息回 HTTP 429，空间直接报错让重发）：先用选中的
    模型，遇到 429 限流 / 5xx / 超时连不上 / 空回复时，按通道勾选
@@ -15801,6 +15802,11 @@ const jinjieActions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      /* 试产门禁（2027-01-01 制作升级包）：新项目/换画风/换通道
+         未过试产时批量 >4 拦截说明卡点，试产小批量放行；
+         存量项目不受影响，门禁可在制作升级包配置开关。 */
+      const gateBlock = await kitTrialGateBlock(db, args.projectId, new Set(args.nodeIds).size);
+      if (gateBlock) throw new Error(gateBlock);
       const rules = await loadPriceRules(db);
       const batchId = `b${Date.now()}`;
       let enqueued = 0;
@@ -17255,8 +17261,1417 @@ const jinjieActions = {
 
 };
 
+
+/* ============ 制作升级包（2027-01-01，6 项可升级项升进九尾） ============
+   ①设定图提示词模板库 ②定妆 A/B 选型 + 半写实厚涂可选卡
+   ③常驻场景四视角包 + 360 全景试点 ④方位/锚点清单 + 轴线/昼夜检查
+   ⑤后期工序节点 + 四视图一致性体检 ⑥素材库版本/额度台账/试产门禁/五关看板。
+   铁律：出图一律停审核关（reviewStatus=pending，不自动锁定/批量推进）；
+   不新建封面节点；参考上限不放松（四视角每镜只喂最接近机位一张）；
+   A/B 只分发已接免费生图通道，付费/未知价须 UI 明示并确认；
+   懒人默认画风不变，半写实厚涂只是可选卡；全员成年口径。
+   编排记录落 jj_kit_records，产物仍是原有节点/连线/角色包。 */
+
+const KIT_GATE_EPOCH = Date.parse("2027-01-01T19:30:00+08:00");
+const KIT_SHEET_LAYOUT =
+  "人物设定图版式：纯灰色背景，无场景、无道具展示台、无文字、无水印、无边框拼格；左侧头部特写，右侧依次正面全身、左侧面全身、背面全身；同一人物、同一身高比例、同一服装结构与鞋配饰前后一致，姿势自然直立、双臂自然下垂。";
+const KIT_STYLE_CARDS = [
+  {
+    name: "3D国漫",
+    style: "3D国漫，精细建模，暖色光影，东方五官，衣纹清晰，纹样细腻，轮廓立体，饱和色彩",
+    negative: "平面二维插画，半写实恐怖谷，糊脸，文字水印边框拼格",
+    fit: "默认基底：仙侠、江湖、都市、历史",
+    caution: "懒人默认画风，不要2D",
+    anchor: "3D国漫，精细建模，暖色光影，东方五官，衣纹清晰，轮廓立体，饱和色彩",
+  },
+  {
+    name: "半写实厚涂",
+    style:
+      "3D半写实国漫插画风，精致厚涂CG质感，五官为真人立体骨相结构并做二次元精致美化，成年面孔，杏仁眼玻璃感瞳孔，柔和腮红粉润唇，粉瓷肌肤体积光渐变，笔触融合无硬线稿，柔光空气感，克制珠光高光点缀",
+    negative:
+      "平面二次元脸，娃娃脸幼态，照片真人脸，塑料3D感，硬线稿赛璐璐平涂，高饱和色块，硬边阴影，过度磨皮无体积，满屏闪钻亮片，影楼写真感，网红脸同脸化，文字水印边框拼格",
+    fit: "可选卡（默认不启用）：古风/仙侠/都市言情女主向、定妆与近景特写",
+    caution: "慎用：男性群像/硬派打斗须降美化层（减腮红唇色、加骨相硬度）；大远景群像不用；不进懒人自动选卡",
+    anchor: "半写实厚涂，真人骨相，杏仁眼玻璃瞳，粉瓷肌体积光，笔触融合，柔光珠光",
+  },
+  {
+    name: "写实真人感",
+    style: "写实真人感，真实皮肤质感，自然光影，成年面孔，电影感构图",
+    negative: "塑料感，过度磨皮，娃娃脸幼态，文字水印边框拼格",
+    fit: "短剧模式、远景/背影/剪影/空镜",
+    caution: "高风险：近景易糊脸，近景自动风格化",
+    anchor: "写实真人感，真实皮肤，自然光影，成年面孔，电影构图，克制色调",
+  },
+  {
+    name: "赛博",
+    style: "风格化赛博国漫，立体建模，霓虹光影，东方五官，轮廓立体，冷暖对比色调",
+    negative: "半写实暗黑CG，平面二维，糊脸，文字水印边框拼格",
+    fit: "赛博题材用3D国漫承载霓虹",
+    caution: "非半写实，暗光多人近景慎用",
+    anchor: "赛博国漫，立体建模，霓虹光影，东方五官，轮廓立体，冷暖对比",
+  },
+] as const;
+
+type KitRecordRow = typeof schema.jjKitRecords.$inferSelect;
+const kitRecordShape = z.object({
+  id: z.number(),
+  kind: z.string(),
+  title: z.string(),
+  projectId: z.number().nullable(),
+  dataJson: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+const kitNodeShape = z.object({
+  id: z.number(),
+  projectId: z.number(),
+  kind: z.string(),
+  title: z.string(),
+  status: z.string(),
+  statusNote: z.string(),
+  mediaUrl: z.string().nullable(),
+  mimeType: z.string().nullable(),
+  prompt: z.string(),
+  content: z.string(),
+  settingsJson: z.string(),
+  genSeconds: z.number().nullable(),
+  tags: z.array(z.string()),
+});
+function kitRecordOut(r: KitRecordRow): z.infer<typeof kitRecordShape> {
+  return {
+    id: r.id, kind: r.kind, title: r.title, projectId: r.projectId,
+    dataJson: r.dataJson, createdAt: r.createdAt.getTime(), updatedAt: r.updatedAt.getTime(),
+  };
+}
+async function kitNodeOut(ctx: Ctx, n: NodeRow): Promise<z.infer<typeof kitNodeShape>> {
+  return {
+    id: n.id, projectId: n.projectId, kind: n.kind, title: n.title,
+    status: n.status, statusNote: n.statusNote,
+    mediaUrl: n.blobKey ? await ctx.blobs.getUrl(n.blobKey) : null,
+    mimeType: n.mimeType, prompt: n.prompt, content: n.content,
+    settingsJson: n.settingsJson, genSeconds: n.genSeconds,
+    tags: parseTagsJson(n.tagsJson),
+  };
+}
+function kitData<T extends Record<string, unknown>>(r: KitRecordRow | undefined): T {
+  try {
+    const v: unknown = JSON.parse(r?.dataJson || "{}");
+    return (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as T;
+  } catch { return {} as T; }
+}
+async function kitInsertRecord(
+  db: DB, kind: string, title: string, projectId: number | null,
+  data: Record<string, unknown>,
+): Promise<number> {
+  const now = new Date();
+  const [row] = await db.insert(schema.jjKitRecords)
+    .values({ kind, title, projectId, dataJson: JSON.stringify(data), createdAt: now, updatedAt: now })
+    .returning({ id: schema.jjKitRecords.id });
+  return row?.id ?? 0;
+}
+async function kitUpdateRecord(db: DB, id: number, data: Record<string, unknown>, title?: string) {
+  await db.update(schema.jjKitRecords)
+    .set({ dataJson: JSON.stringify(data), updatedAt: new Date(), ...(title ? { title } : {}) })
+    .where(eq(schema.jjKitRecords.id, id));
+}
+async function kitRecords(db: DB, kind: string, projectId?: number | null): Promise<KitRecordRow[]> {
+  const rows = await db.select().from(schema.jjKitRecords)
+    .where(eq(schema.jjKitRecords.kind, kind))
+    .orderBy(desc(schema.jjKitRecords.id)).limit(300);
+  return projectId === undefined ? rows : rows.filter((r) => r.projectId === projectId);
+}
+async function kitProject(db: DB, projectId: number) {
+  const rows = await db.select().from(schema.jjProjects)
+    .where(eq(schema.jjProjects.id, projectId)).limit(1);
+  const p = rows[0];
+  if (!p || p.deletedAt) throw new Error("项目不存在或已在回收站");
+  return p;
+}
+async function kitPlace(db: DB, projectId: number): Promise<{ x: number; y: number; z: number }> {
+  const sib = await db.select({ x: schema.jjNodes.x, w: schema.jjNodes.w, z: schema.jjNodes.z })
+    .from(schema.jjNodes).where(eq(schema.jjNodes.projectId, projectId));
+  return {
+    x: sib.length === 0 ? 60 : Math.max(...sib.map((s) => s.x + s.w)) + 80,
+    y: 80,
+    z: sib.reduce((m, s) => Math.max(m, s.z), 0) + 1,
+  };
+}
+async function kitCreateNode(
+  db: DB,
+  args: {
+    projectId: number; kind: "text" | "image"; title: string; prompt: string;
+    content?: string; settings: Record<string, string>; x: number; y: number; z: number;
+    blobKey?: string; mimeType?: string; status?: "idle" | "done";
+    connectFrom?: number[];
+  },
+): Promise<NodeRow> {
+  const [row] = await db.insert(schema.jjNodes).values({
+    projectId: args.projectId, kind: args.kind, x: args.x, y: args.y,
+    w: args.kind === "image" ? 380 : 340, h: args.kind === "image" ? 240 : 220,
+    z: args.z, title: args.title.slice(0, 160), prompt: args.prompt,
+    content: args.content ?? "", blobKey: args.blobKey ?? null,
+    mimeType: args.mimeType ?? null, status: args.status ?? "idle",
+    settingsJson: JSON.stringify(args.settings),
+  }).returning();
+  if (!row) throw new Error("建节点失败");
+  for (const from of args.connectFrom ?? []) {
+    const dup = await db.select({ id: schema.jjEdges.id }).from(schema.jjEdges)
+      .where(and(eq(schema.jjEdges.projectId, args.projectId),
+        eq(schema.jjEdges.fromNodeId, from), eq(schema.jjEdges.toNodeId, row.id))).limit(1);
+    if (dup.length === 0)
+      await db.insert(schema.jjEdges).values({ projectId: args.projectId, fromNodeId: from, toNodeId: row.id });
+  }
+  return row;
+}
+/* 生图供应商+模型免费/付费判定：付费单价表优先（硅基 Z-Image/Qwen
+   是付费，即使供应商备注里有「免费通道」字样也不误判）；魔搭主机
+   是免费推理（Qwen-Image-Edit 在魔搭免费、在硅基付费，按主机分）。 */
+function kitClassifyImageModel(
+  provider: { name: string; note: string; baseUrl: string },
+  model: string,
+  rules: PriceRuleRow[],
+): { cls: "free" | "paid" | "unknown"; priceNote: string; priceYuan: number } {
+  let host = "";
+  try { host = new URL(provider.baseUrl).hostname; } catch { /* ignore */ }
+  if (host === "api-inference.modelscope.cn")
+    return { cls: "free", priceNote: "魔搭免费推理", priceYuan: 0 };
+  const rule = rules.find((r) => model.toLowerCase().includes(r.modelPattern.toLowerCase()));
+  if (rule && (rule.unit === "per_image" || rule.unit === "per_second" || rule.unit === "per_kchar") && rule.priceYuan > 0)
+    return { cls: "paid", priceNote: `付费 ¥${rule.priceYuan}/${rule.unit === "per_image" ? "张" : rule.unit === "per_second" ? "秒" : "千字符"}（${rule.note}）`, priceYuan: rule.priceYuan };
+  if (rule && rule.unit === "free") return { cls: "free", priceNote: `免费（${rule.note}）`, priceYuan: 0 };
+  if (/:free$/i.test(model) || /cogview-3-flash|kwai-kolors\/kolors|agnes-image/i.test(model))
+    return { cls: "free", priceNote: "免费档模型", priceYuan: 0 };
+  if (/免费|free/i.test(`${provider.name} ${provider.note.replace(/【额度耗尽[^】]*】/g, "")}`))
+    return { cls: "free", priceNote: "供应商标注免费", priceYuan: 0 };
+  return { cls: "unknown", priceNote: "价格未知（单价表无此模型）", priceYuan: 0 };
+}
+function kitBeijingDay(d = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+/* 试产门禁：默认开（新项目/换画风/换通道分别开关，配置保存记日志行）。
+   存量项目（门禁上线前创建）不受影响；新项目未过试产时批量 >4 个拦截，
+   试产小批量（≤4）放行。换画风/换通道以选型记录时间为界。 */
+async function kitTrialGateConfig(db: DB): Promise<{
+  enabled: boolean; scopeNewProject: boolean; scopeStyle: boolean; scopeChannel: boolean; configAt: number;
+}> {
+  const rows = await kitRecords(db, "trial_gate_config");
+  const latest = rows[0];
+  if (!latest) return { enabled: true, scopeNewProject: true, scopeStyle: true, scopeChannel: true, configAt: KIT_GATE_EPOCH };
+  const d = kitData<{ enabled?: boolean; scopeNewProject?: boolean; scopeStyle?: boolean; scopeChannel?: boolean }>(latest);
+  return {
+    enabled: d.enabled !== false, scopeNewProject: d.scopeNewProject !== false,
+    scopeStyle: d.scopeStyle !== false, scopeChannel: d.scopeChannel !== false,
+    configAt: latest.createdAt.getTime(),
+  };
+}
+async function kitTrialGateBlock(db: DB, projectId: number, batchSize: number): Promise<string> {
+  if (batchSize <= 4) return "";
+  const cfg = await kitTrialGateConfig(db);
+  if (!cfg.enabled) return "";
+  const projRows = await db.select().from(schema.jjProjects)
+    .where(eq(schema.jjProjects.id, projectId)).limit(1);
+  const proj = projRows[0];
+  if (!proj) return "";
+  const passes = await kitRecords(db, "trial_pass", projectId);
+  const passedAfter = (scope: string, afterMs: number) =>
+    passes.some((r) => kitData<{ scope?: string }>(r).scope === scope && r.createdAt.getTime() >= afterMs);
+  if (cfg.scopeNewProject && proj.createdAt.getTime() > KIT_GATE_EPOCH && !passedAfter("newProject", 0))
+    return `试产门禁未过：新项目《${proj.name}》还没记录试产通过，批量生成（${batchSize} 个）已拦截。先小批量（≤4 个）出试产集、在制作升级包审核通过后点「记录试产通过」，再批量。门禁可在制作升级包里关。`;
+  const selections = await kitRecords(db, "casting_selection", projectId);
+  const latestSel = selections[0];
+  if (latestSel && selections.length > 1) {
+    const cur = kitData<{ styleCard?: string; providerId?: number }>(latestSel);
+    const prev = kitData<{ styleCard?: string; providerId?: number }>(selections[1] as KitRecordRow);
+    if (cfg.scopeStyle && cur.styleCard && prev.styleCard && cur.styleCard !== prev.styleCard
+      && !passedAfter("style", latestSel.createdAt.getTime()))
+      return `试产门禁未过：项目刚换画风卡（${prev.styleCard} → ${cur.styleCard}），还没记录换画风试产通过，批量生成已拦截。先小批量试产审核，再记录试产通过。`;
+    if (cfg.scopeChannel && cur.providerId && prev.providerId && cur.providerId !== prev.providerId
+      && !passedAfter("channel", latestSel.createdAt.getTime()))
+      return "试产门禁未过：项目刚换生图通道，还没记录换通道试产通过，批量生成已拦截。先小批量试产审核，再记录试产通过。";
+  }
+  return "";
+}
+const KIT_QUOTA_KNOWN: { key: string; label: string; limit: number | null; period: string; note: string }[] = [
+  { key: "openrouter-chat", label: "OpenRouter 免费模型（对话）", limit: 50, period: "day", note: "约50次/天（累计充值满$10后约1000次/天），以官网为准" },
+  { key: "keenable", label: "Keenable 搜索", limit: 100000, period: "month", note: "每月10万次（已填Key档）" },
+  { key: "kilo", label: "Kilo Gateway 免Key兜底", limit: 200, period: "hour", note: "约200次/小时/网络" },
+  { key: "siliconflow-kolors", label: "硅基 Kolors 生图", limit: null, period: "unknown", note: "免费，限额未知" },
+  { key: "zhipu-free", label: "智谱免费档（对话/生图/生视频）", limit: null, period: "unknown", note: "免费档，限额未知" },
+  { key: "agnes", label: "Agnes 生图/生视频", limit: null, period: "unknown", note: "限时免费，限额未知" },
+  { key: "modelscope", label: "魔搭免费推理", limit: null, period: "unknown", note: "免费额度（魔粒），限额未知" },
+  { key: "tencent-tts", label: "腾讯云 TTS 免费资源包", limit: null, period: "pack", note: "基础/精品800万字符+大模型/超自然各10万，到期2027-03-31，后付费已关闭" },
+  { key: "amd-token", label: "AMD Token Factory", limit: null, period: "day", note: "每天免费$5、0点重置、60次/分钟" },
+];
+function kitQuotaKeyFor(name: string, baseUrl: string, channel: string): string {
+  const hay = `${name} ${baseUrl}`.toLowerCase();
+  if (hay.includes("kilo")) return "kilo";
+  if (hay.includes("openrouter")) return "openrouter-chat";
+  if (hay.includes("siliconflow")) return "siliconflow-kolors";
+  if (hay.includes("bigmodel") || hay.includes("智谱")) return "zhipu-free";
+  if (hay.includes("agnes")) return "agnes";
+  if (hay.includes("modelscope") || hay.includes("魔搭")) return "modelscope";
+  if (hay.includes("tencent") || hay.includes("腾讯")) return "tencent-tts";
+  if (hay.includes("amd")) return "amd-token";
+  return `${channel}:${name}`;
+}
+
+const kitActions = {
+  jjKitHome: defineAction({
+    description: "制作升级包首页汇总：项目、设定图模板版本、画风卡（含半写实厚涂可选卡）、已接生图通道免费/付费判定、待审核的升级包节点、角色包、试产门禁配置与最近记录。",
+    request: z.object({}),
+    response: z.object({
+      projects: z.array(z.object({ id: z.number(), name: z.string(), nodeCount: z.number(), createdAt: z.number() })),
+      templates: z.array(kitRecordShape),
+      styleCards: z.array(z.object({ name: z.string(), style: z.string(), negative: z.string(), fit: z.string(), caution: z.string(), anchor: z.string() })),
+      imageProviders: z.array(z.object({
+        id: z.number(), name: z.string(), model: z.string(), enabled: z.boolean(), hasKey: z.boolean(),
+        quotaExhausted: z.boolean(),
+        models: z.array(z.object({ model: z.string(), cls: z.string(), priceNote: z.string(), priceYuan: z.number() })),
+      })),
+      pending: z.array(kitNodeShape),
+      packs: z.array(z.object({ id: z.number(), name: z.string(), imageCount: z.number() })),
+      trialGate: z.object({ enabled: z.boolean(), scopeNewProject: z.boolean(), scopeStyle: z.boolean(), scopeChannel: z.boolean() }),
+      records: z.array(kitRecordShape),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const projects = await db.select().from(schema.jjProjects)
+        .where(isNull(schema.jjProjects.deletedAt)).orderBy(desc(schema.jjProjects.lastOpenedAt));
+      const allNodes = await db.select().from(schema.jjNodes).orderBy(desc(schema.jjNodes.id));
+      const alive = new Set(projects.map((p) => p.id));
+      const rules = await loadPriceRules(db);
+      const providers = await db.select().from(schema.jjApiProviders)
+        .where(eq(schema.jjApiProviders.channel, "image"))
+        .orderBy(asc(schema.jjApiProviders.sortOrder), asc(schema.jjApiProviders.id));
+      const pendingRows = allNodes.filter((n) => {
+        if (!alive.has(n.projectId) || n.kind !== "image" || !n.blobKey) return false;
+        const st = parseSettings(n);
+        return !!st["kitRole"] && st["reviewStatus"] !== "approved";
+      }).slice(0, 60);
+      const packRows = await db.select().from(schema.jjCharacterPacks).orderBy(asc(schema.jjCharacterPacks.id));
+      const gate = await kitTrialGateConfig(db);
+      const recRows = await db.select().from(schema.jjKitRecords)
+        .orderBy(desc(schema.jjKitRecords.id)).limit(200);
+      return {
+        projects: projects.map((p) => ({
+          id: p.id, name: p.name, createdAt: p.createdAt.getTime(),
+          nodeCount: allNodes.filter((n) => n.projectId === p.id).length,
+        })),
+        templates: (await kitRecords(db, "sheet_template")).map(kitRecordOut),
+        styleCards: KIT_STYLE_CARDS.map((c) => ({ ...c })),
+        imageProviders: providers.map((p) => {
+          const models = [...new Set([p.model, ...parseExtModelsJson(p.modelsJson)].filter(Boolean))];
+          return {
+            id: p.id, name: p.name, model: p.model, enabled: p.enabled === 1,
+            hasKey: p.apiKey.length > 0, quotaExhausted: isQuotaExhaustedNote(p.note),
+            models: models.map((m) => ({ model: m, ...kitClassifyImageModel(p, m, rules) })),
+          };
+        }),
+        pending: await Promise.all(pendingRows.map((n) => kitNodeOut(ctx, n))),
+        packs: packRows.map((p) => ({ id: p.id, name: p.name, imageCount: parsePackImages(p.imagesJson).length })),
+        trialGate: { enabled: gate.enabled, scopeNewProject: gate.scopeNewProject, scopeStyle: gate.scopeStyle, scopeChannel: gate.scopeChannel },
+        records: recRows.map(kitRecordOut),
+      };
+    },
+  }),
+
+  jjKitProjectNodes: defineAction({
+    description: "某项目的节点清单（制作升级包选场景空镜/设定图/分镜标注用，含媒体地址与设置）。",
+    request: z.object({ projectId: z.number() }),
+    response: z.object({ nodes: z.array(kitNodeShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId))
+        .orderBy(asc(schema.jjNodes.id)).limit(500);
+      return { nodes: await Promise.all(rows.map((n) => kitNodeOut(ctx, n))) };
+    },
+  }),
+
+  jjKitSaveTemplate: defineAction({
+    description: "保存设定图模板新版本：编辑版式段即升版本，旧版本保留可回读；模板改版全项目统一用新版，存量设定图节点归档的旧版本不动。",
+    request: z.object({
+      templateKey: z.string().trim().min(1).max(60).default("sheet-template"),
+      name: z.string().trim().min(1).max(80),
+      layout: z.string().trim().min(20).max(2000),
+      note: z.string().max(500).default(""),
+    }),
+    response: z.object({ id: z.number(), version: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = (await kitRecords(db, "sheet_template"))
+        .filter((r) => kitData<{ templateKey?: string }>(r).templateKey === args.templateKey);
+      const version = existing.reduce((m, r) => Math.max(m, Number(kitData<{ version?: number }>(r).version ?? 0)), 1) + 1; /* 内置版式为 v1，首次编辑保存即 v2 */
+      const id = await kitInsertRecord(db, "sheet_template", `${args.name} v${version}`, null, {
+        templateKey: args.templateKey, name: args.name, layout: args.layout, note: args.note, version,
+      });
+      ctx.invalidateQueries();
+      return { id, version };
+    },
+  }),
+
+  jjKitBuildSheet: defineAction({
+    description: "按设定图模板拼词建节点：版式段→角色串→风格串→禁令串固定顺序，变量缺项拦截指明，年龄须明确成年；节点归档 templateId+版本+变量+完整提示词，停待审核、不自动生成。",
+    request: z.object({
+      projectId: z.number(),
+      templateKey: z.string().trim().max(60).default("sheet-template"),
+      name: z.string().trim().max(60),
+      age: z.number().int().min(0).max(120),
+      hair: z.string().trim().max(300),
+      face: z.string().trim().max(300),
+      outfit: z.string().trim().max(300),
+      signature: z.string().trim().max(300),
+      styleCard: z.string().trim().max(40).default("3D国漫"),
+      extraNegative: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ nodeId: z.number(), prompt: z.string(), templateVersion: z.number() }),
+    async handler(ctx, args) {
+      const missing: string[] = [];
+      if (!args.name) missing.push("角色名");
+      if (!args.age) missing.push("成年年龄（数字）");
+      if (!args.hair) missing.push("发型轮廓");
+      if (!args.face) missing.push("脸型须量");
+      if (!args.outfit) missing.push("服装主色与形制");
+      if (!args.signature) missing.push("标志配饰");
+      if (missing.length) throw new Error(`设定图变量缺项：${missing.join("、")}，补齐再生成。`);
+      if (args.age < 18) throw new Error(`年龄 ${args.age} 不是成年口径：模板变量年龄须写明确成年数字（≥18）。`);
+      const varText = `${args.name}${args.hair}${args.face}${args.outfit}${args.signature}`;
+      if (/少女|幼态|未成年|萝莉|正太/.test(varText))
+        throw new Error("变量里有少女/幼态/未成年表述，已拦截：全员成年口径，改成成年表述再生成。");
+      const card = KIT_STYLE_CARDS.find((c) => c.name === args.styleCard);
+      if (!card) throw new Error(`画风卡「${args.styleCard}」不存在，可选：${KIT_STYLE_CARDS.map((c) => c.name).join("、")}`);
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const templates = (await kitRecords(db, "sheet_template"))
+        .filter((r) => kitData<{ templateKey?: string }>(r).templateKey === args.templateKey);
+      const latest = templates[0];
+      const tdata = kitData<{ layout?: string; version?: number }>(latest);
+      const layout = tdata.layout?.trim() || KIT_SHEET_LAYOUT;
+      const version = Number(tdata.version ?? 1);
+      const character = `角色：${args.name}，${args.age}岁成年，发型轮廓：${args.hair}，脸型须量：${args.face}，服装主色与形制：${args.outfit}，标志配饰：${args.signature}。`;
+      const negative = `禁令：${card.negative}${args.extraNegative ? `，${args.extraNegative}` : ""}。`;
+      const prompt = [layout, character, `风格：${card.style}。`, negative].join("\n");
+      const place = await kitPlace(db, args.projectId);
+      const node = await kitCreateNode(db, {
+        projectId: args.projectId, kind: "image",
+        title: `${args.name}·设定图（${args.templateKey} v${version}）`,
+        prompt,
+        content: `【设定图证据链】模板 ${args.templateKey} v${version}；画风卡 ${card.name}；变量：角色名=${args.name}，年龄=${args.age}岁成年，发型=${args.hair}，脸型=${args.face}，服装=${args.outfit}，标志配饰=${args.signature}。\n拼词顺序：版式段→角色串→风格串→禁令串。\n完整提示词原文：\n${prompt}\n状态：待生成、待罗锋审核，未审核不锁定不进批量。`,
+        settings: {
+          aspect: "16:9", model: "外部模型", kitRole: "character-sheet",
+          templateId: args.templateKey, templateVersion: String(version),
+          styleCard: card.name, characterName: args.name, reviewStatus: "pending",
+        },
+        x: place.x, y: place.y, z: place.z,
+      });
+      ctx.invalidateQueries();
+      return { nodeId: node.id, prompt, templateVersion: version };
+    },
+  }),
+
+  jjKitReviewNodes: defineAction({
+    description: "制作升级包审核：勾选批量通过/驳回，或一键通过全部待审核的升级包节点（只改审核状态，不生成、不锁定、不进合成）。",
+    request: z.object({
+      nodeIds: z.array(z.number()).max(200).default([]),
+      approveAllPending: z.boolean().default(false),
+      approve: z.boolean().default(true),
+    }),
+    response: z.object({ changed: z.number(), skipped: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let ids = [...new Set(args.nodeIds)];
+      if (args.approveAllPending) {
+        const rows = await db.select().from(schema.jjNodes).orderBy(desc(schema.jjNodes.id));
+        ids = rows.filter((n) => {
+          const st = parseSettings(n);
+          return n.kind === "image" && n.blobKey && st["kitRole"] && st["reviewStatus"] === "pending";
+        }).map((n) => n.id);
+      }
+      if (ids.length === 0) throw new Error("没有选中的待审核节点。");
+      let changed = 0;
+      const skipped: string[] = [];
+      for (const id of ids) {
+        const node = await getNode(db, id);
+        if (!node || node.kind !== "image") { skipped.push(`节点${id}不存在或不是图片`); continue; }
+        if (args.approve && !node.blobKey) { skipped.push(`「${node.title}」还没生成，不能通过`); continue; }
+        const st = parseSettings(node);
+        await db.update(schema.jjNodes).set({
+          settingsJson: JSON.stringify({ ...st, reviewStatus: args.approve ? "approved" : "rejected" }),
+        }).where(eq(schema.jjNodes.id, id));
+        changed += 1;
+      }
+      ctx.invalidateQueries();
+      return { changed, skipped };
+    },
+  }),
+
+  jjKitCastingDispatch: defineAction({
+    description: "定妆 A/B 选型分发：同一提示词逐家建样张节点（钉供应商+模型，失败单家隔离），或同角色多画风卡各一张；只走已接免费生图通道，付费/未知价未确认拦截；样张停待审核、不自动锁定。生成由页面逐张显式触发。",
+    request: z.object({
+      projectId: z.number(),
+      characterName: z.string().trim().min(1).max(60),
+      prompt: z.string().trim().min(10).max(6000),
+      mode: z.enum(["providers", "styles"]).default("providers"),
+      items: z.array(z.object({ providerId: z.number(), model: z.string().trim().max(200) })).max(8).default([]),
+      styleCards: z.array(z.string().max(40)).max(4).default([]),
+      templateVersion: z.string().max(20).default(""),
+      confirmPaid: z.boolean().default(false),
+    }),
+    response: z.object({
+      groupId: z.number(),
+      candidates: z.array(z.object({
+        nodeId: z.number(), label: z.string(), providerId: z.number(), model: z.string(),
+        styleCard: z.string(), cls: z.string(), priceNote: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const rules = await loadPriceRules(db);
+      const providerRows = await db.select().from(schema.jjApiProviders)
+        .where(eq(schema.jjApiProviders.channel, "image"));
+      type Cand = { provider: (typeof providerRows)[number]; model: string; styleCard: string; prompt: string };
+      const cands: Cand[] = [];
+      if (args.mode === "providers") {
+        if (args.items.length < 2) throw new Error("A/B 选型至少选两家通道对比。");
+        for (const it of args.items) {
+          const p = providerRows.find((r) => r.id === it.providerId);
+          if (!p) throw new Error(`生图供应商 ${it.providerId} 不存在`);
+          if (p.enabled !== 1) throw new Error(`供应商「${p.name}」已停用，不能分发`);
+          if (!p.apiKey.trim() && p.keyless !== 1) throw new Error(`供应商「${p.name}」还没填 Key，不能分发（填好自动可用）`);
+          cands.push({ provider: p, model: it.model || p.model, styleCard: "", prompt: args.prompt });
+        }
+      } else {
+        const item = args.items[0];
+        if (!item) throw new Error("多画风选型要先选一家生图通道。");
+        const p = providerRows.find((r) => r.id === item.providerId);
+        if (!p || p.enabled !== 1 || (!p.apiKey.trim() && p.keyless !== 1))
+          throw new Error("选的生图通道不可用（停用或没填 Key）");
+        if (args.styleCards.length < 2) throw new Error("多画风选型至少选两张画风卡。");
+        for (const name of args.styleCards) {
+          const card = KIT_STYLE_CARDS.find((c) => c.name === name);
+          if (!card) throw new Error(`画风卡「${name}」不存在`);
+          cands.push({
+            provider: p, model: item.model || p.model, styleCard: name,
+            prompt: `${args.prompt}\n风格：${card.style}。\n禁令：${card.negative}。`,
+          });
+        }
+      }
+      const classified = cands.map((c) => ({ ...c, ...kitClassifyImageModel(c.provider, c.model, rules) }));
+      const needConfirm = classified.filter((c) => c.cls !== "free");
+      if (needConfirm.length && !args.confirmPaid)
+        throw new Error(`以下样张不是免费档，未确认不分发：${needConfirm.map((c) => `${c.provider.name}·${c.model}（${c.priceNote}）`).join("；")}。在界面勾选付费确认后重试。`);
+      const groupId = await kitInsertRecord(db, "casting_group", `${args.characterName}·定妆A/B`, args.projectId, {
+        characterName: args.characterName, mode: args.mode, prompt: args.prompt,
+        templateVersion: args.templateVersion, createdDay: kitBeijingDay(),
+      });
+      const place = await kitPlace(db, args.projectId);
+      const out = [];
+      for (let i = 0; i < classified.length; i++) {
+        const c = classified[i] as (typeof classified)[number];
+        const label = args.mode === "styles" ? c.styleCard : `${c.provider.name}·${c.model}`;
+        const node = await kitCreateNode(db, {
+          projectId: args.projectId, kind: "image",
+          title: `${args.characterName}·定妆样张·${label}`,
+          prompt: c.prompt,
+          content: `【定妆A/B样张】组 ${groupId}；通道 ${c.provider.name}；模型 ${c.model}；画风卡 ${c.styleCard || "（提示词内含）"}；模板版本 ${args.templateVersion || "未标注"}；费用口径 ${c.priceNote}。生成后停审核关，罗锋选定才锁定，未选定不批量定妆。`,
+          settings: {
+            aspect: "16:9", model: "外部模型", extProviderId: String(c.provider.id),
+            extModel: c.model, kitRole: "casting-sample", castingGroupId: String(groupId),
+            providerName: c.provider.name, styleCard: c.styleCard,
+            templateVersion: args.templateVersion, reviewStatus: "pending",
+          },
+          x: place.x + i * 420, y: place.y, z: place.z + i,
+        });
+        out.push({
+          nodeId: node.id, label, providerId: c.provider.id, model: c.model,
+          styleCard: c.styleCard, cls: c.cls, priceNote: c.priceNote,
+        });
+      }
+      ctx.invalidateQueries();
+      return { groupId, candidates: out };
+    },
+  }),
+
+  jjKitCastingSelect: defineAction({
+    description: "选定定妆样张：须已生成且审核通过；写选型记录（模型/日期/样张节点/理由）并锁定项目生图模型与画风卡（记录口径，不改存量节点与供应商顺序）。",
+    request: z.object({
+      nodeId: z.number(),
+      reason: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ recordId: z.number(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node || node.kind !== "image") throw new Error("样张节点不存在");
+      const st = parseSettings(node);
+      if (st["kitRole"] !== "casting-sample") throw new Error("这个节点不是定妆样张");
+      if (!node.blobKey || node.status !== "done") throw new Error("样张还没生成成功，不能选定");
+      if (st["reviewStatus"] !== "approved") throw new Error("样张还没审核通过：先在待审核区通过，再选定锁定");
+      const recordId = await kitInsertRecord(db, "casting_selection", node.title, node.projectId, {
+        sampleNodeId: node.id, providerId: Number(st["extProviderId"] ?? 0),
+        providerName: st["providerName"] ?? "", model: st["extModel"] ?? "",
+        styleCard: st["styleCard"] ?? "", templateVersion: st["templateVersion"] ?? "",
+        reason: args.reason, selectedDay: kitBeijingDay(), genSeconds: node.genSeconds,
+      });
+      await kitInsertRecord(db, "project_lock", `项目锁定·${node.title}`, node.projectId, {
+        providerId: Number(st["extProviderId"] ?? 0), providerName: st["providerName"] ?? "",
+        model: st["extModel"] ?? "", styleCard: st["styleCard"] ?? "", sampleNodeId: node.id,
+      });
+      ctx.invalidateQueries();
+      return { recordId, message: `已锁定：${st["providerName"] ?? ""}·${st["extModel"] ?? ""}${st["styleCard"] ? `·${st["styleCard"]}` : ""}。后续设定图/定妆按此口径，换模型或换画风要重新 A/B 并走试产门禁。` };
+    },
+  }),
+
+  jjKitScenePackCreate: defineAction({
+    description: "常驻场景四视角包一键建链：选已审通过的场景空镜，链式建反向平视→45°斜俯视→90°俯视平面三节点（每步只连最接近机位一张参考），逐张停审核关，核对清单全过才成包。未审/不合格空镜拦截。",
+    request: z.object({
+      projectId: z.number(),
+      sourceNodeId: z.number(),
+      sceneName: z.string().trim().min(1).max(60),
+      period: z.enum(["昼", "夜", "黄昏", "清晨"]).default("昼"),
+    }),
+    response: z.object({
+      packId: z.number(),
+      nodes: z.array(z.object({ nodeId: z.number(), view: z.string(), label: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const src = await getNode(db, args.sourceNodeId);
+      if (!src || src.kind !== "image" || src.projectId !== args.projectId)
+        throw new Error("场景空镜节点不存在或不在这个项目");
+      const sst = parseSettings(src);
+      if (!src.blobKey || src.status !== "done")
+        throw new Error(`场景空镜「${src.title}」还没生成成功，不能建四视角包`);
+      if (sst["reviewStatus"] !== "approved")
+        throw new Error(`场景空镜「${src.title}」还没审核通过（当前 ${sst["reviewStatus"] ?? "未标注"}）：未审资产不可选，先审核通过再建包`);
+      if (sst["qcOk"] === "0")
+        throw new Error(`场景空镜「${src.title}」质检不合格，已隔离，不能建四视角包`);
+      const packId = await kitInsertRecord(db, "scene_pack", `${args.sceneName}·四视角包（${args.period}）`, args.projectId, {
+        sceneName: args.sceneName, period: args.period, status: "building",
+        nodeIds: { front: src.id }, checklist: {},
+      });
+      const baseSettings: Record<string, string> = {
+        aspect: "16:9", model: sst["model"] ?? "外部模型",
+        ...(sst["extProviderId"] ? { extProviderId: sst["extProviderId"] } : {}),
+        ...(sst["extModel"] ? { extModel: sst["extModel"] } : {}),
+        kitRole: "scene-view", scenePackId: String(packId), sceneName: args.sceneName,
+        period: args.period, reviewStatus: "pending",
+      };
+      const lock = "只锁空间结构：墙面、门窗、桌椅柜台、家具位置、光线、布局与参考图一致；无人物、无可读文字招牌、无水印。";
+      const steps = [
+        { view: "reverse", label: "反向平视", prompt: `场景四视角包「${args.sceneName}」反向平视：站在对面看同一空间，机位与参考图正对面。${lock}时段：${args.period}，光线方向与参考图同一时段。` },
+        { view: "diag45", label: "45°斜俯视全景", prompt: `场景四视角包「${args.sceneName}」45°斜俯视全景：核对物品位置与正面、反向两张一致。${lock}时段：${args.period}。` },
+        { view: "top90", label: "90°俯视平面图", prompt: `场景四视角包「${args.sceneName}」90°俯视平面图：参考前三张的位置关系，生成前先查门窗柜台家具相对位置。${lock}时段：${args.period}，平面布局清晰。` },
+      ];
+      const place = await kitPlace(db, args.projectId);
+      const nodeIds: Record<string, number> = { front: src.id };
+      const out = [{ nodeId: src.id, view: "front", label: "正面平视（原空镜）" }];
+      let prevId = src.id;
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i] as (typeof steps)[number];
+        const node = await kitCreateNode(db, {
+          projectId: args.projectId, kind: "image",
+          title: `${args.sceneName}·四视角·${step.label}（${args.period}）`,
+          prompt: step.prompt,
+          content: `【四视角包 ${packId}】${step.label}；只连最接近机位一张参考（节点 ${prevId}），不整包塞进一镜。生成后逐张核固定物/标志物/光线并停审核关，全过才成包，任一不过只重做该张。`,
+          settings: { ...baseSettings, view: step.view },
+          x: place.x + i * 420, y: place.y, z: place.z + i,
+          connectFrom: [prevId],
+        });
+        nodeIds[step.view] = node.id;
+        out.push({ nodeId: node.id, view: step.view, label: step.label });
+        prevId = node.id;
+      }
+      await kitUpdateRecord(db, packId, {
+        sceneName: args.sceneName, period: args.period, status: "building", nodeIds, checklist: {},
+      });
+      ctx.invalidateQueries();
+      return { packId, nodes: out };
+    },
+  }),
+
+  jjKitScenePackUpdate: defineAction({
+    description: "四视角包核对与成包：逐张填固定物/标志物/光线核对清单，四图全部审核通过且清单全过才成包，否则列明差什么。",
+    request: z.object({
+      packId: z.number(),
+      checklist: z.record(z.string(), z.object({
+        fixed: z.boolean().default(false), markers: z.boolean().default(false), light: z.boolean().default(false),
+      })).default({}),
+    }),
+    response: z.object({ status: z.string(), missing: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjKitRecords)
+        .where(eq(schema.jjKitRecords.id, args.packId)).limit(1);
+      const pack = rows[0];
+      if (!pack || pack.kind !== "scene_pack") throw new Error("四视角包不存在");
+      const data = kitData<{ sceneName?: string; period?: string; nodeIds?: Record<string, number>; checklist?: Record<string, { fixed?: boolean; markers?: boolean; light?: boolean }> }>(pack);
+      const checklist = { ...(data.checklist ?? {}), ...args.checklist };
+      const nodeIds = data.nodeIds ?? {};
+      const labels: Record<string, string> = { front: "正面", reverse: "反向", diag45: "45°", top90: "90°" };
+      const missing: string[] = [];
+      for (const view of ["front", "reverse", "diag45", "top90"]) {
+        const id = nodeIds[view];
+        if (!id) { missing.push(`${labels[view]}图缺失`); continue; }
+        const node = await getNode(db, id);
+        if (!node?.blobKey) { missing.push(`${labels[view]}图未生成`); continue; }
+        if (parseSettings(node)["reviewStatus"] !== "approved") missing.push(`${labels[view]}图未审核通过`);
+        if (view !== "front") {
+          const c = checklist[String(id)];
+          if (!c?.fixed) missing.push(`${labels[view]}固定物未核对`);
+          if (!c?.markers) missing.push(`${labels[view]}标志物未核对`);
+          if (!c?.light) missing.push(`${labels[view]}光线未核对`);
+        }
+      }
+      const status = missing.length === 0 ? "complete" : "building";
+      await kitUpdateRecord(db, pack.id, { ...data, checklist, status });
+      ctx.invalidateQueries();
+      return { status, missing };
+    },
+  }),
+
+  jjKitPanoramaCreate: defineAction({
+    description: "360全景母场景试点节点：等距柱状投影全景母图提示词建节点（试点，不进懒人默认流水线；适用同场景一集≥6镜/正反打密集），生成后在升级包里拖动旋转取景截图落参考节点，截图停审核关。",
+    request: z.object({
+      projectId: z.number(),
+      sceneName: z.string().trim().min(1).max(60),
+      description: z.string().trim().min(10).max(2000),
+      period: z.enum(["昼", "夜", "黄昏", "清晨"]).default("昼"),
+    }),
+    response: z.object({ nodeId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const place = await kitPlace(db, args.projectId);
+      const node = await kitCreateNode(db, {
+        projectId: args.projectId, kind: "image",
+        title: `${args.sceneName}·360全景母场景（试点·${args.period}）`,
+        prompt: `360度全景母场景（试点），等距柱状投影（equirectangular）全景图，左右边缘无缝衔接：${args.description}。时段：${args.period}。只锁空间结构：墙面、门窗、桌椅柜台、家具位置、光线、布局；无人物、无可读文字招牌、无水印；水平线居中，上下极区不拉伸主体。`,
+        content: "【360全景试点】适用：同场景一集≥6镜或正反打密集。生成后在制作升级包拖动旋转取景，前/后/左/右/当前视角截图落为场景参考图节点并停审核关。边缘拉伸严重的视角慎用，宁可回四视角包。试点不进懒人默认流水线。",
+        settings: {
+          aspect: "16:9", model: "外部模型", kitRole: "panorama",
+          sceneName: args.sceneName, period: args.period, reviewStatus: "pending",
+        },
+        x: place.x, y: place.y, z: place.z,
+      });
+      ctx.invalidateQueries();
+      return { nodeId: node.id };
+    },
+  }),
+
+  jjKitSaveImageNode: defineAction({
+    description: "把页面处理好的图片（后期裁切/色温校正/全景取景截图）落为新图片节点：原图保留不动，新图标注已修/取景并停待审核，连回源节点。",
+    request: z.object({
+      projectId: z.number(),
+      sourceNodeId: z.number().default(0),
+      title: z.string().trim().min(1).max(160),
+      dataBase64: z.string().min(1).max(12_000_000),
+      mimeType: z.enum(["image/png", "image/jpeg"]),
+      kitRole: z.enum(["retouch", "pano-capture"]).default("retouch"),
+      note: z.string().max(2000).default(""),
+      extraSettingsJson: z.string().max(2000).default("{}"),
+    }),
+    response: z.object({ nodeId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      let extra: Record<string, string> = {};
+      try {
+        const v: unknown = JSON.parse(args.extraSettingsJson || "{}");
+        if (v && typeof v === "object" && !Array.isArray(v))
+          for (const [k, val] of Object.entries(v)) if (typeof val === "string") extra[k] = val;
+      } catch { /* ignore */ }
+      const bytes = base64ToBytes(args.dataBase64);
+      if (bytes.length === 0) throw new Error("图片数据是空的");
+      const key = `uploads/kit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      const place = await kitPlace(db, args.projectId);
+      const node = await kitCreateNode(db, {
+        projectId: args.projectId, kind: "image", title: args.title,
+        prompt: args.note, content: args.note,
+        settings: {
+          aspect: "16:9", model: "外部模型", kitRole: args.kitRole,
+          sourceNodeId: String(args.sourceNodeId), reviewStatus: "pending",
+          ...(args.kitRole === "retouch" ? { retouched: "1" } : {}), ...extra,
+        },
+        x: place.x, y: place.y, z: place.z,
+        blobKey: key, mimeType: args.mimeType, status: "done",
+        connectFrom: args.sourceNodeId > 0 ? [args.sourceNodeId] : [],
+      });
+      await kitInsertRecord(db, args.kitRole === "retouch" ? "retouch" : "pano_capture",
+        args.title, args.projectId, { nodeId: node.id, sourceNodeId: args.sourceNodeId, note: args.note });
+      ctx.invalidateQueries();
+      return { nodeId: node.id };
+    },
+  }),
+
+  jjKitSaveSceneAnchor: defineAction({
+    description: "保存场景方位+锚点清单：方位命名（东南西北或临街面/后墙面等自定义面名）、固定物、标志物、光线锚点、时段与昼夜配对节点。",
+    request: z.object({
+      id: z.number().default(0),
+      projectId: z.number(),
+      sceneName: z.string().trim().min(1).max(60),
+      nodeId: z.number().default(0),
+      faces: z.array(z.string().trim().min(1).max(30)).min(1).max(12),
+      fixedItems: z.string().trim().max(1000),
+      markers: z.string().trim().max(1000),
+      light: z.string().trim().max(500),
+      period: z.enum(["昼", "夜", "黄昏", "清晨"]).default("昼"),
+      pairNodeId: z.number().default(0),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const data = {
+        sceneName: args.sceneName, nodeId: args.nodeId, faces: args.faces,
+        fixedItems: args.fixedItems, markers: args.markers, light: args.light,
+        period: args.period, pairNodeId: args.pairNodeId,
+      };
+      let id = args.id;
+      if (id > 0) await kitUpdateRecord(db, id, data, `${args.sceneName}·方位锚点（${args.period}）`);
+      else id = await kitInsertRecord(db, "scene_anchor", `${args.sceneName}·方位锚点（${args.period}）`, args.projectId, data);
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  jjKitTagShotNode: defineAction({
+    description: "给分镜节点标机位方位/场景/剧情时段/参考时段/人物站位（正反打轴线与昼夜检查的输入）；时段不一致当场拦截提示换对应时段图。",
+    request: z.object({
+      nodeId: z.number(),
+      sceneName: z.string().trim().max(60),
+      cameraFace: z.string().trim().max(30),
+      storyPeriod: z.string().trim().max(10),
+      refPeriod: z.string().trim().max(10),
+      standSide: z.string().trim().max(60),
+    }),
+    response: z.object({ ok: z.literal(true), warning: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node) throw new Error("节点不存在");
+      const st = parseSettings(node);
+      await db.update(schema.jjNodes).set({
+        settingsJson: JSON.stringify({
+          ...st, sceneName: args.sceneName, cameraFace: args.cameraFace,
+          storyPeriod: args.storyPeriod, refPeriod: args.refPeriod, standSide: args.standSide,
+        }),
+      }).where(eq(schema.jjNodes.id, args.nodeId));
+      const warning = args.storyPeriod && args.refPeriod && args.storyPeriod !== args.refPeriod
+        ? `昼夜错配：剧情时段「${args.storyPeriod}」却用了「${args.refPeriod}」场景参考，已标注拦截——换对应时段图再生成，缺配对变体先补建（走审核关）。`
+        : "";
+      ctx.invalidateQueries();
+      return { ok: true as const, warning };
+    },
+  }),
+
+  jjKitAnchorCheck: defineAction({
+    description: "方位锚点专项检查：正反打轴线翻转/站位互换、昼夜错配、机位方位缺失、锚点清单缺项逐条标红给修法；可自动修的（提示词补方位锚点句）单独标记。",
+    request: z.object({ projectId: z.number(), fix: z.boolean().default(false) }),
+    response: z.object({
+      issues: z.array(z.object({
+        level: z.string(), nodeId: z.number(), title: z.string(),
+        detail: z.string(), fix: z.string(), fixable: z.boolean(),
+      })),
+      fixed: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const nodes = await db.select().from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId)).orderBy(asc(schema.jjNodes.id));
+      const anchors = await kitRecords(db, "scene_anchor", args.projectId);
+      const anchorByScene = new Map<string, Record<string, unknown>>();
+      for (const a of anchors) {
+        const d = kitData<{ sceneName?: string }>(a);
+        if (d.sceneName && !anchorByScene.has(d.sceneName)) anchorByScene.set(d.sceneName, d as Record<string, unknown>);
+      }
+      const issues: { level: string; nodeId: number; title: string; detail: string; fix: string; fixable: boolean }[] = [];
+      const shots = nodes.filter((n) => {
+        const st = parseSettings(n);
+        if (["scene-view", "panorama", "pano-capture", "character-sheet", "casting-sample"].includes(st["kitRole"] ?? "")) return false;
+        return st["lazyRole"] === "shot-image" || !!st["cameraFace"];
+      }).sort((a, b) => {
+        const sa = Number(parseSettings(a)["shot"] ?? 0), sb = Number(parseSettings(b)["shot"] ?? 0);
+        return sa - sb || a.id - b.id;
+      });
+      const opposite: Record<string, string> = {
+        "东": "西", "西": "东", "南": "北", "北": "南",
+        "临街面": "后墙面", "后墙面": "临街面", "正面": "反面", "反面": "正面",
+        "东面": "西面", "西面": "东面", "南面": "北面", "北面": "南面",
+      };
+      let fixed = 0;
+      for (let i = 0; i < shots.length; i++) {
+        const n = shots[i] as NodeRow;
+        const st = parseSettings(n);
+        const scene = st["sceneName"] ?? "";
+        if (scene && !st["cameraFace"])
+          issues.push({ level: "yellow", nodeId: n.id, title: n.title, detail: `场景「${scene}」分镜没标机位方位，正反打容易轴线翻转`, fix: "在升级包给该镜标机位方位（引用场景方位面名）", fixable: false });
+        if (st["storyPeriod"] && st["refPeriod"] && st["storyPeriod"] !== st["refPeriod"])
+          issues.push({ level: "red", nodeId: n.id, title: n.title, detail: `昼夜错配：剧情「${st["storyPeriod"]}」用了「${st["refPeriod"]}」场景参考`, fix: "换对应时段场景图；缺昼夜配对变体先补建并走审核关", fixable: false });
+        const anchor = scene ? anchorByScene.get(scene) : undefined;
+        if (scene && !anchor)
+          issues.push({ level: "yellow", nodeId: n.id, title: n.title, detail: `场景「${scene}」还没有方位锚点清单`, fix: "在升级包建该场景锚点清单（方位面/固定物/标志物/光线）", fixable: false });
+        if (anchor && n.prompt && !n.prompt.includes("方位锚点")) {
+          const fixable = true;
+          issues.push({ level: "yellow", nodeId: n.id, title: n.title, detail: `提示词没带场景「${scene}」方位锚点句，固定物/光线易漂移`, fix: "一键修复：提示词末尾追加方位锚点句（只追加不改原文）", fixable });
+          if (args.fix) {
+            const line = `\n方位锚点（${scene}·机位${st["cameraFace"] || "未标"}）：固定物 ${String(anchor["fixedItems"] ?? "")}；标志物 ${String(anchor["markers"] ?? "")}；光线 ${String(anchor["light"] ?? "")}。`;
+            await db.update(schema.jjNodes).set({ prompt: n.prompt + line })
+              .where(eq(schema.jjNodes.id, n.id));
+            fixed += 1;
+          }
+        }
+        const next = shots[i + 1];
+        if (next) {
+          const nst = parseSettings(next);
+          if (scene && scene === (nst["sceneName"] ?? "") && st["cameraFace"] && nst["cameraFace"]
+            && opposite[st["cameraFace"]] === nst["cameraFace"]
+            && st["standSide"] && st["standSide"] === nst["standSide"])
+            issues.push({
+              level: "red", nodeId: next.id, title: next.title,
+              detail: `正反打轴线疑似翻转：相邻两镜机位互为对面（${st["cameraFace"]}→${nst["cameraFace"]}）但人物站位标注相同（${st["standSide"]}），左右站位会互换`,
+              fix: "改下一镜站位标注为镜像侧，或加建立镜头/空镜过渡；已出图需重抽该镜", fixable: false,
+            });
+        }
+      }
+      for (const a of anchors) {
+        const d = kitData<{ sceneName?: string; period?: string; pairNodeId?: number }>(a);
+        if (!d.pairNodeId)
+          issues.push({ level: "yellow", nodeId: 0, title: a.title, detail: `场景「${d.sceneName}」${d.period}资产缺昼夜配对变体`, fix: "补建配对时段资产（不自动生成，走审核关）并在锚点清单填配对节点", fixable: false });
+      }
+      if (args.fix) ctx.invalidateQueries();
+      return { issues, fixed };
+    },
+  }),
+
+  jjKitCreateRetouchNode: defineAction({
+    description: "后期工序·局部修复节点：对已审设定图建修复节点（标注修复区域、只修小瑕疵不改脸型五官），原图保留，产出标注已修并停审核关。大改脸型须重定妆重新审核。",
+    request: z.object({
+      projectId: z.number(),
+      sourceNodeId: z.number(),
+      retouchType: z.string().trim().min(1).max(40),
+      instruction: z.string().trim().min(4).max(1000),
+      region: z.string().trim().max(200).default(""),
+    }),
+    response: z.object({ nodeId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const src = await getNode(db, args.sourceNodeId);
+      if (!src || src.kind !== "image" || !src.blobKey) throw new Error("源设定图节点不存在或还没图");
+      const sst = parseSettings(src);
+      const place = await kitPlace(db, args.projectId);
+      const node = await kitCreateNode(db, {
+        projectId: args.projectId, kind: "image",
+        title: `${src.title}·后期修复·${args.retouchType}（已修待审）`,
+        prompt: `后期局部修复（${args.retouchType}）${args.region ? `，修复区域：${args.region}` : ""}：${args.instruction}。只修小瑕疵，保持同一人物脸型五官、发型、服装结构、构图与背景不变，不新增文字水印。`,
+        content: `【后期工序】源图节点 ${src.id}「${src.title}」保留不动；本节点为已修候选，生成后停审核关，审核确认才进角色锁定包。大改脸型五官不算修图，须重定妆重新审核。`,
+        settings: {
+          aspect: sst["aspect"] ?? "16:9", model: sst["model"] ?? "外部模型",
+          ...(sst["extProviderId"] ? { extProviderId: sst["extProviderId"] } : {}),
+          ...(sst["extModel"] ? { extModel: sst["extModel"] } : {}),
+          kitRole: "retouch", retouched: "1", sourceNodeId: String(src.id),
+          retouchType: args.retouchType, reviewStatus: "pending",
+        },
+        x: place.x, y: place.y, z: place.z, connectFrom: [src.id],
+      });
+      ctx.invalidateQueries();
+      return { nodeId: node.id };
+    },
+  }),
+
+  jjKitSheetQc: defineAction({
+    description: "四视图一致性专项体检：视觉模型逐项查同一身高比例/服装结构前后/鞋配饰/发型发色，不过标红到具体视图位给修法，结果随图归档；不过不进锁定包。图片像素由页面内联传入。",
+    request: z.object({
+      nodeId: z.number(),
+      dataBase64: z.string().min(1).max(8_000_000),
+      mimeType: z.enum(["image/png", "image/jpeg"]),
+    }),
+    response: z.object({
+      pass: z.boolean(),
+      items: z.array(z.object({ key: z.string(), label: z.string(), ok: z.boolean(), view: z.string(), note: z.string(), fix: z.string() })),
+      summary: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node || node.kind !== "image") throw new Error("设定图节点不存在");
+      const schemaQc = z.object({
+        height: z.object({ ok: z.boolean(), view: z.string(), note: z.string() }),
+        outfit: z.object({ ok: z.boolean(), view: z.string(), note: z.string() }),
+        shoes: z.object({ ok: z.boolean(), view: z.string(), note: z.string() }),
+        hair: z.object({ ok: z.boolean(), view: z.string(), note: z.string() }),
+        summary: z.string(),
+      });
+      const out = await inferenceComplete(ctx,
+        "这是一张人物设定图（左头部特写，右正面/左侧面/背面全身）。逐项检查四视图一致性，只看图里实际画的，不要猜：1 height 四个全身视图是否同一身高比例；2 outfit 服装结构前后左右是否一致（款式/主色/纹样位置）；3 shoes 鞋与配饰数量位置是否一致；4 hair 发型发色是否一致。每项 ok 为是否通过，view 写出问题所在的视图位（正面/左侧面/背面/头部特写，无问题写无），note 一句证据。summary 一句总评。",
+        { schema: schemaQc, timeout_secs: 90, images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }] });
+      const labels: Record<string, string> = { height: "同一身高比例", outfit: "服装结构前后一致", shoes: "鞋配饰一致", hair: "发型发色一致" };
+      const fixes: Record<string, string> = {
+        height: "重抽该设定表，或换模板变量后重出", outfit: "重抽该表；小纹样偏差可后期修",
+        shoes: "后期局部修复配饰数量/位置，或重抽", hair: "重抽该表，发型变量写死再出",
+      };
+      const items = (["height", "outfit", "shoes", "hair"] as const).map((k) => ({
+        key: k, label: labels[k] as string, ok: out[k].ok, view: out[k].view,
+        note: out[k].note, fix: out[k].ok ? "" : (fixes[k] as string),
+      }));
+      const pass = items.every((i) => i.ok);
+      const st = parseSettings(node);
+      await db.update(schema.jjNodes).set({
+        settingsJson: JSON.stringify({ ...st, sheetQc: pass ? "pass" : "fail" }),
+      }).where(eq(schema.jjNodes.id, node.id));
+      await kitInsertRecord(db, "sheet_qc", `${node.title}·四视图体检${pass ? "通过" : "不过"}`, node.projectId, {
+        nodeId: node.id, pass, items, summary: out.summary,
+      });
+      ctx.invalidateQueries();
+      return { pass, items, summary: out.summary };
+    },
+  }),
+
+  jjKitSceneDriftQc: defineAction({
+    description: "场景漂移专项体检：按锚点清单逐项查固定物/标志物数量位置/灯位光线/色调，漂移项标明哪项变了+修法，不只给总分。图片像素由页面内联传入。",
+    request: z.object({
+      nodeId: z.number(),
+      anchorId: z.number(),
+      dataBase64: z.string().min(1).max(8_000_000),
+      mimeType: z.enum(["image/png", "image/jpeg"]),
+    }),
+    response: z.object({
+      pass: z.boolean(),
+      items: z.array(z.object({ key: z.string(), label: z.string(), ok: z.boolean(), note: z.string(), fix: z.string() })),
+      summary: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node || node.kind !== "image") throw new Error("场景节点不存在");
+      const rows = await db.select().from(schema.jjKitRecords)
+        .where(eq(schema.jjKitRecords.id, args.anchorId)).limit(1);
+      const anchor = rows[0];
+      if (!anchor || anchor.kind !== "scene_anchor") throw new Error("锚点清单不存在");
+      const d = kitData<{ sceneName?: string; fixedItems?: string; markers?: string; light?: string; period?: string }>(anchor);
+      const schemaQc = z.object({
+        fixed: z.object({ ok: z.boolean(), note: z.string() }),
+        markers: z.object({ ok: z.boolean(), note: z.string() }),
+        light: z.object({ ok: z.boolean(), note: z.string() }),
+        tone: z.object({ ok: z.boolean(), note: z.string() }),
+        summary: z.string(),
+      });
+      const out = await inferenceComplete(ctx,
+        `场景「${d.sceneName}」锚点清单：固定物=${d.fixedItems}；标志物=${d.markers}；光线=${d.light}；时段=${d.period}。对照图片逐项检查，只看图里实际画的：fixed 固定物位置数量是否与清单一致；markers 标志物数量位置是否一致（招牌应无可读文字）；light 灯位与光线方向时段是否一致；tone 色调是否与时段一致。每项 ok 是否通过，note 一句证据（哪项变了）。summary 一句总评。`,
+        { schema: schemaQc, timeout_secs: 90, images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }] });
+      const labels: Record<string, string> = { fixed: "固定物", markers: "标志物数量位置", light: "灯位/光线", tone: "色调" };
+      const items = (["fixed", "markers", "light", "tone"] as const).map((k) => ({
+        key: k, label: labels[k] as string, ok: out[k].ok, note: out[k].note,
+        fix: out[k].ok ? "" : "参考不变重抽；连漂两次换更接近机位视角图；母图结构含糊回四视角重建",
+      }));
+      const pass = items.every((i) => i.ok);
+      await kitInsertRecord(db, "scene_drift_qc", `${node.title}·漂移体检${pass ? "通过" : "有漂移"}`, node.projectId, {
+        nodeId: node.id, anchorId: args.anchorId, pass, items, summary: out.summary,
+      });
+      ctx.invalidateQueries();
+      return { pass, items, summary: out.summary };
+    },
+  }),
+
+  jjKitAddNodeToPack: defineAction({
+    description: "已修图/设定图进角色锁定包候选：须审核通过且四视图体检未判不过，否则拦截；共享媒体字节不复制，原节点不动。",
+    request: z.object({ nodeId: z.number(), packId: z.number() }),
+    response: z.object({ ok: z.literal(true), imageCount: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node || node.kind !== "image" || !node.blobKey) throw new Error("节点还没有图片");
+      const st = parseSettings(node);
+      if (st["reviewStatus"] !== "approved")
+        throw new Error("还没审核通过，不能进锁定包：先审核确认再锁定");
+      if (st["sheetQc"] === "fail")
+        throw new Error("四视图一致性体检不过，不能进锁定包：按体检修法重抽/后期修后复检");
+      const rows = await db.select().from(schema.jjCharacterPacks)
+        .where(eq(schema.jjCharacterPacks.id, args.packId)).limit(1);
+      const pack = rows[0];
+      if (!pack) throw new Error("角色锁定包不存在");
+      const images = parsePackImages(pack.imagesJson);
+      if (images.some((i) => i.blobKey === node.blobKey))
+        return { ok: true as const, imageCount: images.length };
+      if (images.length >= 8) throw new Error("一个角色包最多 8 张参考图");
+      images.push({ blobKey: node.blobKey, mime: node.mimeType ?? "image/png" });
+      await db.update(schema.jjCharacterPacks)
+        .set({ imagesJson: JSON.stringify(images), updatedAt: new Date() })
+        .where(eq(schema.jjCharacterPacks.id, pack.id));
+      ctx.invalidateQueries();
+      return { ok: true as const, imageCount: images.length };
+    },
+  }),
+
+  jjKitAssets: defineAction({
+    description: "素材库检索：跨项目按名称/标签/类型/画风筛选资产，带版本号/适用集数/已知坑点与版本历史计数。",
+    request: z.object({
+      query: z.string().max(120).default(""),
+      assetType: z.string().max(30).default(""),
+      style: z.string().max(40).default(""),
+      tag: z.string().max(30).default(""),
+    }),
+    response: z.object({
+      assets: z.array(z.object({
+        node: kitNodeShape, projectName: z.string(), assetType: z.string(),
+        version: z.number(), versions: z.number(), episodes: z.string(),
+        pitfalls: z.string(), style: z.string(), reviewStatus: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const projects = await db.select().from(schema.jjProjects).where(isNull(schema.jjProjects.deletedAt));
+      const pname = new Map(projects.map((p) => [p.id, p.name]));
+      const metas = await kitRecords(db, "asset_version");
+      const metaByNode = new Map<number, { latest: Record<string, unknown>; count: number }>();
+      for (const m of metas) {
+        const d = kitData<{ nodeId?: number }>(m);
+        if (!d.nodeId) continue;
+        const cur = metaByNode.get(d.nodeId);
+        if (!cur) metaByNode.set(d.nodeId, { latest: d as Record<string, unknown>, count: 1 });
+        else cur.count += 1;
+      }
+      const rows = await db.select().from(schema.jjNodes).orderBy(desc(schema.jjNodes.id));
+      const q = args.query.trim().toLowerCase();
+      const filtered = rows.filter((n) => {
+        if (!pname.has(n.projectId) || n.kind === "stage3d") return false;
+        const st = parseSettings(n);
+        const meta = metaByNode.get(n.id)?.latest ?? {};
+        const type = String(meta["assetType"] ?? st["assetType"] ?? (st["kitRole"] === "character-sheet" ? "角色" : st["kitRole"] === "scene-view" || st["kitRole"] === "panorama" ? "场景" : st["lazyRole"] === "asset" ? "资产" : ""));
+        if (args.assetType && type !== args.assetType) return false;
+        const style = String(meta["style"] ?? st["styleCard"] ?? "");
+        if (args.style && style !== args.style) return false;
+        const tags = [...parseTagsJson(n.tagsJson), ...((meta["tags"] as string[] | undefined) ?? [])];
+        if (args.tag && !tags.includes(args.tag)) return false;
+        if (q) {
+          const hay = `${n.title} ${st["assetName"] ?? ""} ${tags.join(" ")} ${String(meta["pitfalls"] ?? "")}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return !!type || !!st["kitRole"] || st["lazyRole"] === "asset";
+      }).slice(0, 60);
+      return {
+        assets: await Promise.all(filtered.map(async (n) => {
+          const st = parseSettings(n);
+          const meta = metaByNode.get(n.id);
+          const latest = meta?.latest ?? {};
+          return {
+            node: await kitNodeOut(ctx, n),
+            projectName: pname.get(n.projectId) ?? "",
+            assetType: String(latest["assetType"] ?? st["assetType"] ?? (st["kitRole"] === "character-sheet" ? "角色" : st["kitRole"]?.includes("scene") || st["kitRole"] === "panorama" ? "场景" : "资产")),
+            version: Number(latest["version"] ?? 1), versions: meta?.count ?? 0,
+            episodes: String(latest["episodes"] ?? ""), pitfalls: String(latest["pitfalls"] ?? ""),
+            style: String(latest["style"] ?? st["styleCard"] ?? ""),
+            reviewStatus: st["reviewStatus"] ?? "",
+          };
+        })),
+      };
+    },
+  }),
+
+  jjKitSaveAssetMeta: defineAction({
+    description: "素材版本管理：给资产记新版本（统一命名/标签/适用集数/已知坑点/画风），旧版保留可回退引用，不改资产本身。",
+    request: z.object({
+      nodeId: z.number(),
+      assetType: z.enum(["角色", "场景", "道具", "画风", "其他"]).default("其他"),
+      tags: z.array(z.string().trim().max(30)).max(20).default([]),
+      episodes: z.string().trim().max(100).default(""),
+      pitfalls: z.string().trim().max(1000).default(""),
+      style: z.string().trim().max(40).default(""),
+      note: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ id: z.number(), version: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.nodeId);
+      if (!node) throw new Error("资产节点不存在");
+      const prev = (await kitRecords(db, "asset_version"))
+        .filter((r) => kitData<{ nodeId?: number }>(r).nodeId === args.nodeId);
+      const version = prev.reduce((m, r) => Math.max(m, Number(kitData<{ version?: number }>(r).version ?? 0)), 0) + 1;
+      const id = await kitInsertRecord(db, "asset_version", `${node.title}·v${version}`, node.projectId, {
+        nodeId: args.nodeId, assetType: args.assetType, tags: args.tags,
+        episodes: args.episodes, pitfalls: args.pitfalls, style: args.style,
+        note: args.note, version,
+      });
+      if (args.tags.length)
+        await db.update(schema.jjNodes).set({ tagsJson: JSON.stringify(args.tags.slice(0, 20)) })
+          .where(eq(schema.jjNodes.id, args.nodeId));
+      ctx.invalidateQueries();
+      return { id, version };
+    },
+  }),
+
+  jjKitReferenceAsset: defineAction({
+    description: "素材一键引用到当前项目：共享媒体字节不复制改原资产，审核状态保留（未审仍待审）；昼夜时段与剧情不一致拦截。",
+    request: z.object({
+      sourceNodeId: z.number(),
+      targetProjectId: z.number(),
+      storyPeriod: z.string().trim().max(10).default(""),
+    }),
+    response: z.object({ nodeId: z.number(), reviewStatus: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.targetProjectId);
+      const src = await getNode(db, args.sourceNodeId);
+      if (!src) throw new Error("源资产不存在");
+      const sst = parseSettings(src);
+      if (args.storyPeriod && sst["period"] && sst["period"] !== args.storyPeriod)
+        throw new Error(`昼夜错配拦截：资产时段「${sst["period"]}」与剧情时段「${args.storyPeriod}」不一致，换对应时段图；缺配对变体先补建走审核关。`);
+      const srcProj = await db.select().from(schema.jjProjects)
+        .where(eq(schema.jjProjects.id, src.projectId)).limit(1);
+      const place = await kitPlace(db, args.targetProjectId);
+      const reviewStatus = sst["reviewStatus"] ?? (src.blobKey ? "pending" : "");
+      const node = await kitCreateNode(db, {
+        projectId: args.targetProjectId,
+        kind: src.kind === "text" ? "text" : "image",
+        title: `${src.title}（引用自《${srcProj[0]?.name ?? "原项目"}》）`,
+        prompt: src.prompt, content: src.content,
+        settings: { ...sst, referencedFromNodeId: String(src.id), ...(reviewStatus ? { reviewStatus } : {}) },
+        x: place.x, y: place.y, z: place.z,
+        blobKey: src.blobKey ?? undefined, mimeType: src.mimeType ?? undefined,
+        status: src.blobKey || src.content ? "done" : "idle",
+      });
+      ctx.invalidateQueries();
+      return { nodeId: node.id, reviewStatus };
+    },
+  }),
+
+  jjKitQuota: defineAction({
+    description: "环节成本/免费额度台账：一屏看各通道今日/本月用量与剩余估算，接近限额（≥80%）预警并建议切下一家免费通道；只记账不外传、不自动扣费，未知限额如实标注。",
+    request: z.object({}),
+    response: z.object({
+      channels: z.array(z.object({
+        key: z.string(), label: z.string(), limit: z.number().nullable(), period: z.string(),
+        note: z.string(), usedToday: z.number(), usedMonth: z.number(),
+        remaining: z.number().nullable(), warn: z.boolean(), suggestion: z.string(),
+      })),
+      entries: z.array(kitRecordShape),
+      byStage: z.array(z.object({ stage: z.string(), count: z.number(), estYuan: z.number() })),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const entries = await kitRecords(db, "quota_entry");
+      const overrides = await kitRecords(db, "quota_limit");
+      const today = kitBeijingDay();
+      const month = today.slice(0, 7);
+      const parsed = entries.map((e) => kitData<{
+        quotaKey?: string; count?: number; day?: string; stage?: string; estYuan?: number;
+      }>(e));
+      const limitOf = (key: string, fallback: number | null) => {
+        const o = overrides.find((r) => kitData<{ quotaKey?: string }>(r).quotaKey === key);
+        if (!o) return fallback;
+        const v = kitData<{ limit?: number | null }>(o).limit;
+        return typeof v === "number" && v > 0 ? v : null;
+      };
+      const channels = KIT_QUOTA_KNOWN.map((k) => {
+        const mine = parsed.filter((e) => e.quotaKey === k.key);
+        const usedToday = mine.filter((e) => e.day === today).reduce((s, e) => s + Number(e.count ?? 0), 0);
+        const usedMonth = mine.filter((e) => (e.day ?? "").startsWith(month)).reduce((s, e) => s + Number(e.count ?? 0), 0);
+        const limit = limitOf(k.key, k.limit);
+        const usedInPeriod = k.period === "day" || k.period === "hour" ? usedToday : usedMonth;
+        const warn = limit != null && limit > 0 && usedInPeriod / limit >= 0.8;
+        return {
+          key: k.key, label: k.label, limit, period: k.period, note: k.note,
+          usedToday, usedMonth,
+          remaining: limit == null ? null : Math.max(0, limit - usedInPeriod),
+          warn,
+          suggestion: warn ? "已达限额80%：建议切下一家免费通道（故障切换照旧），预警不自动切付费" : "",
+        };
+      });
+      const stageMap = new Map<string, { stage: string; count: number; estYuan: number }>();
+      for (const e of parsed) {
+        const stage = e.stage ?? "未标注";
+        const cur = stageMap.get(stage) ?? { stage, count: 0, estYuan: 0 };
+        cur.count += Number(e.count ?? 0);
+        cur.estYuan = Math.round((cur.estYuan + Number(e.estYuan ?? 0)) * 100) / 100;
+        stageMap.set(stage, cur);
+      }
+      return {
+        channels,
+        entries: entries.slice(0, 100).map(kitRecordOut),
+        byStage: [...stageMap.values()],
+      };
+    },
+  }),
+
+  jjKitRecordQuota: defineAction({
+    description: "记一笔额度台账：按项目+集+环节记录通道/模型/次数/估算费用（免费档记次数，未知限额不编造）。",
+    request: z.object({
+      projectId: z.number().nullable().default(null),
+      episode: z.number().int().min(0).max(999).default(0),
+      stage: z.enum(["剧本", "生图", "图生视频", "配音", "搜索", "其他"]).default("生图"),
+      providerName: z.string().trim().max(80),
+      baseUrl: z.string().trim().max(300).default(""),
+      channel: z.string().trim().max(20).default("image"),
+      model: z.string().trim().max(200).default(""),
+      count: z.number().min(0).max(100000).default(1),
+      estYuan: z.number().min(0).max(100000).default(0),
+      note: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ id: z.number(), quotaKey: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const quotaKey = kitQuotaKeyFor(args.providerName, args.baseUrl, args.channel);
+      const id = await kitInsertRecord(db, "quota_entry",
+        `${args.stage}·${args.providerName}·${args.model || ""}`, args.projectId, {
+          episode: args.episode, stage: args.stage, providerName: args.providerName,
+          model: args.model, count: args.count, estYuan: args.estYuan,
+          note: args.note, quotaKey, day: kitBeijingDay(),
+        });
+      ctx.invalidateQueries();
+      return { id, quotaKey };
+    },
+  }),
+
+  jjKitSaveQuotaLimit: defineAction({
+    description: "改某通道台账限额口径（留空=限额未知），只影响预警估算，不改供应商配置。",
+    request: z.object({
+      quotaKey: z.string().trim().min(1).max(60),
+      limit: z.number().min(0).max(100000000).default(0),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const id = await kitInsertRecord(db, "quota_limit", `限额·${args.quotaKey}`, null, {
+        quotaKey: args.quotaKey, limit: args.limit > 0 ? args.limit : null,
+      });
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  jjKitSaveTrialGate: defineAction({
+    description: "试产集门禁配置：总开关与新项目/换画风/换通道分别开关，配置变更记日志行。",
+    request: z.object({
+      enabled: z.boolean(), scopeNewProject: z.boolean(),
+      scopeStyle: z.boolean(), scopeChannel: z.boolean(),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const id = await kitInsertRecord(db, "trial_gate_config",
+        `试产门禁${args.enabled ? "开" : "关"}（新项目${args.scopeNewProject ? "开" : "关"}/换画风${args.scopeStyle ? "开" : "关"}/换通道${args.scopeChannel ? "开" : "关"}）`,
+        null, { ...args });
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  jjKitTrialPass: defineAction({
+    description: "记录试产通过（新项目/换画风/换通道），通过后解锁该范围批量队列。",
+    request: z.object({
+      projectId: z.number(),
+      scope: z.enum(["newProject", "style", "channel"]),
+      note: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const proj = await kitProject(db, args.projectId);
+      const id = await kitInsertRecord(db, "trial_pass",
+        `${proj.name}·试产通过（${args.scope}）`, args.projectId,
+        { scope: args.scope, note: args.note, day: kitBeijingDay() });
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  jjKitBoard: defineAction({
+    description: "五关进度看板：圣经/资产/分镜/动态/配音合成每关完成数/总数/状态/卡点原因，从真实节点状态汇总；含项目锁定与试产门禁状态。",
+    request: z.object({ projectId: z.number() }),
+    response: z.object({
+      gates: z.array(z.object({
+        key: z.string(), label: z.string(), total: z.number(), done: z.number(),
+        approved: z.number(), errors: z.number(), pendingReview: z.number(),
+        status: z.string(), blocker: z.string(), nodeIds: z.array(z.number()),
+      })),
+      lock: z.string(),
+      gateBlock: z.string(),
+      runs: z.array(z.object({ id: z.number(), title: z.string(), status: z.string(), stage: z.string(), progress: z.number() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await kitProject(db, args.projectId);
+      const nodes = await db.select().from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId)).orderBy(asc(schema.jjNodes.id));
+      const role = (n: NodeRow) => parseSettings(n)["lazyRole"] ?? "";
+      const kit = (n: NodeRow) => parseSettings(n)["kitRole"] ?? "";
+      const groups: { key: string; label: string; rows: NodeRow[]; doneWhen: (n: NodeRow) => boolean }[] = [
+        { key: "bible", label: "圣经", rows: nodes.filter((n) => n.kind === "text" && (["outline", "script", "story", "decision"].includes(role(n)) || /圣经|大纲|剧本/.test(n.title))), doneWhen: (n) => !!(n.content.trim() || n.prompt.trim()) },
+        { key: "assets", label: "资产", rows: nodes.filter((n) => n.kind === "image" && (role(n) === "asset" || ["character-sheet", "scene-view", "panorama"].includes(kit(n)) || !!parseSettings(n)["assetName"])), doneWhen: (n) => !!n.blobKey },
+        { key: "shots", label: "分镜", rows: nodes.filter((n) => role(n) === "shot-image"), doneWhen: (n) => !!n.blobKey },
+        { key: "motion", label: "动态", rows: nodes.filter((n) => n.kind === "video" && role(n) !== "final" && role(n) !== "compose"), doneWhen: (n) => !!n.blobKey },
+        { key: "voice", label: "配音合成", rows: nodes.filter((n) => (n.kind === "audio" && role(n) === "voice") || role(n) === "final" || role(n) === "compose"), doneWhen: (n) => !!n.blobKey },
+      ];
+      const gates = groups.map((g) => {
+        const done = g.rows.filter(g.doneWhen).length;
+        const approved = g.rows.filter((n) => parseSettings(n)["reviewStatus"] === "approved").length;
+        const errors = g.rows.filter((n) => n.status === "error").length;
+        const pendingReview = g.rows.filter((n) => n.blobKey && parseSettings(n)["reviewStatus"] === "pending").length;
+        const status = g.rows.length === 0 ? "未开始" : errors > 0 ? "有卡点" : done >= g.rows.length && pendingReview === 0 ? "完成" : pendingReview > 0 ? "待审核" : "进行中";
+        const blocker = errors > 0 ? `${errors} 个节点生成失败，先重试/换通道`
+          : pendingReview > 0 ? `${pendingReview} 张待罗锋审核`
+          : g.rows.length > 0 && done < g.rows.length ? `还差 ${g.rows.length - done} 个未完成` : "";
+        return {
+          key: g.key, label: g.label, total: g.rows.length, done, approved, errors,
+          pendingReview, status, blocker, nodeIds: g.rows.slice(0, 12).map((n) => n.id),
+        };
+      });
+      const locks = await kitRecords(db, "project_lock", args.projectId);
+      const lockData = kitData<{ providerName?: string; model?: string; styleCard?: string }>(locks[0]);
+      const runs = await db.select().from(schema.jjLazyRuns)
+        .where(eq(schema.jjLazyRuns.projectId, args.projectId)).orderBy(desc(schema.jjLazyRuns.id)).limit(5);
+      return {
+        gates,
+        lock: locks[0] ? `${lockData.providerName ?? ""}·${lockData.model ?? ""}${lockData.styleCard ? `·${lockData.styleCard}` : ""}` : "",
+        gateBlock: await kitTrialGateBlock(db, args.projectId, 99),
+        runs: runs.map((r) => ({ id: r.id, title: r.title, status: r.status, stage: r.stage, progress: r.progress })),
+      };
+    },
+  }),
+
+  jjKitSaveRecord: defineAction({
+    description: "保存制作升级包通用记录（核对清单/备注等白名单 kind）。",
+    request: z.object({
+      kind: z.enum(["note", "checklist", "retouch_note"]),
+      title: z.string().trim().min(1).max(160),
+      projectId: z.number().nullable().default(null),
+      dataJson: z.string().max(20000).default("{}"),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let data: Record<string, unknown> = {};
+      try {
+        const v: unknown = JSON.parse(args.dataJson || "{}");
+        if (v && typeof v === "object" && !Array.isArray(v)) data = v as Record<string, unknown>;
+      } catch { throw new Error("dataJson 不是合法 JSON"); }
+      const id = await kitInsertRecord(db, args.kind, args.title, args.projectId, data);
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  jjKitDeleteRecord: defineAction({
+    description: "删除一条制作升级包记录（模板旧版/台账/选型等记录行，不删节点与资产）。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.jjKitRecords).where(eq(schema.jjKitRecords.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+};
+
 export const Actions = {
   ...jinjieActions,
   ...lazyActions,
+  ...kitActions,
   ...directorActions,
 } satisfies ActionsModule;
