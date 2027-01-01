@@ -1,3 +1,4 @@
+- 推理 deadline 修复补全：inferenceComplete 统一入口覆盖全部调用点，思考超时落库 running 排队、前端自动续跑 3 次。
 - 修复 ctx.inference.complete deadline too close：240/180/120 秒 timeout 封顶 90，懒人文本阶段剩余时间不足不盲重试、超时落库 paused，导演思考超时前端自动重试一次，全部转中文可重试提示。
 # 更新日志
 

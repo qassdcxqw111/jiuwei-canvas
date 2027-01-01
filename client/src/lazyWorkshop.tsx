@@ -987,15 +987,17 @@ export function LazyWorkshop({
         }
         /* 推理超时自动重试一次（新动作新时限），前端保持处理中，
            输入已落草稿 run 不丢失；第二次仍超时才报中文提示。 */
-        let r: Awaited<ReturnType<typeof api.jjLazyThink>>;
-        try {
-          r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId, mode: advIn.dramaMode });
-        } catch (e) {
-          if (!/超时|deadline|timed out/i.test(errText(e))) throw e;
-          setNotice("AI 思考超时，正在自动重试一次，想法已保存不用重填…");
-          await new Promise((res) => window.setTimeout(res, 1500));
-          r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId, mode: advIn.dramaMode });
+        let r: Awaited<ReturnType<typeof api.jjLazyThink>> | null = null;
+        for (let attempt = 1; attempt <= 3 && !r; attempt++) {
+          try {
+            r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId, mode: advIn.dramaMode });
+          } catch (e) {
+            if (!/超时|deadline|timed out/i.test(errText(e)) || attempt === 3) throw e;
+            setNotice(`AI 思考超时，已排队自动续跑（第 ${attempt + 1}/3 次），处理中，想法已保存不用重填…`);
+            await new Promise((res) => window.setTimeout(res, 1500));
+          }
         }
+        if (!r) throw new Error("AI 思考超时，想法已保存到「我的托管」，稍后点重新思考即可。");
         const d = r.decision;
         const aiDecision: DecisionValue = {
           ...d,

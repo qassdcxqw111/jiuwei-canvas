@@ -5717,7 +5717,7 @@ async function lazyTextStage(
   }
   const shotsTarget = estimate.shotsPerEpisode;
   const completeOnce = () =>
-    ctx.inference.complete(
+    inferenceComplete(ctx,
       [
       `故事输入：${run.story}`,
       `剧名偏好：${config.title || "请起一个贴切剧名"}`,
@@ -7115,7 +7115,7 @@ async function lazyAutoReviewImages(
   }
   let scoreNote = "";
   try {
-    const scored = await ctx.inference.complete(
+    const scored = await inferenceComplete(ctx,
       `你是漫剧出图自动审核。按一致性、合规、画面质量给下面这批图片提示词打分（0-100），指出明显问题。只依据提示词文本判断，不要编造画面细节：\n${images
         .slice(0, 24)
         .map((n) => `- ${n.title}：${(n.prompt || n.content).slice(0, 200)}`)
@@ -7237,6 +7237,22 @@ function friendlyInferenceError(e: unknown): Error {
   return isInferenceDeadlineError(e)
     ? new Error("AI 思考超时（单次时限内没跑完），你的输入已保存，点重试即可，不用重填。")
     : e instanceof Error ? e : new Error(String(e));
+}
+
+/* 全部推理统一入口（2027-01-01 deadline 修复补全）：任何调用点都
+   经这里——timeout 封顶 90 秒（动作时限约120秒，留落库余量），
+   deadline/超时错误统一转中文可重试提示，绝不甩英文原文。 */
+async function inferenceComplete<S extends z.ZodTypeAny>(
+  ctx: Ctx,
+  prompt: string,
+  opts: { schema: S; system?: string; timeout_secs?: number; images?: { dataBase64: string; mimeType: "image/jpeg" | "image/png"; filename?: string; caption?: string }[] },
+): Promise<z.infer<S>> {
+  const cap = Math.min(90, typeof opts["timeout_secs"] === "number" ? (opts["timeout_secs"] as number) : 90);
+  try {
+    return await ctx.inference.complete(prompt, { ...opts, timeout_secs: cap });
+  } catch (e) {
+    throw friendlyInferenceError(e);
+  }
 }
 async function lazyArchNodes(db: DB, run: LazyRunRow): Promise<NodeRow[]> {
   const rows = await db.select().from(schema.jjNodes).where(eq(schema.jjNodes.projectId, run.projectId));
@@ -7552,7 +7568,7 @@ const lazyActions = {
         } catch { /* 摘要已够提炼 */ }
         note = `已真搜索并抓取公开资料（Keenable${r.keyless ? "免 Key 限速档" : "已填 Key"}，${sources.length} 个来源）。只读学习，未运行任何代码。`;
       }
-      const out = await ctx.inference.complete(
+      const out = await inferenceComplete(ctx,
         `根据下面真抓取的公开资料做学习提炼，不要编造资料里没有的出处。产出：title（简短标题）、points（学到了什么，方法要点 5-10 条）、license（type 许可证类型${ghLicense ? `，GitHub 元数据为 ${ghLicense}` : "，资料没写就写未声明"}；commercial 是否可商用；copyable 是否可复制代码；safety 安全审计：是否含脚本/危险操作/二进制，只读学习不运行）、usage（能用在九尾哪个功能/漫剧哪个环节，3-6 条）、skillDraft（沉淀技能草稿：name/category/description/content，注明来源与许可证、个人使用口径）、upgradePlan（升级方案清单 3-6 条）。\n\n资料：\n${corpus.slice(0, 16000)}`,
         {
           schema: z.object({
@@ -8120,7 +8136,7 @@ const lazyActions = {
         const pool = await db.select().from(schema.jjTopicPool).orderBy(desc(schema.jjTopicPool.heat)).limit(5);
         if (pool.length) poolBlock = `\n选题池热榜（从池里选题材类型，难度高者合规改写）：${pool.map((t) => `${t.genre}「${t.title}」热度${t.heat}/难度${t.difficulty}`).join("；")}`;
       } catch { /* 池表未就绪不挡思考 */ }
-      const decision = await ctx.inference.complete(
+      const decision = await inferenceComplete(ctx,
         `${args.mode === "short" ? "【短剧模式】真人感写实竖屏短剧工艺：画风选写实真人感，集数24-40、单集60-120秒；每集前3秒钩子五型（动作/身份/证据/关系/危机）选一型、禁铺垫寒暄空镜，前15秒新信息、30秒立麻烦，每30秒一波动，每集至少1小爽、每3-5集1大爽，集末钩子五型（动作中断/信息差/选择/反转/证据未公开）且下集第一反应写得出；卡点规划：前3集立冲突、第4-8集强卡点放情绪最强处，rhythm 里逐集体现卡点与大爽；任意一集单独打开前3秒也要成立（中段切片截停）。爽点落点守护/证据/克制兑现，不写羞辱打脸复仇。" : "【漫剧模式】3D国漫风格化流水线：画风默认3D国漫，集数6-24、单集110-130秒；同样守前3秒钩子、30秒波动、集末留扣与卡点规划（第4-8集强卡点、每3-5集大爽）。"}用户只给了一个想法：「${args.idea}」。你替用户做全部创作决策，不要反问。${thinkSkillBlock ? `\n自动调用的技能（遵循其方法）：\n${thinkSkillBlock}` : ""}${sourceBlock ? `\n公开资料参考（注明来源）：\n${sourceBlock}` : ""}${poolBlock}判断题材与受众，起一个剧名，选画风（只能从 3D国漫/写实真人感/赛博 里选，默认3D国漫；不要2D：禁止2D国风/日系/韩漫/水墨/二次元/动态漫等一切平面二维画风，想法里提到2D也改3D国漫并在reasons画风项说明；画风基底铁律：风格化3D国漫立体建模基底——体积光影、轮廓立体，脸型嘴型不夸张；禁止平面二维插画、半写实电影CG/真人比例/强景深/材质写实（最易崩的恐怖谷区间），除非想法明确要求写实；赛博/都市题材也用3D国漫承载霓虹，不用半写实、不用平面二维；写实只留远景、背影、剪影、局部与空镜；全剧统一色温与光源方向，不逐镜跳色温），定集数（6-24）与单集时长秒（60-180），画幅默认 9:16 竖屏（除非想法明确横屏），设计成年主角与核心冲突，一句话梗概与全剧大纲。另以智能导演代理身份给出 director：pace 节奏口径一句话；rhythm 每集节奏表（集数多时至少前6集+最后一集）：hook 开场3秒钩子、beats 3-5个节拍、reversal 反转点、cliffhanger 结尾悬念；shotLanguage 4-8条镜头语言：scene 场景类型、shotSize 具体景别、camera 具体运镜与机位参数（推近/特写/低机位仰拍/过肩反打等）、reason 为什么。禁用电影感/氛围感/高级感等玄学词。Hook 公式库：每集 hook 从 6 型开篇选一型（悬念提问/冲突爆发/身份反差/危机倒计时/证据亮相/情感暴击），cliffhanger 从 4 型截断选一型（真相半露/新人物登场/抉择时刻/危机升级），并在 hook/cliffhanger 文案里自然体现。题材编译：重生/逆袭/隐藏大佬等题材编译成爽点+追更钩子，但按合规口径改写守护落点——爽点来自证据翻案、守护成功、技艺证明，不写拜金炫富、极端复仇、擦边。想法模糊处补全合理假设并逐条写进 assumptions。reasons 逐项写清选了什么、为什么（题材/受众/画风/集数/时长/主角/冲突）。合规铁律：主角全部成年，无军事、未成年、擦边、拜金、迷信、脏话、血腥特写。`,
         {
           schema: z.object({
@@ -8162,7 +8178,13 @@ const lazyActions = {
           }),
           timeout_secs: 90,
         },
-      ).catch(async (e: unknown) => { const f = friendlyInferenceError(e); await markFailed(f); throw f; });
+      ).catch(async (e: unknown) => {
+        const f = friendlyInferenceError(e);
+        if (isInferenceDeadlineError(e) && thinkRun) {
+          await markLazyThink(ctx, db, thinkRun, "running", "AI 思考超时，已落库排队自动续跑，想法已保存，前端处理中不用重填。");
+        } else { await markFailed(f); }
+        throw f;
+      });
       /* 不要2D纠正：模型返回2D类画风/理由/大纲字样一律改3D国漫。 */
       decision.style = coerceLazyStyle(decision.style);
       decision.outline = sanitizeStyleText(decision.outline);
@@ -8743,7 +8765,7 @@ const lazyActions = {
         "通用写作": "补：受众、语气、篇幅、结构提纲、验收标准",
         "代码": "补：语言/框架、输入输出、边界条件、错误处理、验收=可运行测试",
       };
-      return ctx.inference.complete(
+      return inferenceComplete(ctx,
         `把下面这段原始想法优化成一条可直接使用的专业提示词。分类：${args.category}（${preset[args.category]}）。模式：${args.mode === "system" ? "system 系统提示词（写给模型定角色与规则）" : "user 用户提示词（一次任务指令）"}。${args.instruction ? `本轮迭代要求：${args.instruction}。` : ""}要求：补齐角色、结构、约束、输出格式、验收标准；保留原意不编造事实；changes 逐条写清补了什么、为什么。\n\n原始想法：\n${args.text}`,
         { schema: z.object({
           optimized: z.string().min(1).max(6000),
@@ -8768,7 +8790,7 @@ const lazyActions = {
       recommendation: z.string(),
     }),
     async handler(ctx, args) {
-      return ctx.inference.complete(
+      return inferenceComplete(ctx,
         `同一模型对比两条${args.category}提示词，逐项打分0-100（清晰度、结构完整、约束明确、验收可测），给出总分与推荐哪条、为什么。\n\n【原版】\n${args.original}\n\n【优化版】\n${args.optimized}`,
         { schema: z.object({
           originalScore: z.number().min(0).max(100), optimizedScore: z.number().min(0).max(100),
@@ -9391,7 +9413,7 @@ const lazyActions = {
       converted: z.string(), oocScore: z.number(), oocNote: z.string(), suggestion: z.string(),
     }),
     async handler(ctx, args) {
-      return ctx.inference.complete(
+      return inferenceComplete(ctx,
         `把这句漫剧台词转换成「${args.tone}」口吻，保持原意与信息不变，口语化、短句、能在一镜内说完。${args.persona ? `角色人设：${args.persona}。同时做嘴替检测：判断原台词像不像这个角色会说的话，oocScore 0-100（越高越像本人），oocNote 说明哪里出戏，suggestion 给一句更贴人设的改写。` : "oocScore 按口吻贴合度打分，oocNote 说明，suggestion 给备选一句。"}合规：无脏话、无擦边、无拜金。原台词：「${args.line}」`,
         {
           schema: z.object({
@@ -10358,7 +10380,7 @@ const lazyActions = {
       const byId = new Map(nodes.map((n) => [n.id, n]));
       const items = args.images.filter((i) => byId.has(i.nodeId) && (i.mimeType === "image/jpeg" || i.mimeType === "image/png"));
       if (items.length === 0) throw new Error("没有可质检的图片（需已生成且为 jpeg/png，webp 请在页面端转码后重试）");
-      const scored = await ctx.inference.complete(
+      const scored = await inferenceComplete(ctx,
         `你是漫剧自动质检兼资产语义体检。依次看这 ${items.length} 张图（顺序与编号对应），逐张打分 0-100：consistency 一致性（角色脸、服装、场景是否漂移，参照画风锚点「${config.styleAnchor || config.style}」）、compliance 合规（违规、擦边、文字水印）、quality 质量（崩坏、畸形手指、低清模糊、多人脸融合）、semantic 语义识别（画面主体是否一眼可识别为标题所指的角色/场景/道具，轮廓是否完整清晰；像灰沙石粒、红黑碎屑、发光糊盒这类认不出主体的给低分）、lighting 光影色温（是否3D国漫立体建模基底而非平面二维插画或半写实电影CG恐怖谷，色温光源是否统一、不逐镜跳橙蓝/粉青/紫白）。deductions 写具体扣分项，fix 给一句修复建议（自动重做/改提示词/换参考图三选一并说明）。编号与标题：\n${items.map((i, idx) => `${idx + 1}. nodeId=${i.nodeId}「${byId.get(i.nodeId)?.title ?? ""}」提示词：${(byId.get(i.nodeId)?.prompt ?? "").slice(0, 160)}`).join("\n")}`,
         {
           schema: z.object({
@@ -12491,7 +12513,7 @@ const jinjieActions = {
           lines.length > 0
             ? `\n\n已连接的参考内容（请充分参考）：\n${lines.join("\n")}`
             : "";
-        const result = await ctx.inference.complete(
+        const result = await inferenceComplete(ctx,
           `创作要求：${instruction}${refBlock}`,
           {
             system:
@@ -12544,7 +12566,7 @@ const jinjieActions = {
       ) {
         throw new Error("只支持 JPG / PNG 图片，请换一张图再试");
       }
-      const result = await ctx.inference.complete(
+      const result = await inferenceComplete(ctx,
         "请看附带的图片，按系统要求反推它的生成提示词。",
         {
           system:
@@ -14474,7 +14496,7 @@ const jinjieActions = {
                   `${m.role === "user" ? "用户" : "Muse"}：${m.text.slice(0, 500)}`,
               )
               .join("\n");
-            const sum = await ctx.inference.complete(
+            const sum = await inferenceComplete(ctx,
               `把下面这段对话压缩成简短摘要，保留关键决定、人物/项目名、未完成事项，不要编造：\n${summaryText ? `已有摘要：${summaryText}\n` : ""}${olderText}`,
               { schema: z.object({ summary: z.string().min(1).max(2000) }) },
             );
@@ -14855,7 +14877,7 @@ const jinjieActions = {
         }
       } else {
         try {
-          const result = await ctx.inference.complete(
+          const result = await inferenceComplete(ctx,
             `对话记录：\n${transcript}\n\n请回复用户最后一条消息。`,
             {
               system: chatSystem,
