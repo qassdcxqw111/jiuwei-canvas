@@ -10494,6 +10494,295 @@ const lazyActions = {
     },
   }),
 
+  /* 补连线（2027-01-02 连线看不见修复）：自动连线数据其实
+     一直在（存量两项目 185/176 条），问题在渲染；但缺失/
+     不全的项目给一键补齐入口。按资产出场关系（分镜图
+     assetNames 点名，角色≤2+场景≤1+道具≤1 与生成门禁同
+     口径）+ 懒人流水线链（故事→托管说明→大纲→剧本→
+     资产清单→资产、角色锁定→资产/出场分镜、分镜表→
+     分镜图→视频、配音→视频、视频→成片→发布、字幕→
+     成片、剧本→过审预检）幂等补线：已有线（任一方向）
+     不重复建。只补线，不改节点内容、不触发生成、不花
+     额度。返回新增条数与补后总线数、孤立节点数。 */
+  jjCanvasRepairEdges: defineAction({
+    description:
+      "补连线：按资产出场关系（角色四视图/面部特写/场景/道具资产→其出场分镜图，角色锁定→资产与出场分镜）与懒人流水线链（故事→托管说明→大纲→剧本→资产清单→资产、分镜表→分镜图→视频、配音→视频、视频→成片→发布文案）幂等补齐项目缺失的自动连线，已有线不重复建，重复调用新增为0。只补线不改节点内容、不触发生成、不花额度；返回新增条数、补后连线总数与孤立节点数。",
+    request: z.object({ projectId: z.number() }),
+    response: z.object({
+      ok: z.boolean(),
+      added: z.number(),
+      totalEdges: z.number(),
+      orphanCount: z.number(),
+      message: z.string(),
+      details: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const nodes = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId));
+      const edgeRows = await db
+        .select()
+        .from(schema.jjEdges)
+        .where(eq(schema.jjEdges.projectId, args.projectId));
+      const edgeSet = new Set<string>();
+      for (const e of edgeRows) {
+        edgeSet.add(`${e.fromNodeId}->${e.toNodeId}`);
+        edgeSet.add(`${e.toNodeId}->${e.fromNodeId}`);
+      }
+      const details: string[] = [];
+      let added = 0;
+      const ensure = async (fromId: number, toId: number, why: string) => {
+        if (fromId === toId) return;
+        const key = `${fromId}->${toId}`;
+        if (edgeSet.has(key)) return;
+        await db.insert(schema.jjEdges).values({
+          projectId: args.projectId,
+          fromNodeId: fromId,
+          toNodeId: toId,
+        });
+        edgeSet.add(key);
+        edgeSet.add(`${toId}->${fromId}`);
+        added += 1;
+        if (details.length < 60) details.push(why);
+      };
+      const roleOf = (n: (typeof nodes)[number]) =>
+        parseSettings(n)["lazyRole"] ?? "";
+      const epOf = (n: (typeof nodes)[number]) => {
+        const v = Number(parseSettings(n)["lazyEpisode"] ?? "");
+        if (Number.isFinite(v) && v > 0) return v;
+        const m = n.title.match(/第(\d+)集/);
+        return m ? Number(m[1]) : 0;
+      };
+      const shotOf = (n: (typeof nodes)[number]) => {
+        const v = Number(parseSettings(n)["shot"] ?? "");
+        if (Number.isFinite(v) && v > 0) return v;
+        const m = n.title.match(/镜(\d+)/);
+        return m ? Number(m[1]) : 0;
+      };
+      const nameOf = (n: (typeof nodes)[number]) => {
+        const st = parseSettings(n);
+        if (st["assetName"]) return st["assetName"];
+        return n.title
+          .trim()
+          .replace(/^资产·/, "")
+          .replace(/^角色锁定·/, "")
+          .replace(/^四视图·/, "")
+          .replace(/·面部特写$/, "");
+      };
+      const byRole = (role: string) => nodes.filter((n) => roleOf(n) === role);
+      const byTitle = (re: RegExp) =>
+        nodes.filter((n) => re.test(n.title.trim()));
+      const stories = [...byRole("story"), ...byTitle(/^懒人故事输入$/)].filter(
+        (n, i, a) => a.indexOf(n) === i,
+      );
+      const guides = byRole("guide").length
+        ? byRole("guide")
+        : byTitle(/懒人托管说明/);
+      const outlines = byRole("outline").length
+        ? byRole("outline")
+        : byTitle(/全剧大纲/);
+      const scripts = byRole("script").length
+        ? byRole("script")
+        : byTitle(/集剧本·/);
+      const assetLists = byRole("asset-list").length
+        ? byRole("asset-list")
+        : byTitle(/^资产清单·/);
+      const assets = nodes.filter((n) => {
+        const st = parseSettings(n);
+        return (
+          n.kind === "image" &&
+          (st["lazyRole"] === "asset" || n.title.trim().startsWith("资产·"))
+        );
+      });
+      const faceViews = nodes.filter(
+        (n) =>
+          parseSettings(n)["lazyRole"] === "face-view" ||
+          /^四视图·.+面部特写$/.test(n.title.trim()),
+      );
+      const packNodes = nodes.filter(
+        (n) =>
+          parseSettings(n)["lazyRole"] === "character-pack" ||
+          n.title.trim().startsWith("角色锁定·"),
+      );
+      const storyboards = byRole("storyboard").length
+        ? byRole("storyboard")
+        : byTitle(/集分镜表·/);
+      const shotImages = nodes.filter((n) => {
+        const st = parseSettings(n);
+        return (
+          n.kind === "image" &&
+          (st["lazyRole"] === "shot-image" || /分镜图/.test(n.title))
+        );
+      });
+      const shotVideos = nodes.filter(
+        (n) =>
+          n.kind === "video" &&
+          (parseSettings(n)["lazyRole"] === "shot-video" ||
+            /集镜\d+视频/.test(n.title)),
+      );
+      const shotAudios = nodes.filter(
+        (n) =>
+          n.kind === "audio" &&
+          (parseSettings(n)["lazyRole"] === "shot-audio" ||
+            /集镜\d+配音/.test(n.title)),
+      );
+      const finals = nodes.filter(
+        (n) =>
+          parseSettings(n)["lazyRole"] === "final" ||
+          /集成片·/.test(n.title),
+      );
+      const subtitles = byRole("subtitle").length
+        ? byRole("subtitle")
+        : byTitle(/集字幕·/);
+      const publishes = byRole("publish").length
+        ? byRole("publish")
+        : byTitle(/集发布文案·/);
+      const compliances = byRole("compliance").length
+        ? byRole("compliance")
+        : byTitle(/集过审预检·/);
+      const worldviews = byTitle(/世界观/);
+      const novels = byTitle(/小说中间层|小说稿|小说·/);
+
+      /* 流水线主链 */
+      for (const st of stories)
+        for (const g of guides)
+          await ensure(st.id, g.id, `故事输入→托管说明「${g.title}」`);
+      for (const g of guides)
+        for (const o of outlines)
+          await ensure(g.id, o.id, `托管说明→大纲「${o.title}」`);
+      for (const w of worldviews)
+        for (const nv of novels)
+          await ensure(w.id, nv.id, `世界观→小说「${nv.title}」`);
+      for (const o of outlines)
+        for (const sc of scripts)
+          await ensure(o.id, sc.id, `大纲→剧本「${sc.title}」`);
+      for (const nv of novels)
+        for (const sc of scripts)
+          await ensure(nv.id, sc.id, `小说→剧本「${sc.title}」`);
+      for (const sc of scripts) {
+        for (const al of assetLists)
+          await ensure(sc.id, al.id, `剧本→资产清单「${al.title}」`);
+        for (const sb of storyboards)
+          if (!epOf(sb) || !epOf(sc) || epOf(sb) === epOf(sc))
+            await ensure(sc.id, sb.id, `剧本→分镜表「${sb.title}」`);
+        for (const cp of compliances)
+          if (!epOf(cp) || !epOf(sc) || epOf(cp) === epOf(sc))
+            await ensure(sc.id, cp.id, `剧本→过审预检「${cp.title}」`);
+      }
+      for (const al of assetLists)
+        for (const a of assets)
+          await ensure(al.id, a.id, `资产清单→资产「${a.title}」`);
+      for (const a of assets)
+        for (const sb of storyboards)
+          await ensure(a.id, sb.id, `资产「${a.title}」→分镜表`);
+      /* 角色锁定→同名资产；资产→同名面部特写 */
+      for (const pk of packNodes)
+        for (const a of assets)
+          if (nameOf(pk) && nameOf(pk) === nameOf(a))
+            await ensure(pk.id, a.id, `角色锁定「${nameOf(pk)}」→资产`);
+      for (const a of assets)
+        for (const fv of faceViews)
+          if (nameOf(a) && nameOf(a) === nameOf(fv))
+            await ensure(a.id, fv.id, `资产「${nameOf(a)}」→面部特写`);
+      /* 资产/面部特写/角色锁定→出场分镜图（assetNames 点名，
+         无点名信息时回退到分镜提示词/正文提到资产名） */
+      const assetByName = new Map(assets.map((a) => [nameOf(a), a]));
+      const faceByName = new Map(faceViews.map((f) => [nameOf(f), f]));
+      const packByName = new Map(packNodes.map((pk) => [nameOf(pk), pk]));
+      for (const shot of shotImages) {
+        const listed = (parseSettings(shot)["assetNames"] ?? "")
+          .split("、")
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const names = listed.length
+          ? listed
+          : [...assetByName.keys()].filter(
+              (nm) =>
+                nm.length >= 2 &&
+                (shot.prompt.includes(nm) || shot.content.includes(nm)),
+            );
+        const caps: Record<string, number> = {
+          character: 2,
+          scene: 1,
+          prop: 1,
+        };
+        const used: Record<string, number> = {};
+        for (const nm of names) {
+          const a = assetByName.get(nm);
+          const t =
+            (a && parseSettings(a)["assetType"]) ||
+            (packByName.has(nm) ? "character" : "prop");
+          used[t] = (used[t] ?? 0) + 1;
+          if ((used[t] ?? 0) > (caps[t] ?? 1)) continue;
+          if (a)
+            await ensure(a.id, shot.id, `资产「${nm}」→分镜图「${shot.title}」`);
+          const fv = faceByName.get(nm);
+          if (fv)
+            await ensure(fv.id, shot.id, `面部特写「${nm}」→分镜图「${shot.title}」`);
+          const pk = packByName.get(nm);
+          if (pk)
+            await ensure(pk.id, shot.id, `角色锁定「${nm}」→分镜图「${shot.title}」`);
+        }
+      }
+      /* 逐镜链：分镜表→分镜图→视频、配音→视频、视频→成片 */
+      for (const sb of storyboards)
+        for (const si of shotImages)
+          if (!epOf(sb) || !epOf(si) || epOf(sb) === epOf(si))
+            await ensure(sb.id, si.id, `分镜表→分镜图「${si.title}」`);
+      for (const si of shotImages)
+        for (const sv of shotVideos)
+          if (
+            shotOf(si) > 0 &&
+            shotOf(si) === shotOf(sv) &&
+            (!epOf(si) || !epOf(sv) || epOf(si) === epOf(sv))
+          )
+            await ensure(si.id, sv.id, `分镜图→视频「${sv.title}」`);
+      for (const sa of shotAudios)
+        for (const sv of shotVideos)
+          if (
+            shotOf(sa) > 0 &&
+            shotOf(sa) === shotOf(sv) &&
+            (!epOf(sa) || !epOf(sv) || epOf(sa) === epOf(sv))
+          )
+            await ensure(sa.id, sv.id, `配音→视频「${sv.title}」`);
+      for (const sv of shotVideos)
+        for (const f of finals)
+          if (!epOf(f) || !epOf(sv) || epOf(f) === epOf(sv))
+            await ensure(sv.id, f.id, `视频「${sv.title}」→成片`);
+      for (const sub of subtitles)
+        for (const f of finals)
+          if (!epOf(f) || !epOf(sub) || epOf(f) === epOf(sub))
+            await ensure(sub.id, f.id, `字幕→成片「${f.title}」`);
+      for (const f of finals)
+        for (const pb of publishes)
+          if (!epOf(f) || !epOf(pb) || epOf(f) === epOf(pb))
+            await ensure(f.id, pb.id, `成片→发布文案「${pb.title}」`);
+
+      const connected = new Set<number>();
+      for (const key of edgeSet) {
+        const [a, b] = key.split("->").map(Number);
+        if (a) connected.add(a);
+        if (b) connected.add(b);
+      }
+      const orphans = nodes.filter((n) => !connected.has(n.id));
+      const totalEdges = edgeRows.length + added;
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        added,
+        totalEdges,
+        orphanCount: orphans.length,
+        details,
+        message:
+          added > 0
+            ? `补连线完成：新增 ${added} 条，连线共 ${totalEdges} 条${orphans.length ? `，仍有 ${orphans.length} 个孤立节点（${orphans.slice(0, 3).map((n) => n.title || n.id).join("、")}）` : "，没有孤立节点"}。已切到「连线·全部」，线和箭头都看得见。`
+            : `连线已齐：共 ${totalEdges} 条，没有缺失可补${orphans.length ? `（${orphans.length} 个孤立节点不在流水线关系里：${orphans.slice(0, 3).map((n) => n.title || n.id).join("、")}）` : ""}。已切到「连线·全部」。`,
+      };
+    },
+  }),
+
   jjLazyQcImages: defineAction({
     description:
       "自动质检+资产语义体检：对懒人模式已生成的资产/分镜图逐张视觉打分（一致性=角色脸/服装/场景漂移，合规，质量=崩坏/畸形/低清，语义识别=资产主体是否一眼可识别为标题所指、轮廓完整、无颗粒噪点碎屑糊成一团，光影色温=是否与全剧统一色温光源一致、不跳橙蓝粉青紫白、非半写实恐怖谷）。任一低于阈值精准标出哪张哪项扣分与修复建议，不合格资产生成时自动跳过不连下游；合格自动标通过。图片像素由客户端内联传入。分数写回节点设置，审核关直接显示。",

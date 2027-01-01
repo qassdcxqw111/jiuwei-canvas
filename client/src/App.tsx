@@ -144,7 +144,7 @@ const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
   },
   {
     heading: "怎么连线",
-    body: "每个节点左右两侧中间各有一个小圆点。按住圆点往外拉，拉到另一个节点上松手，就连上了，作用和 @ 一样：被连过来的节点是参考。把线拉到画布空白处松手，会弹出菜单，可以直接在那儿新建一个节点并自动连好。一对节点之间只留一根线，方向按先连的那根算：已经连过的两个节点再连（包括反着连）不会多出一根，也不会掉头。连线永远从节点的右侧圆点出、左侧圆点进，拖动节点也不会换边。想删连线：点一下那条线，它会变红、点击处出现白色圆圈剪刀，点剪刀就删；也可以直接双击那条线删除。新建节点的列表只在双击画布空白处时出现，双击连线不会弹。",
+    body: "每个节点左右两侧中间各有一个小圆点。按住圆点往外拉，拉到另一个节点上松手，就连上了，作用和 @ 一样：被连过来的节点是参考。把线拉到画布空白处松手，会弹出菜单，可以直接在那儿新建一个节点并自动连好。一对节点之间只留一根线，方向按先连的那根算：已经连过的两个节点再连（包括反着连）不会多出一根，也不会掉头。连线永远从节点的右侧圆点出、左侧圆点进，拖动节点也不会换边。想删连线：点一下那条线，它会变红、点击处出现白色圆圈剪刀，点剪刀就删；也可以直接双击那条线删除。连线默认全部展开、亮色带箭头，缩放再小也看得见；底部「连线·全部」按钮可切只看选中节点链路或隐藏。自动连线缺失时点底部「补连线」，按资产出场关系和流水线链幂等补齐，只补线不改内容不生成。新建节点的列表只在双击画布空白处时出现，双击连线不会弹。",
   },
   {
     heading: "怎么点生成",
@@ -4979,6 +4979,18 @@ const KIND_DOT: Record<Kind, string> = {
   search: "#4fae7d",
 };
 
+/* 连线专用亮色（2027-01-02 连线看不见修复）：深色画布上用
+   高对比亮色，与 KIND_DOT 的柔和点色分开；线宽走
+   non-scaling-stroke 屏幕恒定像素，缩放再小也不消失。 */
+const EDGE_COLOR: Record<Kind, string> = {
+  text: "#e5e7eb",
+  image: "#2dd4bf",
+  video: "#f472b6",
+  audio: "#fbbf24",
+  stage3d: "#a78bfa",
+  search: "#4ade80",
+};
+
 function collapseSummary(s: string, max = 140): string {
   const flat = s.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
@@ -7483,7 +7495,7 @@ function Canvas({
      全部→链路（只显选中节点上下游）→关，选择按项目记住。 */
   const [edgeMode, setEdgeMode] = useState<"focus" | "all" | "off">(() => {
     try {
-      const saved = localStorage.getItem(`jiuwei.edgeMode.${projectId}`);
+      const saved = localStorage.getItem(`jiuwei.edgeMode.v2.${projectId}`);
       if (saved === "focus" || saved === "all" || saved === "off")
         return saved;
     } catch { /* 存不了就默认全部 */ }
@@ -7492,7 +7504,7 @@ function Canvas({
   const applyEdgeMode = (m: "focus" | "all" | "off") => {
     setEdgeMode(m);
     try {
-      localStorage.setItem(`jiuwei.edgeMode.${projectId}`, m);
+      localStorage.setItem(`jiuwei.edgeMode.v2.${projectId}`, m);
     } catch { /* 记不住不影响本次 */ }
   };
   const cycleEdgeMode = () =>
@@ -9590,6 +9602,26 @@ function Canvas({
       setFourViewBusy(false);
     }
   };
+  /* 补连线（2027-01-02）：按资产出场关系与懒人流水线链
+     幂等补齐缺失连线，只补线不改内容不生成。补完切到
+     「连线·全部」让用户立刻看见。 */
+  const [repairBusy, setRepairBusy] = useState(false);
+  const runRepairEdges = async () => {
+    if (repairBusy) return;
+    setRepairBusy(true);
+    try {
+      const r = await api.jjCanvasRepairEdges({ projectId });
+      applyEdgeMode("all");
+      invalidate();
+      setNotice(r.message);
+    } catch (e) {
+      setNotice(
+        `补连线失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+    } finally {
+      setRepairBusy(false);
+    }
+  };
   const createGroupFromSel = async () => {
     if (selNodes.length === 0) {
       setNotice("先框选要分组的节点（左下角「框选」或 Shift 拖动），再建分组");
@@ -10387,6 +10419,15 @@ function Canvas({
         >
           {fourViewBusy ? "补四视图中…" : "补四视图"}
         </button>
+        <button
+          type="button"
+          aria-label="补连线：按资产出场关系和流水线链补齐缺失的自动连线，已有线不重复，只补线不改内容不生成"
+          disabled={repairBusy}
+          onClick={() => void runRepairEdges()}
+          className="rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-semibold text-[var(--accent)] shadow disabled:opacity-50"
+        >
+          {repairBusy ? "补连线中…" : "补连线"}
+        </button>
         <span aria-label="画布流水线定位：资产分镜预演成片阶段"
           className="whitespace-nowrap rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-semibold text-[var(--accent)] shadow">
           流水线：世界观→小说→剧本→资产→分镜→预演→成片
@@ -10407,7 +10448,7 @@ function Canvas({
             <span key={k} className="flex items-center gap-1">
               <span
                 className="inline-block h-0.5 w-4 rounded"
-                style={{ background: KIND_DOT[k] }}
+                style={{ background: EDGE_COLOR[k] }}
                 aria-hidden="true"
               />
               {KIND_LABEL[k]}连线
@@ -11085,7 +11126,7 @@ function Canvas({
               /* 闪退修复：两端都远离视口的连线不渲染（选中线除外），
                  大项目不再全量画几百条 SVG 路径。 */
               if (edge.id !== selectedEdgeId) {
-                const em = boardSize.w < 768 ? 400 : 900;
+                const em = boardSize.w < 768 ? 1200 : 1600;
                 const ex1 = (0 - view.x) / view.k - em;
                 const ey1 = (0 - view.y) / view.k - em;
                 const ex2 = (boardSize.w - view.x) / view.k + em;
@@ -11133,8 +11174,8 @@ function Canvas({
                   from.title.trim().startsWith("资产·") ||
                   from.title.trim().startsWith("四视图·"));
               const edgeColor = isAssetEdge
-                ? "#1e9bff"
-                : KIND_DOT[from.kind];
+                ? "#38bdf8"
+                : EDGE_COLOR[from.kind];
               const touchesFocus =
                 edgeDrag != null &&
                 (edge.fromNodeId === edgeDrag.fromId ||
@@ -11202,23 +11243,46 @@ function Canvas({
                       );
                     }}
                   />
+                  {/* 深色描边衬底：亮线压在节点/图片上也分得开 */}
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke="#05070b"
+                    strokeWidth={active ? 6 : 5}
+                    vectorEffect="non-scaling-stroke"
+                    strokeLinecap="round"
+                    opacity={0.55}
+                    style={{ pointerEvents: "none" }}
+                  />
                   <path
                     d={d}
                     fill="none"
                     stroke={active ? "#ef4444" : edgeColor}
-                    strokeWidth={active ? 2.6 : isAssetEdge ? 2 : 1.8}
+                    strokeWidth={
+                      active
+                        ? 3.6
+                        : selectedId != null &&
+                            inChain(edge.fromNodeId) &&
+                            inChain(edge.toNodeId)
+                          ? 3.2
+                          : isAssetEdge
+                            ? 2.8
+                            : 2.4
+                    }
+                    vectorEffect="non-scaling-stroke"
+                    strokeLinecap="round"
                     opacity={
                       active || touchesFocus
                         ? 1
                         : anyFocus
-                          ? 0.18
+                          ? 0.4
                           : selectedId != null &&
                               !(
                                 inChain(edge.fromNodeId) &&
                                 inChain(edge.toNodeId)
                               )
-                            ? 0.12
-                            : 0.9
+                            ? 0.45
+                            : 0.95
                     }
                     style={{ pointerEvents: "none" }}
                   >
@@ -11226,18 +11290,48 @@ function Canvas({
                       {`${nodeLabel(from)}（${KIND_LABEL[from.kind]}）→ ${nodeLabel(to)}（${KIND_LABEL[to.kind]}）`}
                     </title>
                   </path>
+                  {/* 箭头：尺寸按 1/k 换算，屏幕上恒定约 11px，
+                      全图适配时方向也看得清。 */}
+                  {(() => {
+                    const tip = anchorFor(to, "in");
+                    const L = 11 / view.k;
+                    const W = 5 / view.k;
+                    return (
+                      <polygon
+                        points={`${tip.x - 1 / view.k},${tip.y} ${tip.x - 1 / view.k - L},${tip.y - W} ${tip.x - 1 / view.k - L},${tip.y + W}`}
+                        fill={active ? "#ef4444" : edgeColor}
+                        stroke="#05070b"
+                        strokeWidth={1}
+                        vectorEffect="non-scaling-stroke"
+                        opacity={
+                          anyFocus && !touchesFocus
+                            ? 0.4
+                            : selectedId != null &&
+                                !active &&
+                                !(
+                                  inChain(edge.fromNodeId) &&
+                                  inChain(edge.toNodeId)
+                                )
+                              ? 0.45
+                              : 1
+                        }
+                        style={{ pointerEvents: "none" }}
+                      />
+                    );
+                  })()}
                   {/* 流动光效：默认关；节点/连线多时自动降级不渲染，
                       系统开了减少动态效果时 CSS 也会停掉动画。 */}
                   {flowAnim && edges.length <= 80 && nodes.length <= 120 ? (
                     <path
                       d={d}
                       fill="none"
-                      stroke={KIND_DOT[from.kind]}
-                      strokeWidth={2.6}
+                      stroke={EDGE_COLOR[from.kind]}
+                      strokeWidth={3}
+                      vectorEffect="non-scaling-stroke"
                       pathLength={100}
                       className="edge-pulse"
                       opacity={0.85}
-                      style={{ pointerEvents: "none", color: KIND_DOT[from.kind] }}
+                      style={{ pointerEvents: "none", color: EDGE_COLOR[from.kind] }}
                     />
                   ) : null}
                 </g>
