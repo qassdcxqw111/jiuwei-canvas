@@ -177,7 +177,7 @@ const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
   },
   {
     heading: "四层治理：画风基底 / 参考上限 / 泳道链路 / 避坑改镜（自主调动）",
-    body: "针对半写实糊脸、资产全量连线蜘蛛网、移动端满屏乱线：①画风基底默认风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），半写实电影CG只留远景背影剪影空镜，全剧统一色温；懒人模式选写实真人感/赛博会有风险提示，近景自动风格化。②每镜参考上限角色1-2+场景1+道具1（总量≤4），生成时超限与未过体检（失败/驳回/语义识别不合格）的参考自动跳过并在节点说明点名；自动质检新增语义识别（主体一眼可认、无颗粒碎屑）与光影色温两项。③画布连线默认「连线·链路」：跨镜资产线隐藏，只显选中节点的上下游链路（没选中只留分镜图→视频短链），点按钮循环全部/关；分镜表新增泳道视图逐镜一行（资产标签→分镜图→视频→配音），手机打开多镜项目默认先看泳道，底部工具条改单行横滑。④体检新增参考超限、资产未过体检连下游、多人暗光近景、半写实基底、空视频全量挂线五类检查，面板里「自动修复」一键参考瘦身连线+避坑改镜+画风基底条款；懒人托管与对话会自主调动这套（开工先风险修复、资产先行、体检红点清零才生成视频），不用逐个点。",
+    body: "针对半写实糊脸、资产全量连线蜘蛛网、移动端满屏乱线：①画风基底默认风格化漫画（2D/国漫/赛璐璐/三渲二/厚涂/风格化3D），半写实电影CG只留远景背影剪影空镜，全剧统一色温；懒人模式选写实真人感/赛博会有风险提示，近景自动风格化。②每镜参考上限角色1-2+场景1+道具1（总量≤4），生成时超限与未过体检（失败/驳回/语义识别不合格）的参考自动跳过并在节点说明点名；自动质检新增语义识别（主体一眼可认、无颗粒碎屑）与光影色温两项。③画布默认全景连线（用户参考图定版）：打开带资产+多镜的项目自动排成左角色四视图资产、右分镜图、蓝线全量展开成网，角色资产默认生成前后左右四视图设定图（正/左/右/背全身+面部特写同图），存量资产点画布底部「补四视图」一键补齐并连到出场分镜；连线按钮可切「链路」（只显选中节点上下游）或关，分镜表泳道视图逐镜一行保留，底部工具条单行横滑。④体检新增参考超限、资产未过体检连下游、多人暗光近景、半写实基底、空视频全量挂线五类检查，面板里「自动修复」一键参考瘦身连线+避坑改镜+画风基底条款；懒人托管与对话会自主调动这套（开工先风险修复、资产先行、体检红点清零才生成视频），不用逐个点。",
   },
   {
     heading: "搜索跳转、小地图、分镜表、体检与拆网格/截帧/尾帧续接",
@@ -7265,13 +7265,28 @@ function Canvas({
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [assetsOpen, setAssetsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
-  /* 连线三档（2027-01-01 四层治理·信息架构）：默认「链路」——
-     跨镜/资产全量连线默认隐藏，只显示当前选中节点的上下游链路；
-     没选中时只留分镜图→视频、配音→视频的本镜短链，不铺蜘蛛网。
-     点按钮循环 链路→全部→关。 */
-  const [edgeMode, setEdgeMode] = useState<"focus" | "all" | "off">("focus");
+  /* 连线三档（2027-01-01 用户参考图定版）：默认「全部」——
+     左资产右分镜、连线全量展开成网，一眼看清谁连谁（生成时
+     参考门禁仍裁剪，显示全量不等于喂全量）。点按钮循环
+     全部→链路（只显选中节点上下游）→关，选择按项目记住。 */
+  const [edgeMode, setEdgeMode] = useState<"focus" | "all" | "off">(() => {
+    try {
+      const saved = localStorage.getItem(`jiuwei.edgeMode.${projectId}`);
+      if (saved === "focus" || saved === "all" || saved === "off")
+        return saved;
+    } catch { /* 存不了就默认全部 */ }
+    return "all";
+  });
+  const applyEdgeMode = (m: "focus" | "all" | "off") => {
+    setEdgeMode(m);
+    try {
+      localStorage.setItem(`jiuwei.edgeMode.${projectId}`, m);
+    } catch { /* 记不住不影响本次 */ }
+  };
   const cycleEdgeMode = () =>
-    setEdgeMode((m) => (m === "focus" ? "all" : m === "all" ? "off" : "focus"));
+    applyEdgeMode(
+      edgeMode === "all" ? "focus" : edgeMode === "focus" ? "off" : "all",
+    );
   const [flowAnim, setFlowAnim] = useState(false);
   const [confirmTidy, setConfirmTidy] = useState(false);
   const [undoMoves, setUndoMoves] = useState<{
@@ -9178,27 +9193,57 @@ function Canvas({
      资产一列），右侧分镜图多列、视频/配音/文本靠右，中间留
      大片空档让连线全量展开成网。只改位置+连线显示模式，
      不改生成引用（参考门禁角色≤2+场景1+道具1 不变）；
-     链路/泳道模式保留可切换，整理可撤销。 */
-  const panoramaLayout = () => {
+     链路/泳道模式保留可切换，整理可撤销。打开带资产+多镜
+     的项目时自动排一次（见下方 panoramaAuto），之后尊重
+     用户自己的排布，点「全景连线」可随时重排。 */
+  const panoramaParts = () => {
     const st = (n: (typeof nodes)[number]) => parseSettings(n);
     const isAsset = (n: (typeof nodes)[number]) =>
-      st(n)["lazyRole"] === "asset" ||
-      n.title.trim().startsWith("资产·") ||
-      Boolean(st(n)["assetType"]);
-    const charAssets = nodes.filter(
-      (n) => isAsset(n) && (st(n)["assetType"] ?? "character") === "character",
-    );
-    const faceViews = nodes.filter((n) => st(n)["lazyRole"] === "face-view");
-    const otherAssets = nodes.filter(
-      (n) => isAsset(n) && (st(n)["assetType"] ?? "character") !== "character",
-    );
+      n.kind === "image" &&
+      (st(n)["lazyRole"] === "asset" ||
+        n.title.trim().startsWith("资产·") ||
+        Boolean(st(n)["assetType"]));
+    const charAssets = nodes
+      .filter(
+        (n) =>
+          isAsset(n) &&
+          st(n)["lazyRole"] !== "face-view" &&
+          (st(n)["assetType"] ?? "character") === "character",
+      )
+      .sort((a, b) => a.y - b.y || a.id - b.id);
+    const faceViews = nodes
+      .filter(
+        (n) =>
+          st(n)["lazyRole"] === "face-view" ||
+          n.title.trim().startsWith("四视图·"),
+      )
+      .sort((a, b) => a.y - b.y || a.id - b.id);
+    const otherAssets = nodes
+      .filter(
+        (n) =>
+          isAsset(n) &&
+          st(n)["lazyRole"] !== "face-view" &&
+          (st(n)["assetType"] ?? "character") !== "character",
+      )
+      .sort((a, b) => a.y - b.y || a.id - b.id);
     const shotImages = nodes
-      .filter((n) => st(n)["lazyRole"] === "shot-image")
+      .filter(
+        (n) =>
+          n.kind === "image" &&
+          (st(n)["lazyRole"] === "shot-image" || /分镜图/.test(n.title)),
+      )
       .sort(
         (a, b) =>
-          Number(st(a)["lazyEpisode"] ?? 0) - Number(st(b)["lazyEpisode"] ?? 0) ||
-          Number(st(a)["shot"] ?? 0) - Number(st(b)["shot"] ?? 0),
+          Number(st(a)["lazyEpisode"] ?? 0) -
+            Number(st(b)["lazyEpisode"] ?? 0) ||
+          Number(st(a)["shot"] ?? 0) - Number(st(b)["shot"] ?? 0) ||
+          a.id - b.id,
       );
+    return { charAssets, faceViews, otherAssets, shotImages };
+  };
+  const panoramaLayout = (auto = false) => {
+    const { charAssets, faceViews, otherAssets, shotImages } =
+      panoramaParts();
     const placed = new Set<number>();
     const moves: { id: number; x: number; y: number }[] = [];
     const placeColumn = (
@@ -9211,7 +9256,7 @@ function Canvas({
       for (const n of col) {
         moves.push({ id: n.id, x, y });
         placed.add(n.id);
-        y += TITLE_H + n.h + 48;
+        y += TITLE_H + n.h + 40;
         colW = Math.max(colW, n.w);
       }
       return col.length > 0 ? colW : 0;
@@ -9223,8 +9268,9 @@ function Canvas({
     if (faceW > 0) x += faceW + 70;
     const otherW = placeColumn(otherAssets, x);
     if (otherW > 0) x += otherW + 70;
-    /* 中间空档：连线全量展开的扇面区。 */
-    x += 900;
+    /* 中间空档：连线全量展开的扇面区（参考图那种蓝线网）。 */
+    if (charAssets.length + faceViews.length + otherAssets.length > 0)
+      x += 900;
     const rowsPerCol = 8;
     for (let c = 0; c * rowsPerCol < shotImages.length; c++) {
       const col = shotImages.slice(c * rowsPerCol, (c + 1) * rowsPerCol);
@@ -9242,11 +9288,73 @@ function Canvas({
         x += w + 70;
       }
     }
-    setEdgeMode("all");
-    void applyMoves("全景连线布局", moves).then(() => fitView());
+    applyEdgeMode("all");
+    try {
+      localStorage.setItem(`jiuwei.panoramaAuto.${projectId}`, "1");
+    } catch { /* 记不住下次再自动排一次，可撤销 */ }
+    /* 按新位置适配全图（不能用旧 nodes 坐标的 fitView，
+       那会把视图对准排版前的位置）。 */
+    const moveById = new Map(moves.map((m) => [m.id, m]));
+    const rect = boardRef.current?.getBoundingClientRect();
+    const vw = rect?.width ?? boardSize.w;
+    const vh = rect?.height ?? boardSize.h;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of nodes) {
+      const m = moveById.get(n.id);
+      const nx = m ? m.x : n.x;
+      const ny = m ? m.y : n.y;
+      minX = Math.min(minX, nx);
+      minY = Math.min(minY, ny);
+      maxX = Math.max(maxX, nx + n.w);
+      maxY = Math.max(maxY, ny + TITLE_H + n.h + 80);
+    }
+    if (Number.isFinite(minX)) {
+      const bw = Math.max(1, maxX - minX);
+      const bh = Math.max(1, maxY - minY);
+      const k = Math.min(
+        1.2,
+        Math.max(0.08, Math.min((vw - 24) / bw, (vh - 24) / bh)),
+      );
+      setView({
+        k,
+        x: (vw - bw * k) / 2 - minX * k,
+        y: (vh - bh * k) / 2 - minY * k,
+      });
+    }
+    void applyMoves("全景连线布局", moves);
     setNotice(
-      "已切到全景连线：角色资产在左、分镜图在右、连线全量显示。生成参考门禁不变（角色≤2+场景1+道具1）；点「连线·全部」可切回链路模式，整理可撤销。",
+      auto
+        ? "已按你要的全景连线打开：左边角色四视图资产、右边分镜图、连线全量展开。生成参考门禁不变（角色≤2+场景1+道具1）；不喜欢可点「撤销全景连线布局」，或点「连线·全部」切链路模式。"
+        : "已切到全景连线：角色四视图资产在左、分镜图在右、连线全量显示。生成参考门禁不变（角色≤2+场景1+道具1）；点「连线·全部」可切链路模式，整理可撤销。",
     );
+  };
+  /* 补四视图：存量角色资产统一改前后左右四视图设定图+
+     面部特写+连出场分镜（服务端 jjCanvasFourViewAssets，
+     不自动生成不花额度），补完自动全景排版。 */
+  const panoramaLayoutRef = useRef(panoramaLayout);
+  panoramaLayoutRef.current = panoramaLayout;
+  const [fourViewBusy, setFourViewBusy] = useState(false);
+  const runFourViewAssets = async () => {
+    if (fourViewBusy) return;
+    setFourViewBusy(true);
+    try {
+      const r = await api.jjCanvasFourViewAssets({ projectId });
+      invalidate();
+      setNotice(r.message);
+      if (r.ok) {
+        /* 等新节点落进查询数据后再排版，面部特写列才排得进。 */
+        window.setTimeout(() => panoramaLayoutRef.current(), 600);
+      }
+    } catch (e) {
+      setNotice(
+        `补四视图失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+    } finally {
+      setFourViewBusy(false);
+    }
   };
   const createGroupFromSel = async () => {
     if (selNodes.length === 0) {
@@ -9478,9 +9586,19 @@ function Canvas({
       run: () => setHelpOpen(true),
     },
     {
-      label: edgeMode === "focus" ? "连线：显示全部" : edgeMode === "all" ? "连线：隐藏" : "连线：只显当前链路",
-      hint: "连线按来源类型分色，图例在画布下方",
+      label: edgeMode === "all" ? "连线：只显当前链路" : edgeMode === "focus" ? "连线：隐藏" : "连线：显示全部",
+      hint: "默认全量展开成网；资产到分镜是蓝线",
       run: cycleEdgeMode,
+    },
+    {
+      label: "全景连线布局",
+      hint: "左角色四视图资产、右分镜图、连线全量展开",
+      run: () => panoramaLayout(),
+    },
+    {
+      label: "补四视图资产",
+      hint: "存量角色资产改前后左右四视图+面部特写并连出场分镜",
+      run: () => void runFourViewAssets(),
     },
     {
       label: "重置视图",
@@ -9612,22 +9730,29 @@ function Canvas({
   };
 
   const storyRows = storyboardRows(nodes, edges);
-  /* 手机默认泳道（2027-01-01 信息架构）：窄屏打开带多镜分镜的
-     项目，先看逐镜泳道而不是满屏连线蜘蛛网；每个项目每会话只
-     自动开一次，关掉后不反复弹。 */
-  const swimAutoRef = useRef(false);
+  /* 默认全景连线（2027-01-01 用户参考图定版，取代手机默认
+     泳道）：打开带资产+多镜分镜的项目，自动排成左资产
+     （四视图/面部特写/场景道具）右分镜、连线全量展开；
+     每项目只自动排一次（localStorage 记号），之后尊重用户
+     自己的排布；已经是左资产右分镜分离排布的不重复排。
+     泳道/链路模式保留，手动点分镜表/连线按钮切换。 */
+  const panoramaAutoRef = useRef(false);
   useEffect(() => {
-    if (swimAutoRef.current || nodes.length === 0) return;
-    if (typeof window === "undefined" || window.innerWidth >= 768) return;
-    const shots = nodes.filter((n) => parseSettings(n)["lazyRole"] === "shot-image" || /第\d+集镜\d+分镜图/.test(n.title));
-    if (shots.length < 4) return;
-    swimAutoRef.current = true;
+    if (panoramaAutoRef.current || nodes.length === 0) return;
+    const { charAssets, faceViews, otherAssets, shotImages } =
+      panoramaParts();
+    const left = [...charAssets, ...faceViews, ...otherAssets];
+    if (left.length === 0 || shotImages.length < 4) return;
+    panoramaAutoRef.current = true;
     try {
-      const k = `jiuwei.swimSeen.${projectId}`;
-      if (sessionStorage.getItem(k)) return;
-      sessionStorage.setItem(k, "1");
-    } catch { /* 存不了就照常开一次 */ }
-    setToolPanel("storyboard");
+      const k = `jiuwei.panoramaAuto.${projectId}`;
+      if (localStorage.getItem(k)) return;
+    } catch { /* 存不了就照常排一次，可撤销 */ }
+    const leftRight = Math.max(...left.map((n) => n.x + n.w));
+    const shotLeft = Math.min(...shotImages.map((n) => n.x));
+    if (shotLeft - leftRight >= 500) return;
+    panoramaLayout(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes, projectId]);
   const healthIssues = preflightIssues(
     nodes,
@@ -10004,7 +10129,7 @@ function Canvas({
         </button>
         <button
           type="button"
-          aria-label={edgeMode === "focus" ? "连线模式：当前只显选中节点链路，点一下显示全部连线" : edgeMode === "all" ? "连线模式：显示全部，点一下隐藏连线" : "连线模式：已隐藏，点一下只显当前链路"}
+          aria-label={edgeMode === "all" ? "连线模式：全部展开，点一下只显选中节点链路" : edgeMode === "focus" ? "连线模式：当前只显选中节点链路，点一下隐藏连线" : "连线模式：已隐藏，点一下显示全部连线"}
           aria-pressed={edgeMode !== "off"}
           onClick={cycleEdgeMode}
           className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
@@ -10013,11 +10138,20 @@ function Canvas({
         </button>
         <button
           type="button"
-          aria-label="全景连线布局：角色资产排左列、分镜图排右列、连线全量显示成网"
-          onClick={panoramaLayout}
+          aria-label="全景连线布局：角色四视图资产排左列、分镜图排右列、连线全量显示成网"
+          onClick={() => panoramaLayout()}
           className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
         >
           全景连线
+        </button>
+        <button
+          type="button"
+          aria-label="补四视图：存量角色资产改成前后左右四视图设定图并补面部特写、连到出场分镜，不自动生成"
+          disabled={fourViewBusy}
+          onClick={() => void runFourViewAssets()}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow disabled:opacity-50"
+        >
+          {fourViewBusy ? "补四视图中…" : "补四视图"}
         </button>
         <button
           type="button"
@@ -10731,6 +10865,18 @@ function Canvas({
                * pull source stand out at full strength and every
                * other line recedes — only for the duration of the
                * pull. Clicking a node or a line dims nothing. */
+              /* 资产/四视图→分镜的连线用参考图那种亮蓝，
+                 全景网一眼可辨；其余连线按来源类型分色。 */
+              const fromSt = parseSettings(from);
+              const isAssetEdge =
+                from.kind === "image" &&
+                (fromSt["lazyRole"] === "asset" ||
+                  fromSt["lazyRole"] === "face-view" ||
+                  from.title.trim().startsWith("资产·") ||
+                  from.title.trim().startsWith("四视图·"));
+              const edgeColor = isAssetEdge
+                ? "#1e9bff"
+                : KIND_DOT[from.kind];
               const touchesFocus =
                 edgeDrag != null &&
                 (edge.fromNodeId === edgeDrag.fromId ||
@@ -10801,8 +10947,8 @@ function Canvas({
                   <path
                     d={d}
                     fill="none"
-                    stroke={active ? "#ef4444" : KIND_DOT[from.kind]}
-                    strokeWidth={active ? 2.6 : 1.8}
+                    stroke={active ? "#ef4444" : edgeColor}
+                    strokeWidth={active ? 2.6 : isAssetEdge ? 2 : 1.8}
                     opacity={
                       active || touchesFocus
                         ? 1

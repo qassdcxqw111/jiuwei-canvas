@@ -5929,10 +5929,16 @@ async function lazyTextStage(
         assetName: asset.name,
         assetType: asset.type,
         characterPackId: packId ? String(packId) : "",
+        ...(asset.type === "character" ? { fourView: "sheet" } : {}),
         negative: asset.negative || config.negative,
         promptStrength: String(config.promptStrength),
       }),
-      tags: ["懒人模式", "懒人资产", asset.type],
+      tags: [
+        "懒人模式",
+        "懒人资产",
+        asset.type,
+        ...(asset.type === "character" ? ["四视图"] : []),
+      ],
       preserveMediaPrompt: true,
     });
     assetNodes.set(asset.name, assetNode);
@@ -9883,6 +9889,190 @@ const lazyActions = {
       return {
         ok: true, fixed,
         message: `四层治理修复完成：改 ${fixed.length} 处。${badAssets.length ? `资产未过体检 ${badAssets.length} 个（${badAssets.slice(0, 5).map((n) => n.title).join("、")}），语义不清先重做并审核，生成时已自动跳过不连下游。` : "资产全部过体检。"}体检红点清零再生成视频。`,
+      };
+    },
+  }),
+
+  /* 补四视图（2027-01-01 用户参考图定版）：存量角色资产多是
+     单张定妆图，点一下统一改成前后左右四视图设定图提示词
+     （正/左/右/背全身+面部特写同图、16:9），缺面部特写节点
+     的自动补建，并把四视图资产+面部特写连到该角色出现的
+     全部分镜图——全景连线网的数据基础。只改提示词/建节点/
+     连线，不自动生成（生成先经出图审核关、付费未确认不调用）；
+     生成时参考门禁仍按角色≤2+场景1+道具1 裁剪，连线全量
+     显示不等于全量喂参考。幂等：已是四视图的不重复改、
+     已有面部特写的不重复建、已有连线不重复连。 */
+  jjCanvasFourViewAssets: defineAction({
+    description:
+      "把项目里存量角色资产统一补成前后左右四视图：资产提示词改成正/左/右/背全身+面部特写同图的四视图设定图（16:9），缺面部特写节点的自动补建，并自动连到该角色出现的全部分镜图。只改提示词、建节点、连线，不自动生成、不花额度；生成仍先经出图审核，参考门禁角色≤2+场景1+道具1不变。",
+    request: z.object({ projectId: z.number() }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      updated: z.number(),
+      createdFace: z.number(),
+      linked: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const nodes = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId));
+      const edgeRows = await db
+        .select()
+        .from(schema.jjEdges)
+        .where(eq(schema.jjEdges.projectId, args.projectId));
+      const edgeSet = new Set(
+        edgeRows.map((e) => `${e.fromNodeId}->${e.toNodeId}`),
+      );
+      let linked = 0;
+      const ensureEdge = async (fromId: number, toId: number) => {
+        if (fromId === toId) return;
+        const key = `${fromId}->${toId}`;
+        const rev = `${toId}->${fromId}`;
+        if (edgeSet.has(key) || edgeSet.has(rev)) return;
+        await db
+          .insert(schema.jjEdges)
+          .values({ projectId: args.projectId, fromNodeId: fromId, toNodeId: toId });
+        edgeSet.add(key);
+        linked += 1;
+      };
+      const charAssets = nodes.filter((n) => {
+        if (n.kind !== "image") return false;
+        const st = parseSettings(n);
+        if (st["lazyRole"] === "face-view") return false;
+        if (st["assetType"] === "character") return true;
+        if (st["assetType"] === "scene" || st["assetType"] === "prop")
+          return false;
+        return (
+          n.title.trim().startsWith("资产·") &&
+          Boolean(st["characterPackId"])
+        );
+      });
+      if (charAssets.length === 0) {
+        return {
+          ok: false,
+          updated: 0,
+          createdFace: 0,
+          linked: 0,
+          message:
+            "这个项目还没有角色资产节点（懒人模式生成资产后，或标题「资产·角色名」并带角色锁定包），先有角色资产再补四视图。",
+        };
+      }
+      const shots = nodes.filter((n) => {
+        const st = parseSettings(n);
+        return (
+          n.kind === "image" &&
+          (st["lazyRole"] === "shot-image" || /分镜图/.test(n.title))
+        );
+      });
+      const maxZ = nodes.reduce((m, n) => Math.max(m, n.z), 0);
+      let updated = 0;
+      let createdFace = 0;
+      const names: string[] = [];
+      for (let i = 0; i < charAssets.length; i++) {
+        const asset = charAssets[i] as (typeof charAssets)[number];
+        const st = parseSettings(asset);
+        const name =
+          st["assetName"] ??
+          asset.title.trim().replace(/^资产·/, "") ??
+          `角色${i + 1}`;
+        names.push(name);
+        const desc = (asset.content || asset.prompt || name).slice(0, 800);
+        if (!asset.prompt.includes("四视图")) {
+          await db
+            .update(schema.jjNodes)
+            .set({
+              prompt: `风格化3D国漫立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG、非真人比例），角色四视图设定图：${desc}。同一角色同一服装同一发型，横版设定图四格并排：正面全身、左侧全身、右侧全身、背面全身，另带一张面部特写小图；四格人物身高一致、站姿端正、轮廓完整、标志特征清晰，简洁纯色背景、无颗粒噪点无碎屑。统一画风与色温光影。避免：平面二维、2D插画、半写实、恐怖谷、糊脸、融化五官、四格变成不同人物。画面无文字、无字幕、无水印、无 logo。`,
+              settingsJson: JSON.stringify({
+                ...st,
+                aspect: "16:9",
+                fourView: "sheet",
+                reviewStatus: "pending",
+              }),
+              tagsJson: JSON.stringify([
+                ...new Set([...parseTagsJson(asset.tagsJson), "四视图"]),
+              ]),
+            })
+            .where(eq(schema.jjNodes.id, asset.id));
+          updated += 1;
+        } else if (st["fourView"] !== "sheet") {
+          await db
+            .update(schema.jjNodes)
+            .set({
+              settingsJson: JSON.stringify({ ...st, fourView: "sheet" }),
+            })
+            .where(eq(schema.jjNodes.id, asset.id));
+        }
+        /* 面部特写节点（参考图左列第二列）：已有同包/同名
+           面部特写就复用，不重复建。 */
+        let face = nodes.find((n) => {
+          const fst = parseSettings(n);
+          return (
+            fst["lazyRole"] === "face-view" &&
+            ((st["characterPackId"] &&
+              fst["characterPackId"] === st["characterPackId"] &&
+              n.title.includes("面部特写")) ||
+              (fst["assetName"] === name && n.title.includes("面部特写")))
+          );
+        });
+        if (!face) {
+          const inserted = await db
+            .insert(schema.jjNodes)
+            .values({
+              projectId: args.projectId,
+              kind: "image",
+              x: asset.x + asset.w + 70,
+              y: asset.y,
+              w: 320,
+              h: 320,
+              z: maxZ + 1 + i,
+              title: `四视图·${name}·面部特写`,
+              prompt: `风格化3D国漫立体建模基底（体积光影、轮廓立体，非平面二维插画、非半写实电影CG），角色面部特写：${desc}。正脸面部特写，五官、发型与标志特征清晰，与四视图设定图同一角色同一发型；纯色干净背景，统一色温光影。身份参考图（不是分镜首帧）。避免：平面二维、半写实、恐怖谷、糊脸、融化五官。画面无文字、无字幕、无水印、无 logo。`,
+              content: `身份参考：${desc}`,
+              status: "idle",
+              settingsJson: JSON.stringify({
+                lazyRole: "face-view",
+                assetName: name,
+                assetType: "character",
+                characterPackId: st["characterPackId"] ?? "",
+                aspect: "1:1",
+                fourView: "face",
+                reviewStatus: "pending",
+                ...(st["model"] ? { model: st["model"] } : {}),
+                ...(st["extProviderId"]
+                  ? { extProviderId: st["extProviderId"] }
+                  : {}),
+                ...(st["extModel"] ? { extModel: st["extModel"] } : {}),
+              }),
+              tagsJson: JSON.stringify(["四视图锁定", "面部特写"]),
+            })
+            .returning();
+          face = inserted[0];
+          if (face) createdFace += 1;
+        }
+        if (face) await ensureEdge(asset.id, face.id);
+        /* 连到该角色出现的分镜图（assetNames 点名才连；
+           没点名信息的手工分镜不乱连）。 */
+        for (const shot of shots) {
+          const sst = parseSettings(shot);
+          const listed = (sst["assetNames"] ?? "")
+            .split("、")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (!listed.includes(name)) continue;
+          await ensureEdge(asset.id, shot.id);
+          if (face) await ensureEdge(face.id, shot.id);
+        }
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        updated,
+        createdFace,
+        linked,
+        message: `四视图补好了：${names.join("、")} 共 ${charAssets.length} 个角色资产${updated ? `，${updated} 个提示词改成前后左右四视图设定图（重新生成后先经你审核）` : "，提示词已是四视图"}${createdFace ? `，新建面部特写节点 ${createdFace} 个` : ""}${linked ? `，新连线 ${linked} 条（资产+面部特写→出场分镜）` : "，连线已齐"}。点「全景连线」就是参考图那种左资产右分镜全网展开；生成参考门禁不变（角色≤2+场景1+道具1）。`,
       };
     },
   }),
@@ -14314,7 +14504,7 @@ const jinjieActions = {
       /* 系统提示两条应用内回复路径共用（画布 Muse 与外部模型），
          保证选哪个模型，技能注入与选项单规矩都一致。 */
       const chatSystem =
-        "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。【四层治理·自主调动】涉及画风/资产/分镜/生成时不用等用户逐个点功能，默认自动按这套走并在回复里明示调动了什么：①画风基底默认风格化3D国漫立体建模（体积光影、轮廓立体，脸型嘴型不夸张，不要2D/二维平面插画，2D国风/日系/韩漫/水墨/二次元/动态漫一律改3D国漫），禁止平面二维、半写实电影CG/真人比例/强景深恐怖谷，写实只留远景背影剪影局部空镜，全剧统一色温光源不逐镜跳色温；②资产先过语义体检（主体一眼可识别、轮廓完整、无颗粒碎屑），不合格不连下游；③每镜参考上限角色1-2+场景1+道具1，禁止资产全量连线造成参考污染；④多人暗光近景自动拆正反打/反应镜或改中景过肩剪影遮挡，先草图低清预演再高清，体检红点清零再生成视频；⑤画布默认分镜泳道+连线只显当前镜链路。用户明确要求写实/全量连线时尊重用户，但提醒风险。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
+        "你是 Muse，正在「九尾」里陪用户做 AI 影视创作。回答简洁、具体、能直接帮上忙；用户多半在问分镜、提示词、画面与视频生成的问题。不要提及自己是推理接口或系统提示。【四层治理·自主调动】涉及画风/资产/分镜/生成时不用等用户逐个点功能，默认自动按这套走并在回复里明示调动了什么：①画风基底默认风格化3D国漫立体建模（体积光影、轮廓立体，脸型嘴型不夸张，不要2D/二维平面插画，2D国风/日系/韩漫/水墨/二次元/动态漫一律改3D国漫），禁止平面二维、半写实电影CG/真人比例/强景深恐怖谷，写实只留远景背影剪影局部空镜，全剧统一色温光源不逐镜跳色温；②资产先过语义体检（主体一眼可识别、轮廓完整、无颗粒碎屑），不合格不连下游；③每镜参考上限角色1-2+场景1+道具1，禁止资产全量连线造成参考污染；④多人暗光近景自动拆正反打/反应镜或改中景过肩剪影遮挡，先草图低清预演再高清，体检红点清零再生成视频；⑤画布默认全景连线（左角色前后左右四视图资产、右分镜图、连线全量展开，用户参考图定版；显示全量不等于生成喂全量，参考门禁照旧裁剪），角色资产默认生成前后左右四视图设定图。用户明确要求写实/泳道/链路模式时尊重用户。如果用户给的是一个视频题材或剧情点子（哪怕只有一句大概，例如「一个女孩在雨里等车」），不要闲聊接话：回一张选项单——一句话复述题材，再逐项列 风格、时间段、地点场景（各 4–6 个贴合题材的选项）和时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，最后一行一字不差写上「【全自动长视频·待选】」。" +
         (skillBlockForPrompt ? `\n\n${skillBlockForPrompt}` : "") +
         (searchBlock ? `\n\n${searchBlock}` : "") +
         (upgradeDraft
