@@ -2500,6 +2500,13 @@ function RunDetail({
   onRetryThink: (run: LazyRun) => void;
 }) {
   const [rightsOk, setRightsOk] = useState(false);
+  /* 过审预检红灯确认入口的本地状态（按 run 隔离）：失败报错就地
+     显示在按钮旁，成功后先本地隐藏、等轮询回读到已放行状态。 */
+  const [complianceUi, setComplianceUi] = useState<{
+    runId: number;
+    error: string;
+    confirmed: boolean;
+  }>({ runId: 0, error: "", confirmed: false });
   const ep = run.currentEpisode;
   const byRole = (role: string, currentEpOnly = true) =>
     nodes.filter((n) => {
@@ -2542,6 +2549,67 @@ function RunDetail({
   ).length;
   const allApproved = reviewImages.length > 0 && approvedCount === reviewImages.length;
   const hasRed = compliance.some((c) => c.level === "red");
+  /* 过审预检红灯暂停判定（2027-01-01 用户截图：清单下方没有
+     确认放行按钮，只能去远处找「继续托管」）：清单有红灯、尚未
+     overrideCompliance 放行、且确实停在等确认（stage=compliance，
+     或 message 明说过审预检红灯，或 paused/draft 待确认）时，
+     在清单正下方显示「确认风险，继续生成」+「改故事」。
+     已放行、已在跑、已进出图审核/视频/发布等后续阶段、黄灯
+     都不显示，避免误点。 */
+  const complianceOverridden =
+    parseJson<Record<string, unknown>>(run.stateJson, {})["complianceOverride"] === true;
+  const complianceConfirmedLocally =
+    complianceUi.runId === run.id && complianceUi.confirmed;
+  const showComplianceGate =
+    hasRed &&
+    !complianceOverridden &&
+    !complianceConfirmedLocally &&
+    !["running", "waiting_image_review", "waiting_publish_review", "completed"].includes(run.status) &&
+    !["images", "image_review", "video", "voice", "subtitle", "compose", "publish", "done"].includes(run.stage) &&
+    (run.stage === "compliance" ||
+      (run.message.includes("过审预检") && run.message.includes("红灯")) ||
+      run.status === "paused" ||
+      run.status === "draft");
+  const complianceError = complianceUi.runId === run.id ? complianceUi.error : "";
+  const confirmComplianceRisk = () =>
+    runAction("确认风险继续生成", async () => {
+      setComplianceUi({ runId: run.id, error: "", confirmed: false });
+      try {
+        const out = await api.jjLazyStartRun({
+          runId: run.id,
+          stopAfterText: false,
+          overrideCompliance: true,
+          forceText: false,
+        });
+        if (!out.ok) {
+          setComplianceUi({ runId: run.id, error: out.message, confirmed: false });
+          return out.message;
+        }
+        setComplianceUi({ runId: run.id, error: "", confirmed: true });
+        return out.message;
+      } catch (e) {
+        setComplianceUi({ runId: run.id, error: errText(e), confirmed: false });
+        throw e;
+      }
+    });
+  const editStoryFromCompliance = () => {
+    const el = document.getElementById(
+      `lazy-run-advanced-${run.id}`,
+    ) as HTMLDetailsElement | null;
+    if (!el) return;
+    el.open = true;
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    /* 定位到决策卡大纲字段（故事本体），不清空任何已有内容；
+       改完点「保存决策/高级设置」后重新预检。 */
+    window.setTimeout(() => {
+      const field = el.querySelector<HTMLElement>(
+        '[aria-label="已有托管大纲"]',
+      );
+      field?.scrollIntoView({ behavior: "smooth", block: "center" });
+      field?.focus({ preventScroll: true });
+    }, 80);
+    setNotice("已打开高级设置并定位到大纲：改掉红灯表述后点「保存决策/高级设置」，再开始托管会重新预检。");
+  };
   const stageIdx = Math.max(
     0,
     PIPELINE.findIndex((p) =>
@@ -3068,6 +3136,41 @@ function RunDetail({
           <li className="text-[var(--dim)]">托管生成大纲后自动预检未成年、军事、擦边、拜金、迷信、AI标识、规格与双封面。</li>
         ) : null}
       </ul>
+      {showComplianceGate ? (
+        <div
+          aria-label="过审预检红灯确认"
+          className="mt-3 rounded-[var(--radius)] border border-red-400/60 bg-red-400/10 p-3"
+        >
+          <p className="text-sm leading-6">
+            托管已因上面红灯暂停，还没开始生成。确认这些风险可以接受，就继续生成（停在出图审核关等你审图）；想改掉红灯表述，点「改故事」。
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-label="确认风险，继续生成"
+              className={`${btnPrimary} min-h-[44px] px-6 py-3 text-base font-bold`}
+              disabled={busy !== ""}
+              onClick={() => void confirmComplianceRisk()}
+            >
+              {busy === "确认风险继续生成" ? "处理中，正在继续生成…" : "确认风险，继续生成"}
+            </button>
+            <button
+              type="button"
+              aria-label="改故事"
+              className={`${btn} min-h-[44px] px-5 py-3 text-base`}
+              disabled={busy !== ""}
+              onClick={editStoryFromCompliance}
+            >
+              改故事
+            </button>
+          </div>
+          {complianceError ? (
+            <p role="alert" className="mt-2 text-sm leading-6 text-red-300">
+              放行失败：{complianceError}（按钮已恢复可点，改好后可再试。）
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       <h3 className="mt-5 text-base font-bold">发布确认关（绝不自动发布）</h3>
       <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
