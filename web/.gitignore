@@ -1,0 +1,5 @@
+node_modules/
+.env
+.env.*
+*.log
+# dist/ 与 dist-single/ 保留可提交：纯静态产物，方便 GitHub Pages 直接托管
