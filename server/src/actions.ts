@@ -4881,6 +4881,33 @@ async function updateLazyRun(
   return getLazyRun(db, id);
 }
 
+/* 想法→大纲思考状态落库（2027-01-01 修复静默消失）：
+   想法提交即建草稿 run，思考 running/done/failed/waiting_paid
+   写 stateJson + message/error，刷新/重开可见，失败可重试。
+   思考失败不把 run 标 failed（想法与高级设置都还在，可改可重试），
+   只在 stateJson 与 error 里如实记录。 */
+type LazyThinkState = "running" | "done" | "failed" | "waiting_paid";
+async function markLazyThink(
+  ctx: Ctx,
+  db: DB,
+  run: LazyRunRow,
+  state: LazyThinkState,
+  message: string,
+  error = "",
+): Promise<LazyRunRow> {
+  const prev = parseJsonObject(run.stateJson);
+  return updateLazyRun(ctx, db, run.id, {
+    stateJson: JSON.stringify({
+      ...prev,
+      thinkState: state,
+      thinkError: error,
+      thinkUpdatedAt: new Date().toISOString(),
+    }),
+    message,
+    error: state === "failed" ? error : "",
+  });
+}
+
 function lazyProviderKind(
   row: LazyProviderRow,
 ): "free" | "paid" | "unknown" {
@@ -5033,6 +5060,7 @@ async function lazyEstimate(
   });
   const hasPaid = channels.some((c) => c.kind === "paid");
   const hasUnknown = channels.some((c) => c.kind === "unknown");
+  const unconfigured = channels.filter((c) => c.kind === "unconfigured");
   const totalYuan =
     Math.round(channels.reduce((sum, c) => sum + c.estYuan, 0) * 100) / 100;
   return {
@@ -5046,9 +5074,13 @@ async function lazyEstimate(
     hasPaid,
     hasUnknown,
     needsPaidConfirm: (hasPaid || hasUnknown) && !config.paidConfirmed,
-    summary: hasPaid || hasUnknown
-      ? `预计 ${shotsPerEpisode} 镜/集，共 ${shotsPerEpisode * config.episodes} 镜；含付费或未知价通道，未确认不调用。已知单价合计约 ¥${totalYuan}，未知价未计入。`
-      : `预计 ${shotsPerEpisode} 镜/集，共 ${shotsPerEpisode * config.episodes} 镜；当前走免费/免费额度或 Muse 额度，已知费用 ¥0。免费额度耗尽会停下报错，不自动转付费。`,
+    summary:
+      (hasPaid || hasUnknown
+        ? `预计 ${shotsPerEpisode} 镜/集，共 ${shotsPerEpisode * config.episodes} 镜；含付费或未知价通道，未确认不调用。已知单价合计约 ¥${totalYuan}，未知价未计入。`
+        : `预计 ${shotsPerEpisode} 镜/集，共 ${shotsPerEpisode * config.episodes} 镜；已配置通道走免费/免费额度或 Muse 额度，已知费用 ¥0。免费额度耗尽会停下报错，不自动转付费。`) +
+      (unconfigured.length
+        ? `注意：${unconfigured.map((c) => c.channel).join("、")}通道未配置，到那一步会停下报错，请先到外部模型设置填免费 Key。`
+        : ""),
     channels,
   };
 }
@@ -7114,6 +7146,9 @@ const lazyActions = {
     request: z.object({
       idea: z.string().trim().min(1).max(20000),
       skillIds: z.array(z.number()).max(30).default([]),
+      /* 绑定的草稿 run：想法提交即先落库，思考状态/决策/失败
+         都写回这条 run，刷新或请求失败不静默消失。 */
+      runId: z.number().optional(),
     }),
     response: z.object({
       usedSkills: z.array(z.object({ id: z.number(), name: z.string(), why: z.string() })),
@@ -7144,6 +7179,23 @@ const lazyActions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      let thinkRun: LazyRunRow | null = null;
+      if (args.runId) {
+        thinkRun = await markLazyThink(
+          ctx, db, await getLazyRun(db, args.runId), "running",
+          "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在「我的托管」里看。",
+        );
+      }
+      const markFailed = async (e: unknown) => {
+        if (thinkRun) {
+          const msg = e instanceof Error ? e.message : String(e);
+          await markLazyThink(
+            ctx, db, thinkRun, "failed",
+            `大纲思考失败：${msg}。想法已保存，点「重新思考大纲」重试。`,
+            msg,
+          ).catch(() => undefined);
+        }
+      };
       const skillRows = await db
         .select()
         .from(schema.jjSkills)
@@ -7213,7 +7265,7 @@ const lazyActions = {
             }),
           }),
         },
-      );
+      ).catch(async (e: unknown) => { await markFailed(e); throw e; });
       const estimate = await lazyEstimate(db, lazyConfigIn.parse({
         story: args.idea,
         title: decision.title,
@@ -7222,9 +7274,37 @@ const lazyActions = {
         durationSec: decision.durationSec,
         aspect: decision.aspect,
         skillIds: args.skillIds,
-      }));
+      })).catch(async (e: unknown) => { await markFailed(e); throw e; });
       const { director, ...decisionOut } = decision;
-      return { decision: decisionOut, director, estimate, usedSkills: auto.reasons, sources, sourceNote, styleLab: pickStyleCard(`${args.idea} ${decision.genre}`, decision.style) };
+      const styleLab = pickStyleCard(`${args.idea} ${decision.genre}`, decision.style);
+      /* 决策先落草稿 run 再回前端：前端刷新/断线时大纲已在库里，
+         详情「想法与大纲」可见；前端随后用手动优先的最终值再覆盖。 */
+      if (thinkRun) {
+        const config = lazyConfigOf(thinkRun);
+        let decisionJson = JSON.stringify({
+          ...decisionOut, director, styleLab,
+          usedSkills: auto.reasons, sources, sourceNote,
+          estimateSummary: estimate.summary,
+        });
+        if (decisionJson.length > 19500) {
+          decisionJson = JSON.stringify({
+            ...decisionOut, director: { pace: director.pace, rhythm: [], shotLanguage: [] },
+            styleLab, usedSkills: [], sources: [], sourceNote,
+            estimateSummary: estimate.summary,
+          });
+        }
+        const synced = syncLazyDecision({ ...config, decisionJson });
+        const saved = await updateLazyRun(ctx, db, thinkRun.id, {
+          configJson: JSON.stringify(synced),
+          title: synced.title || decision.title,
+          costJson: JSON.stringify(estimate),
+        });
+        await markLazyThink(
+          ctx, db, saved, "done",
+          `大纲/决策已生成并保存：《${decision.title}》。可手动改高级设置，改完点一键托管。`,
+        );
+      }
+      return { decision: decisionOut, director, estimate, usedSkills: auto.reasons, sources, sourceNote, styleLab };
     },
   }),
 
@@ -7245,11 +7325,40 @@ const lazyActions = {
     },
   }),
 
+  jjLazySetThinkState: defineAction({
+    description:
+      "记录懒人想法→大纲思考状态（running/done/failed/waiting_paid）到草稿 run，失败带明确报错；刷新或重开懒人页仍能看到想法、状态与重试入口，绝不静默消失。",
+    request: z.object({
+      runId: z.number(),
+      state: z.enum(["running", "done", "failed", "waiting_paid"]),
+      message: z.string().trim().max(500).default(""),
+      error: z.string().trim().max(1000).default(""),
+    }),
+    response: z.object({ ok: z.literal(true), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const fallback: Record<LazyThinkState, string> = {
+        running: "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在「我的托管」里看。",
+        done: "大纲/决策已生成并保存，可手动改高级设置，改完点一键托管。",
+        failed: `大纲思考失败：${args.error || "未知错误"}。想法已保存，点「重新思考大纲」重试。`,
+        waiting_paid: "大纲已生成并保存。成本含付费/未知价通道，勾选确认后点一键托管，未确认不会调用。",
+      };
+      const updated = await markLazyThink(
+        ctx, db, run, args.state,
+        args.message || fallback[args.state],
+        args.error,
+      );
+      return { ok: true as const, message: updated.message };
+    },
+  }),
+
   jjLazyUpdateRunConfig: defineAction({
     description:
       "手动调整已有懒人托管的高级设置与决策卡（剧名/集数/时长/地区/画风/画幅/通道/音乐/音色/负面词/强度/高清/全自动/画风实验室/质检阈值/技能/题材/受众/主角/冲突/梗概/大纲/假设/画风卡/锚点/导演口径）。顶层手动值为准并同步 decisionJson，重算成本预估与合规预检；只影响后续阶段与下一集，已完成的不重跑。",
     request: z.object({
       runId: z.number(),
+      story: z.string().trim().min(1).max(20000).optional(),
       title: z.string().trim().max(60).optional(),
       style: z.enum(["3D国漫", "2D国风", "日系", "韩漫", "写实真人感", "水墨", "赛博"]).optional(),
       episodes: z.number().int().min(1).max(60).optional(),
@@ -7284,6 +7393,7 @@ const lazyActions = {
       const db = ctx.db<typeof schema>();
       const run = await getLazyRun(db, args.runId);
       const config = { ...lazyConfigOf(run) };
+      if (args.story !== undefined) config.story = args.story;
       const topKeys = [
         "title", "style", "episodes", "durationSec", "aspect", "region",
         "channelMode", "paidConfirmed", "negative", "promptStrength", "hd",
@@ -7335,10 +7445,11 @@ const lazyActions = {
       const estimate = await lazyEstimate(db, synced);
       const compliance = lazyCompliance(
         synced,
-        `${run.story}\n${synced.title}\n${lazyDecisionBlock(synced)}`,
+        `${synced.story}\n${synced.title}\n${lazyDecisionBlock(synced)}`,
       );
       const finalTitle = synced.title || run.title;
       await updateLazyRun(ctx, db, run.id, {
+        story: synced.story,
         configJson: JSON.stringify(synced),
         title: finalTitle,
         totalEpisodes: synced.episodes,
@@ -7364,14 +7475,18 @@ const lazyActions = {
 
   jjLazyCreateRun: defineAction({
     description:
-      "Creates a 懒人模式 hosted manhua run in a new project, or attaches it to an existing canvas project without overwriting existing nodes. Stores defaults, cost snapshot, compliance precheck and selected skills; generation starts only via jjLazyStartRun.",
-    request: lazyConfigIn,
+      "Creates a 懒人模式 hosted manhua run in a new project, or attaches it to an existing canvas project without overwriting existing nodes. Stores defaults, cost snapshot, compliance precheck and selected skills; generation starts only via jjLazyStartRun. 想法提交即先落草稿：initialMessage/thinkState 记录大纲思考状态，刷新不丢。",
+    request: lazyConfigIn.extend({
+      initialMessage: z.string().trim().max(300).optional(),
+      thinkState: z.enum(["running", "done", "failed", "waiting_paid"]).optional(),
+    }),
     response: z.object({
       runId: z.number(),
       projectId: z.number(),
       estimate: lazyEstimateOut,
     }),
-    async handler(ctx, args) {
+    async handler(ctx, rawArgs) {
+      const { initialMessage, thinkState, ...args } = rawArgs;
       const db = ctx.db<typeof schema>();
       let projectId = args.projectId ?? 0;
       let projectName =
@@ -7424,14 +7539,20 @@ const lazyActions = {
           status: "draft",
           stage: "outline",
           progress: 0,
-          message: "已建好托管记录。点「一键托管」后自动跑大纲、剧本、资产和分镜。",
+          message:
+            initialMessage ||
+            "已建好托管记录。点「一键托管」后自动跑大纲、剧本、资产和分镜。",
           currentEpisode: 1,
           totalEpisodes: config.episodes,
           skillIdsJson: JSON.stringify(skillIds),
           costJson: JSON.stringify(estimate),
           complianceJson: JSON.stringify(compliance),
           publishJson: "{}",
-          stateJson: "{}",
+          stateJson: JSON.stringify(
+            thinkState
+              ? { thinkState, thinkUpdatedAt: new Date().toISOString() }
+              : {},
+          ),
         })
         .returning({ id: schema.jjLazyRuns.id });
       const runId = inserted[0]?.id ?? 0;
@@ -7560,6 +7681,14 @@ const lazyActions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       let run = await getLazyRun(db, args.runId);
+      /* 重复提交防护：已在跑/已完成/等发布确认时不重跑文本、
+         不重复派后台任务（dedupeKey 带时间戳挡不住重复派）。 */
+      if (run.status === "running") {
+        return { ok: true, status: run.status, stage: run.stage, message: "托管已在运行中，不重复启动；进度在下方详情实时更新。" };
+      }
+      if (run.status === "completed" || run.status === "waiting_publish_review") {
+        return { ok: true, status: run.status, stage: run.stage, message: run.message };
+      }
       if (args.overrideCompliance) {
         const state = parseJsonObject(run.stateJson);
         run = await updateLazyRun(ctx, db, run.id, {
@@ -8989,6 +9118,11 @@ const lazyActions = {
         parseSettings(node)["lazyRunId"] !== String(run.id)
       )
         throw new Error("这个节点不属于当前懒人托管");
+      if (
+        args.reviewStatus === "approved" &&
+        (node.status !== "done" || !node.blobKey)
+      )
+        throw new Error("这张图还没生成完成，不能批准通过；先生成或重做。");
       const settings = { ...parseSettings(node) };
       if (args.reviewStatus) settings["reviewStatus"] = args.reviewStatus;
       await db
@@ -9017,6 +9151,9 @@ const lazyActions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       let run = await getLazyRun(db, args.runId);
+      if (run.status === "running") {
+        return { ok: true, message: "托管已在运行中，不重复放行/派任务；进度在下方详情实时更新。" };
+      }
       if (args.overrideCompliance) {
         const state = parseJsonObject(run.stateJson);
         run = await updateLazyRun(ctx, db, run.id, {
@@ -9091,6 +9228,9 @@ const lazyActions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       let run = await getLazyRun(db, args.runId);
+      if (run.status === "running") {
+        return { ok: true, message: "托管已在运行中，不重复重试/派任务；先暂停再重试本阶段。" };
+      }
       if (args.stage === "text") {
         try {
           run = await lazyTextStage(ctx, db, run, false);
@@ -9111,19 +9251,27 @@ const lazyActions = {
       }
       if (args.stage === "media") {
         const nodes = await lazyArchNodes(db, run);
-        const images = nodes.filter((n) =>
-          ["asset", "shot-image", "cover"].includes(
-            parseSettings(n)["lazyRole"] ?? "",
-          ),
+        const images = nodes.filter((n) => {
+          const st = parseSettings(n);
+          return (
+            ["asset", "shot-image", "cover"].includes(st["lazyRole"] ?? "") &&
+            (st["lazyRole"] === "asset" ||
+              Number(st["lazyEpisode"] ?? 0) === run.currentEpisode)
+          );
+        });
+        const notReady = images.filter(
+          (n) =>
+            n.status !== "done" ||
+            !n.blobKey ||
+            parseSettings(n)["reviewStatus"] !== "approved",
         );
-        if (
-          images.some(
-            (n) => parseSettings(n)["reviewStatus"] !== "approved",
-          )
-        ) {
+        if (images.length === 0 || notReady.length > 0) {
           return {
             ok: false,
-            message: "图片还没全部通过审核，不能绕过出图审核关做视频。",
+            message:
+              images.length === 0
+                ? "还没有资产图/分镜图，不能绕过出图审核关做视频，请先出图并审核。"
+                : `还有 ${notReady.length} 张图没生成或没通过审核，不能绕过出图审核关做视频。`,
           };
         }
         run = await lazySpawnAgent(ctx, db, run, "media");
@@ -9151,6 +9299,24 @@ const lazyActions = {
       }
       if (["video", "voice", "subtitle", "compose", "publish"].includes(run.stage)) {
         run = await lazySpawnAgent(ctx, db, run, "media");
+      } else if (
+        ["outline", "script", "assets", "storyboard", "compliance"].includes(run.stage)
+      ) {
+        /* 文本阶段还没完成就暂停/取消的，恢复先跑文本，
+           不能直接派生图任务（没有分镜节点可生成）。 */
+        try {
+          run = await lazyTextStage(ctx, db, run, false);
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          run = await updateLazyRun(ctx, db, run.id, {
+            status: "failed", error: message,
+            message: `恢复托管时文本阶段失败：${message}`,
+          });
+          return { ok: false, message: run.message };
+        }
+        if (run.status === "waiting_image_review") {
+          run = await lazySpawnAgent(ctx, db, run, "images");
+        }
       } else {
         run = await lazySpawnAgent(ctx, db, run, "images");
       }

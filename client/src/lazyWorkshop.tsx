@@ -82,6 +82,19 @@ function parseJson<T>(raw: string, fallback: T): T {
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+/* 想法→大纲思考状态（stateJson.thinkState，提交即落草稿 run）。 */
+type ThinkState = "running" | "done" | "failed" | "waiting_paid" | "";
+function thinkStateOf(run: { stateJson: string }): ThinkState {
+  const st = parseJson<Record<string, unknown>>(run.stateJson, {});
+  const v = st["thinkState"];
+  return v === "running" || v === "done" || v === "failed" || v === "waiting_paid" ? v : "";
+}
+const THINK_LABEL: Record<string, string> = {
+  running: "大纲思考中",
+  done: "大纲已生成",
+  failed: "大纲思考失败，可重试",
+  waiting_paid: "等付费确认",
+};
 async function downloadBlob(blob: Blob, name: string): Promise<string> {
   const coarse = window.matchMedia?.("(pointer: coarse)").matches;
   if (coarse && "share" in navigator) {
@@ -525,27 +538,76 @@ export function LazyWorkshop({
 }) {
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState("");
-  const [storyDraft, setStoryDraft] = useState(() => {
+  /* 表单草稿恢复（想法+高级手动值+决策卡）：刷新/重开不丢，
+     只在想法原文一致时恢复，避免串到新想法。 */
+  const [formDraft] = useState<{
+    story: string; adv: Partial<AdvValue>; manual: string[];
+    decision: DecisionValue | null;
+  } | null>(() => {
     try {
-      const raw = window.localStorage.getItem("jiuwei.lazyStoryDraft");
-      const v = raw ? (JSON.parse(raw) as string) : "";
-      if (v) window.localStorage.removeItem("jiuwei.lazyStoryDraft");
-      return v || "";
+      const raw = window.localStorage.getItem("jiuwei.lazyFormDraft");
+      if (raw) {
+        const v = JSON.parse(raw) as {
+          story?: string; adv?: Partial<AdvValue>; manual?: string[];
+          decision?: DecisionValue | null;
+        };
+        if (v && typeof v.story === "string" && v.story) {
+          return {
+            story: v.story,
+            adv: v.adv ?? {},
+            manual: Array.isArray(v.manual) ? v.manual : [],
+            decision: v.decision ?? null,
+          };
+        }
+      }
+      const legacy = window.localStorage.getItem("jiuwei.lazyStoryDraft");
+      const story = legacy ? (JSON.parse(legacy) as string) : "";
+      return story ? { story, adv: {}, manual: [], decision: null } : null;
     } catch {
-      return "";
+      return null;
     }
   });
+  const [storyDraft, setStoryDraft] = useState(formDraft?.story ?? "");
+  /* 输入即存本地（2027-01-01 修复想法消失）：刷新/重开输入框
+     还在；提交后想法另落草稿 run（服务端），双保险。清空即删。 */
+  useEffect(() => {
+    try {
+      if (storyDraft) {
+        window.localStorage.setItem("jiuwei.lazyStoryDraft", JSON.stringify(storyDraft));
+      } else {
+        window.localStorage.removeItem("jiuwei.lazyStoryDraft");
+      }
+    } catch { /* 本地存储不可用时靠草稿 run 落库 */ }
+  }, [storyDraft]);
+  /* 当前想法对应的草稿 run（提交即建）：思考/托管都复用同一条，
+     不重复建；刷新后从 runs 列表恢复。 */
+  const [draftRunId, setDraftRunId] = useState<number | null>(null);
   const [thinkStep, setThinkStep] = useState(-1);
-  const [decision, setDecision] = useState<DecisionValue | null>(null);
+  const [decision, setDecision] = useState<DecisionValue | null>(formDraft?.decision ?? null);
   /* AI 原始决策快照：「恢复AI决策值」用，不随编辑变化。 */
   const [aiSnapshot, setAiSnapshot] = useState<DecisionValue | null>(null);
   const [disabledAutoSkills, setDisabledAutoSkills] = useState<number[]>([]);
   /* 高级设置单一状态 + 手动标记：手动字段 AI 绝不覆盖。 */
-  const [adv, setAdv] = useState<AdvValue>(ADV_DEFAULTS);
-  const [manualFields, setManualFields] = useState<string[]>([]);
+  const [adv, setAdv] = useState<AdvValue>({ ...ADV_DEFAULTS, ...(formDraft?.adv ?? {}) });
+  const [manualFields, setManualFields] = useState<string[]>(formDraft?.manual ?? []);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [paidConfirmed, setPaidConfirmed] = useState(false);
-  const [skillTouched, setSkillTouched] = useState(false);
+  const [skillTouched, setSkillTouched] = useState(
+    (formDraft?.manual ?? []).includes("skillIds"),
+  );
+  /* 表单草稿落本地：高级手动值/决策卡编辑刷新不丢。 */
+  useEffect(() => {
+    try {
+      if (storyDraft) {
+        window.localStorage.setItem(
+          "jiuwei.lazyFormDraft",
+          JSON.stringify({ story: storyDraft, adv, manual: manualFields, decision }),
+        );
+      } else {
+        window.localStorage.removeItem("jiuwei.lazyFormDraft");
+      }
+    } catch { /* 本地存储不可用时靠草稿 run 落库 */ }
+  }, [storyDraft, adv, manualFields, decision]);
   const [takeoverProjectId, setTakeoverProjectId] = useState<number | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [autoOptimize, setAutoOptimize] = useState(true);
@@ -611,7 +673,7 @@ export function LazyWorkshop({
   }, [home.data, skillTouched]);
 
   const buildConfig = useCallback(
-    (advIn: AdvValue, decisionIn: DecisionValue | null) => {
+    (advIn: AdvValue, decisionIn: DecisionValue | null, storyOverride?: string) => {
       const episodes = parseIntIn(advIn.episodesText, 1, 60) ?? 12;
       const durationSec = parseIntIn(advIn.durationText, 30, 300) ?? 120;
       const title = advIn.title.trim() || decisionIn?.title || "";
@@ -632,7 +694,7 @@ export function LazyWorkshop({
           }
         : null;
       return {
-        story: storyDraft.trim() || "（待填写故事）",
+        story: (storyOverride ?? storyDraft).trim() || "（待填写故事）",
         title,
         style: advIn.style,
         episodes,
@@ -686,7 +748,8 @@ export function LazyWorkshop({
        安卓 WebView 渲染进程被系统回收后反复重载。改 8 秒、
        页面不可见时不轮询；进度条晚几秒刷新，换页面不崩。 */
     refetchInterval: (q) =>
-      q.state.data?.run.status === "running" &&
+      (q.state.data?.run.status === "running" ||
+        (q.state.data ? thinkStateOf(q.state.data.run) === "running" : false)) &&
       (typeof document === "undefined" || document.visibilityState === "visible")
         ? 8000
         : false,
@@ -696,6 +759,21 @@ export function LazyWorkshop({
       setSelectedRunId(runs.data.runs[0].id);
     }
   }, [runs.data, selectedRunId]);
+  /* 刷新恢复：最近一条带思考状态的草稿 run 就是上次提交的想法，
+     恢复 draftRunId（托管复用不重复建）并回填输入框。只恢复一次。 */
+  const restoredDraftRef = useRef(false);
+  useEffect(() => {
+    if (restoredDraftRef.current || !runs.data) return;
+    restoredDraftRef.current = true;
+    const draft = runs.data.runs.find(
+      (r) => r.status === "draft" && thinkStateOf(r) !== "",
+    );
+    if (draft) {
+      setDraftRunId(draft.id);
+      setSelectedRunId(draft.id);
+      setStoryDraft((prev) => prev || draft.story);
+    }
+  }, [runs.data]);
 
   const invalidate = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["jj-lazy-home"] });
@@ -730,21 +808,109 @@ export function LazyWorkshop({
     return true;
   };
 
+  /* 想法提交即落库（2027-01-01 修复静默消失）：先建/复用草稿
+     run 保存想法原文+高级设置，再思考/估价/托管；任何一步失败
+     或刷新，想法与状态都在「我的托管」里，可重试不重复建。 */
+  const resolveDraftId = (idea: string): number | null => {
+    if (draftRunId == null) return null;
+    const existing = runs.data?.runs.find((r) => r.id === draftRunId);
+    /* 同一想法复用草稿；换了新想法另建，旧草稿/大纲不被冲掉。 */
+    return existing && existing.story === idea ? draftRunId : null;
+  };
+  const saveToRun = async (
+    runId: number, advIn: AdvValue, decisionIn: DecisionValue | null, story: string,
+  ) => {
+    const cfg = buildConfig(advIn, decisionIn, story);
+    await api.jjLazyUpdateRunConfig({
+      runId,
+      story,
+      title: cfg.title,
+      style: cfg.style,
+      episodes: cfg.episodes,
+      durationSec: cfg.durationSec,
+      aspect: cfg.aspect,
+      region: cfg.region,
+      channelMode: cfg.channelMode,
+      paidConfirmed: cfg.paidConfirmed,
+      negative: cfg.negative,
+      promptStrength: cfg.promptStrength,
+      hd: cfg.hd,
+      musicMood: cfg.musicMood,
+      voiceId: cfg.voiceId,
+      skillIds: cfg.skillIds,
+      fullAuto: cfg.fullAuto,
+      autoStyleLab: cfg.autoStyleLab,
+      qcThreshold: cfg.qcThreshold,
+      styleCard: cfg.styleCard,
+      styleAnchor: cfg.styleAnchor,
+      ...(decisionIn
+        ? {
+            genre: decisionIn.genre, audience: decisionIn.audience,
+            protagonist: decisionIn.protagonist, conflict: decisionIn.conflict,
+            logline: decisionIn.logline, outline: decisionIn.outline,
+            assumptions: decisionIn.assumptions.map((x) => x.trim()).filter(Boolean),
+            directorPace: decisionIn.director.pace,
+            decisionJson: cfg.decisionJson,
+          }
+        : {}),
+    });
+  };
+  const ensureDraft = async (
+    idea: string, advIn: AdvValue, decisionIn: DecisionValue | null,
+    opts?: { runId?: number; thinkState?: "running" | "done" | "waiting_paid"; message?: string },
+  ): Promise<number> => {
+    const reuseId = opts?.runId ?? resolveDraftId(idea);
+    if (reuseId != null) {
+      await saveToRun(reuseId, advIn, decisionIn, idea);
+      if (opts?.thinkState) {
+        await api.jjLazySetThinkState({
+          runId: reuseId, state: opts.thinkState, message: opts.message ?? "", error: "",
+        });
+      }
+      setDraftRunId(reuseId);
+      setSelectedRunId(reuseId);
+      invalidate();
+      return reuseId;
+    }
+    const created = await api.jjLazyCreateRun({
+      ...buildConfig(advIn, decisionIn, idea),
+      initialMessage: opts?.message ?? "想法已保存，正在处理…刷新页面也不会丢，回来在「我的托管」里看。",
+      ...(opts?.thinkState ? { thinkState: opts.thinkState } : {}),
+    });
+    setDraftRunId(created.runId);
+    setSelectedRunId(created.runId);
+    invalidate();
+    return created.runId;
+  };
+
   const createAndStart = (stopAfterText: boolean) => {
     if (!validateBeforeRun()) return;
     void runAction(stopAfterText ? "生成大纲分镜" : "一键托管", async () => {
-      const est = await api.jjLazyEstimate(config);
+      const idea = storyDraft.trim();
+      /* 先落草稿再估价：付费确认停下时想法也已保存。 */
+      const runId = await ensureDraft(idea, adv, decision, {
+        message: "想法已保存，正在估价并准备托管…刷新页面也不会丢。",
+      });
+      const est = await api.jjLazyEstimate(buildConfig(adv, decision, idea));
       if (est.needsPaidConfirm) {
-        return "成本预估含付费或未知价通道：请先勾选「我确认付费/未知价通道」再开始，未确认不会调用。";
+        await api.jjLazySetThinkState({
+          runId, state: "waiting_paid",
+          message: "想法已保存。成本预估含付费或未知价通道：勾选「我确认付费/未知价通道」再点一键托管，未确认不会调用。",
+          error: "",
+        });
+        return "想法已保存到「我的托管」。成本预估含付费或未知价通道：请先勾选「我确认付费/未知价通道」再开始，未确认不会调用。";
       }
-      const created = await api.jjLazyCreateRun(config);
-      setSelectedRunId(created.runId);
       const started = await api.jjLazyStartRun({
-        runId: created.runId,
+        runId,
         stopAfterText,
         overrideCompliance: false,
         forceText: false,
       });
+      if (started.ok) {
+        setDraftRunId(null);
+        setStoryDraft("");
+        setDecision(null);
+      }
       return started.message;
     });
   };
@@ -752,17 +918,41 @@ export function LazyWorkshop({
   const THINK_STEPS = ["理解想法", "判断题材与受众", "起名", "选画风", "定集数与单集时长", "设计主角与冲突", "大纲"];
   /* autoStart=true：一句话生成（思考后自动托管）；
      autoStart=false：只思考，先改高级/决策再手动一键托管。
-     两种都手动优先：AI 只补未手动字段，绝不覆盖手动值。 */
-  const thinkAndGenerate = (autoStart: boolean) => {
-    if (!validateBeforeRun()) return;
+     两种都手动优先：AI 只补未手动字段，绝不覆盖手动值。
+     提交即先落草稿 run，思考成功/失败都写回，刷新可找回可重试。 */
+  const thinkAndGenerate = (
+    autoStart: boolean,
+    opts?: { runId?: number; idea?: string; adv?: AdvValue; manual?: string[] },
+  ) => {
+    const advIn = opts?.adv ?? adv;
+    const manualIn = opts?.manual ?? manualFields;
+    const idea0 = (opts?.idea ?? storyDraft).trim();
+    if (!idea0) {
+      setStoryError("先写一句话故事，或点模板/故事公式拼一句。");
+      return;
+    }
+    const advErrs = advErrors(advIn);
+    if (Object.keys(advErrs).length > 0) {
+      setAdvancedOpen(true);
+      setNotice(`高级设置有填错的：${Object.values(advErrs).join("")}改好再开始。`);
+      return;
+    }
+    setStoryError("");
     void runAction(autoStart ? "一句话生成" : "只思考", async () => {
       setThinkStep(0);
       const timer = window.setInterval(
         () => setThinkStep((v) => Math.min(v + 1, THINK_STEPS.length - 1)),
         900,
       );
+      let runId: number | null = null;
       try {
-        let idea = storyDraft.trim();
+        /* 第一步先落库：想法原文+高级设置进草稿 run，状态=思考中。 */
+        runId = await ensureDraft(idea0, advIn, null, {
+          runId: opts?.runId,
+          thinkState: "running",
+          message: "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在「我的托管」里看。",
+        });
+        let idea = idea0;
         let optimizeInfo: { original: string; optimized: string; changes: string[] } | null = null;
         if (autoOptimize) {
           try {
@@ -773,7 +963,7 @@ export function LazyWorkshop({
             }
           } catch { /* 优化通道失败：用原想法继续，决策卡不宣称优化 */ }
         }
-        const r = await api.jjLazyThink({ idea, skillIds });
+        const r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId });
         const d = r.decision;
         const aiDecision: DecisionValue = {
           ...d,
@@ -787,16 +977,16 @@ export function LazyWorkshop({
           optimize: optimizeInfo,
         };
         setAiSnapshot(aiDecision);
-        const manual = new Set(manualFields);
+        const manual = new Set(manualIn);
         const finalAdv: AdvValue = {
-          ...adv,
-          title: manual.has("title") && adv.title.trim() ? adv.title : d.title,
-          style: manual.has("style") ? adv.style : (d.style as StyleName),
-          episodesText: manual.has("episodes") ? adv.episodesText : String(d.episodes),
-          durationText: manual.has("duration") ? adv.durationText : String(d.durationSec),
-          aspect: manual.has("aspect") ? adv.aspect : d.aspect,
-          styleCard: manual.has("styleCard") ? adv.styleCard : r.styleLab.card,
-          styleAnchor: manual.has("styleAnchor") ? adv.styleAnchor : r.styleLab.anchor,
+          ...advIn,
+          title: manual.has("title") && advIn.title.trim() ? advIn.title : d.title,
+          style: manual.has("style") ? advIn.style : (d.style as StyleName),
+          episodesText: manual.has("episodes") ? advIn.episodesText : String(d.episodes),
+          durationText: manual.has("duration") ? advIn.durationText : String(d.durationSec),
+          aspect: manual.has("aspect") ? advIn.aspect : d.aspect,
+          styleCard: manual.has("styleCard") ? advIn.styleCard : r.styleLab.card,
+          styleAnchor: manual.has("styleAnchor") ? advIn.styleAnchor : r.styleLab.anchor,
         };
         const finalDecision: DecisionValue = {
           ...aiDecision,
@@ -809,31 +999,73 @@ export function LazyWorkshop({
         };
         setDecision(finalDecision);
         setAdv(finalAdv);
+        setManualFields(manualIn);
         setThinkStep(THINK_STEPS.length);
-        const kept = manualFields.length
-          ? `你手动改的 ${manualFields.length} 项已保留，AI 只补了没改的。`
+        /* 手动优先的最终值写回草稿 run，大纲落库可见。 */
+        await saveToRun(runId, finalAdv, finalDecision, idea0);
+        const kept = manualIn.length
+          ? `你手动改的 ${manualIn.length} 项已保留，AI 只补了没改的。`
           : "";
         if (!autoStart) {
+          await api.jjLazySetThinkState({
+            runId, state: "done",
+            message: `大纲/决策已生成并保存：《${finalAdv.title}》。可手动改高级设置，改完点一键托管（用这条已保存的想法，不重复建）。`,
+            error: "",
+          });
           setAdvancedOpen(true);
-          return `AI 已思考完，决策卡和高级设置都可手动改，改完点「一键托管」才创建。${kept}${r.sourceNote}`;
+          return `AI 已思考完，大纲已保存到「我的托管」。决策卡和高级设置都可手动改，改完点「一键托管」。${kept}${r.sourceNote}`;
         }
-        const finalConfig = buildConfig(finalAdv, finalDecision);
+        const finalConfig = buildConfig(finalAdv, finalDecision, idea0);
         const est = await api.jjLazyEstimate(finalConfig);
         if (est.needsPaidConfirm) {
-          return `AI 已思考完并给出决策卡。成本预估含付费/未知价通道，先勾选确认再点「一键托管」，未确认不会调用。${kept}${r.sourceNote}`;
+          await api.jjLazySetThinkState({
+            runId, state: "waiting_paid",
+            message: "大纲已生成并保存。成本预估含付费/未知价通道，勾选确认后点一键托管，未确认不会调用。",
+            error: "",
+          });
+          return `AI 已思考完，大纲已保存到「我的托管」。成本预估含付费/未知价通道，先勾选确认再点「一键托管」，未确认不会调用。${kept}${r.sourceNote}`;
         }
-        const created = await api.jjLazyCreateRun(finalConfig);
-        setSelectedRunId(created.runId);
         const started = await api.jjLazyStartRun({
-          runId: created.runId,
+          runId,
           stopAfterText: false,
           overrideCompliance: false,
           forceText: false,
         });
+        if (started.ok) {
+          setDraftRunId(null);
+          setStoryDraft("");
+          setDecision(null);
+        }
         return `AI 已决策《${finalConfig.title}》并自动开始托管。${kept}${started.message}`;
+      } catch (e) {
+        setThinkStep(-1);
+        const msg = errText(e);
+        if (runId != null) {
+          await api.jjLazySetThinkState({
+            runId, state: "failed",
+            message: `大纲思考失败：${msg}。想法已保存到「我的托管」，点「重新思考大纲」重试。`,
+            error: msg,
+          }).catch(() => undefined);
+          invalidate();
+          throw new Error(`想法已保存到「我的托管」，但大纲思考失败：${msg}。在下方托管详情点「重新思考大纲」重试，想法不会丢。`);
+        }
+        throw new Error(`想法保存失败：${msg}。输入框里的想法还在，检查网络后重试。`);
       } finally {
         window.clearInterval(timer);
       }
+    });
+  };
+  /* 已有草稿重试思考：用保存的想法原文+高级设置，复用同一条 run。 */
+  const retryThink = (run: LazyRun) => {
+    const { adv: runAdv } = advFromRun(run);
+    setStoryDraft(run.story);
+    setAdv(runAdv);
+    setSelectedRunId(run.id);
+    thinkAndGenerate(false, {
+      runId: run.id,
+      idea: run.story,
+      adv: runAdv,
+      manual: ["title", "style", "episodes", "duration", "aspect", "styleCard", "styleAnchor"],
     });
   };
   const voiceIdea = () => {
@@ -945,6 +1177,19 @@ export function LazyWorkshop({
             >
               {busy === "只思考" ? "AI 思考中…" : "只思考，先改高级再托管"}
             </button>
+            <button
+              type="button"
+              aria-label="打开高级设置手动调整"
+              className={`${btn} border-[var(--accent)] px-5 py-3.5 font-bold`}
+              onClick={() => {
+                setAdvancedOpen(true);
+                requestAnimationFrame(() =>
+                  document.getElementById("lazy-advanced")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+                );
+              }}
+            >
+              高级设置 · 手动调整{manualFields.length ? `（已手动 ${manualFields.length} 项）` : ""}
+            </button>
             <label className="flex max-w-xl items-start gap-2 text-sm leading-6">
               <input
                 type="checkbox"
@@ -1012,7 +1257,7 @@ export function LazyWorkshop({
               <div aria-label="智能导演代理节奏表" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] p-2">
                 <p className="font-semibold">智能导演代理：{decision.director.pace}</p>
                 <div className="mt-1 overflow-x-auto">
-                  <table className="w-full min-w-[520px] text-left text-xs leading-5">
+                  <table className="w-full text-left text-xs leading-5 [overflow-wrap:anywhere]">
                     <thead><tr className="text-[var(--dim)]"><th className="pr-2">集</th><th className="pr-2">开场3秒钩子</th><th className="pr-2">节拍</th><th className="pr-2">反转点</th><th>结尾悬念</th></tr></thead>
                     <tbody>
                       {decision.director.rhythm.map((r) => (
@@ -1060,9 +1305,9 @@ export function LazyWorkshop({
               className="w-20 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-2 py-1" />
             <FieldError text={errors["qc"]} />
           </label>
-          <details className="mt-4" open={advancedOpen}
+          <details id="lazy-advanced" className="mt-4 scroll-mt-4" open={advancedOpen}
             onToggle={(e) => setAdvancedOpen((e.target as HTMLDetailsElement).open)}>
-            <summary className="cursor-pointer text-sm font-semibold">高级设置（可手动调整，改过的 AI 不覆盖；默认不用选）{manualFields.length ? ` · 已手动 ${manualFields.length} 项` : ""}</summary>
+            <summary className="cursor-pointer rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-3 py-2.5 text-base font-bold">高级设置 · 手动调整（剧名/集数/时长/地区/画风/画幅/通道/音色…点开改，改过的 AI 不覆盖）{manualFields.length ? ` · 已手动 ${manualFields.length} 项` : ""}</summary>
           <div className="mt-3 space-y-2">
             {FORMULA.map((row) => (
               <div key={row.label} className="flex flex-wrap items-center gap-2">
@@ -1203,7 +1448,11 @@ export function LazyWorkshop({
                 <span className="block text-xs text-[var(--dim)]">
                   第 {r.currentEpisode}/{r.totalEpisodes} 集 · {STATUS_LABEL[r.status] ?? r.status} ·{" "}
                   {STAGE_LABEL[r.stage] ?? r.stage} · {r.progress}%
+                  {thinkStateOf(r) ? ` · ${THINK_LABEL[thinkStateOf(r)]}` : ""}
                 </span>
+                {r.story ? (
+                  <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">想法：{r.story}</span>
+                ) : null}
               </button>
             ))}
           </div>
@@ -1219,6 +1468,7 @@ export function LazyWorkshop({
             onOpenCanvas={onOpenCanvas}
             setNotice={setNotice}
             skills={skills.data?.skills ?? []}
+            onRetryThink={retryThink}
           />
         ) : selectedRunId != null ? (
           <p className="mt-5 text-sm text-[var(--dim)]">托管详情加载中…</p>
@@ -2044,7 +2294,9 @@ function advFromRun(run: LazyRun): { adv: AdvValue; decision: DecisionValue; raw
   const styleLabRaw = (rawDecision["styleLab"] ?? {}) as Record<string, unknown>;
   const directorRaw = (rawDecision["director"] ?? {}) as Record<string, unknown>;
   const adv: AdvValue = {
-    title: str(cfg["title"], run.title),
+    /* 只认 config 里保存的剧名：run.title 可能是占位项目名，
+       当手动值锁死会挡住 AI 起名（重试思考时尤其）。 */
+    title: typeof cfg["title"] === "string" ? cfg["title"] : "",
     episodesText: String(num(cfg["episodes"], run.totalEpisodes || 12)),
     durationText: String(num(cfg["durationSec"], 120)),
     region: (REGIONS as readonly string[]).includes(String(cfg["region"]))
@@ -2184,9 +2436,9 @@ function RunAdvancedPanel({
     });
   };
   return (
-    <details className="mt-4 rounded-[var(--radius)] border border-[var(--border)] p-3">
-      <summary className="cursor-pointer text-sm font-semibold">
-        高级设置（可手动调整，保存后后续阶段生效，已完成不重跑）
+    <details id={`lazy-run-advanced-${run.id}`} className="mt-4 scroll-mt-4 rounded-[var(--radius)] border border-[var(--accent)] p-3">
+      <summary className="cursor-pointer text-base font-bold">
+        高级设置 · 手动调整（剧名/集数/时长/地区/画风/画幅/通道/音色…点开改，保存后后续阶段生效，已完成不重跑）
       </summary>
       <div className="mt-3">
         <LazyAdvancedEditor
@@ -2235,6 +2487,7 @@ function RunDetail({
   onOpenCanvas,
   setNotice,
   skills,
+  onRetryThink,
 }: {
   run: LazyRun;
   skills: { id: number; name: string; enabled: boolean }[];
@@ -2244,6 +2497,7 @@ function RunDetail({
   runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
   onOpenCanvas: (projectId: number) => void;
   setNotice: (s: string) => void;
+  onRetryThink: (run: LazyRun) => void;
 }) {
   const [rightsOk, setRightsOk] = useState(false);
   const ep = run.currentEpisode;
@@ -2419,6 +2673,20 @@ function RunDetail({
         >
           在原画布打开精修
         </button>
+        <button
+          type="button"
+          aria-label="打开已有托管高级设置手动调整"
+          className={`${btn} border-[var(--accent)] font-bold`}
+          onClick={() => {
+            const el = document.getElementById(`lazy-run-advanced-${run.id}`) as HTMLDetailsElement | null;
+            if (el) {
+              el.open = true;
+              el.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+          }}
+        >
+          高级设置 · 手动调整
+        </button>
       </div>
       <div className="mt-3" aria-label={`托管进度${run.progress}%`}>
         <div className="h-2.5 overflow-hidden rounded-full bg-[var(--bg)]">
@@ -2448,6 +2716,44 @@ function RunDetail({
       </p>
       {run.error ? <p className="mt-1 text-sm text-red-300">错误：{run.error}</p> : null}
       {cost.summary ? <p className="mt-1 text-xs text-[var(--dim)]">成本口径：{cost.summary}</p> : null}
+      {(() => {
+        const ts = thinkStateOf(run);
+        const cfg = parseJson<Record<string, unknown>>(run.configJson, {});
+        const dec = parseJson<Record<string, unknown>>(String(cfg["decisionJson"] ?? ""), {});
+        const outline = typeof dec["outline"] === "string" ? dec["outline"] : "";
+        const logline = typeof dec["logline"] === "string" ? dec["logline"] : "";
+        const st = parseJson<Record<string, unknown>>(run.stateJson, {});
+        const thinkAt = typeof st["thinkUpdatedAt"] === "string" ? Date.parse(st["thinkUpdatedAt"]) : NaN;
+        const staleRunning = ts === "running" && Number.isFinite(thinkAt) && Date.now() - thinkAt > 3 * 60 * 1000;
+        if (!run.story && !ts && !outline) return null;
+        return (
+          <div aria-label="想法与大纲" className="mt-3 rounded-[var(--radius)] border border-[var(--accent)] p-3 text-sm leading-6">
+            <p className="font-bold">
+              想法与大纲{ts ? ` · ${staleRunning ? "上次思考中断" : THINK_LABEL[ts]}` : ""}
+            </p>
+            {run.story ? <p className="mt-1">你的想法：{run.story}</p> : null}
+            {staleRunning ? (
+              <p className="mt-1 text-amber-300">上次大纲思考可能因刷新/关页中断，想法已保存，点「重新思考大纲」继续，不会丢。</p>
+            ) : null}
+            {ts === "failed" && run.error ? (
+              <p role="alert" className="mt-1 text-red-300">失败原因：{run.error}</p>
+            ) : null}
+            {logline ? <p className="mt-1">梗概：{logline}</p> : null}
+            {outline ? <p className="mt-1 whitespace-pre-wrap">大纲：{outline}</p> : null}
+            {(ts === "failed" || staleRunning || (run.status === "draft" && !outline)) ? (
+              <button
+                type="button"
+                aria-label="重新思考大纲"
+                className={`${btnPrimary} mt-2`}
+                disabled={busy !== ""}
+                onClick={() => onRetryThink(run)}
+              >
+                {busy === "只思考" ? "AI 思考大纲中…" : "重新思考大纲"}
+              </button>
+            ) : null}
+          </div>
+        );
+      })()}
       <RunAdvancedPanel run={run} skills={skills} busy={busy} runAction={runAction} setNotice={setNotice} />
       <DocsPanel runId={run.id} setNotice={setNotice} />
       <CreativeToolsPanel runId={run.id} packs={packs} shotImages={shotImages} runAction={runAction} setNotice={setNotice} />
@@ -2560,7 +2866,13 @@ function RunDetail({
       <div className="mt-2 flex flex-wrap gap-2">
         <button type="button" aria-label="自动质检全部已生成图片" className={btnPrimary} disabled={busy !== ""}
           onClick={() => void runAction("自动质检", async () => {
-            const done = reviewImages.filter((n) => n.mediaUrl).slice(0, 16);
+            const allDone = reviewImages.filter((n) => n.mediaUrl);
+            /* 每批最多16张：没质检过的排前面，再点一次查下一批，
+               不重复查前16张冒充全部质检完。 */
+            const done = [...allDone]
+              .sort((a, b) =>
+                (settingsOf(a)["qcOk"] ? 1 : 0) - (settingsOf(b)["qcOk"] ? 1 : 0))
+              .slice(0, 16);
             if (done.length === 0) return "还没有已生成的图片可质检。";
             const images: { nodeId: number; dataBase64: string; mimeType: string }[] = [];
             for (const n of done) {
@@ -2584,7 +2896,11 @@ function RunDetail({
             }
             if (images.length === 0) return "图片像素取不到，质检没跑成（不假装合格）。";
             const r = await api.jjLazyQcImages({ runId: run.id, images });
-            return r.note;
+            const skipped = done.length - images.length;
+            const remain = allDone.length - done.length;
+            return r.note
+              + (skipped > 0 ? `另有 ${skipped} 张像素取不到未质检，不算合格。` : "")
+              + (remain > 0 ? `本批质检 ${done.length}/${allDone.length} 张，还有 ${remain} 张没查，再点一次质检下一批。` : "");
           })}>
           自动质检（逐张打分）
         </button>
