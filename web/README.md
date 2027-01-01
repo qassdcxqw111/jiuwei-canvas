@@ -6,7 +6,7 @@ AI 漫剧无限画布的独立网页版：纯静态页面 + 浏览器直连免�
 
 1. **单文件版（最省事）**：`dist-single/index.html`（约 491KB）双击就能打开，也能拖到任何免费静态托管（GitHub Pages / Cloudflare Pages / Netlify Drop）直接上线。
 2. **本地服务版**：`./start.sh`（Windows 双击 `start.bat`），打开 http://127.0.0.1:4173/
-3. **托管版（GitHub Pages）**：本目录在 `qassdcxqw111/jiuwei-canvas` 的 `web/` 下，仓库根已带 `.github/workflows/pages.yml`（自动构建 `web/` 并发布），仓库根 `docs/` 是现成构建产物备份。开启只需仓库主人点一次：Settings → Pages → Build and deployment → Source 选 **GitHub Actions**，之后每次推 `web/` 自动更新；或 Source 选 Deploy from a branch → main → /docs（二选一）。发布地址 https://qassdcxqw111.github.io/jiuwei-canvas/ 。Pages 未开启前，也可先用 CDN 直达单文件版 https://cdn.statically.io/gh/qassdcxqw111/jiuwei-canvas/main/web/dist-single/index.html 。相对路径 `base: './'`，子路径托管不用改配置。
+3. **托管版（GitHub Pages）**：本目录在 `qassdcxqw111/jiuwei-canvas` 的 `web/` 下，仓库根 `docs/` 是现成构建产物（与 `web/dist/` 同步）。开启只需仓库主人点一次：仓库 Settings → Pages → Build and deployment → Source 选 **Deploy from a branch** → Branch 选 **main**、文件夹选 **/docs** → Save，约 1 分钟后发布地址 https://qassdcxqw111.github.io/jiuwei-canvas/ 即可打开。Pages 未开启前，也可先用 CDN 直达单文件版 https://cdn.statically.io/gh/qassdcxqw111/jiuwei-canvas/main/web/dist-single/index.html 。（Actions 自动发布工作流文件因 GitHub App 无 workflow 权限未能推送，本地备在 `jiuwei-canvas/.github/workflows/pages.yml`，需要时由仓库主人在网页端新建该文件即可切换 Source 为 GitHub Actions。）相对路径 `base: './'`，子路径托管不用改配置。
 
 切换方法：三处是同一份代码、同一套数据格式。在一处点「导出」拿 JSON，到另一处点「导入」即可搬家（媒体本体存在浏览器 IndexedDB，不随 JSON 走，见下）。
 
