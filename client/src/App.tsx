@@ -8,6 +8,7 @@
  * .jj-scope 作用域隔离（见 theme.css）。
  */
 import {
+Component,
 lazy,
 Suspense,
 useEffect,
@@ -381,45 +382,134 @@ function mentionNamesOf(n: NodeT): string[] {
  * 会话只取一次（模块级缓存），object URL 随会话存活、不提前回收，
  * 免得还挂在某个节点上的地址被撤掉。
  * ------------------------------------------------------------------ */
-const mediaObjectUrlCache = new Map<string, Promise<string>>();
+/* 闪退修复（2027-01-01 二轮）：旧版把每个图片/视频/音频整文件
+   fetch 成 Blob 存进模块级 Map，整个会话永不释放、不限量——打开
+   大项目画布时几十个视频（单个可达几十 MB）全进内存，安卓
+   WebView 被系统杀进程（闪退），Windows 端卡死/打不开。现改为：
+   ① LRU 有界缓存（≤40 条且估算字节 ≤80MB），淘汰时 revoke；
+   ② 引用计数，组件卸载后可被淘汰释放；
+   ③ 并发 fetch ≤4 排队，不再开画布瞬间几十路齐拉；
+   ④ 视频/音频默认不取字节：缩略图只显占位牌，带 controls 的
+      先显点按播放牌，用户点了才取整文件播放（见 MediaVideo）。
+   显示语义不变：仍走 fetch→object URL，不退回直连 ./blobs。 */
+type MediaEntry = {
+  promise: Promise<string>;
+  objectUrl: string | null;
+  bytes: number;
+  refs: number;
+  lastUsed: number;
+};
+const mediaCache = new Map<string, MediaEntry>();
+const MEDIA_MAX_ENTRIES = 40;
+const MEDIA_MAX_BYTES = 80 * 1024 * 1024;
+let mediaCachedBytes = 0;
+let mediaFetchActive = 0;
+const mediaFetchQueue: Array<() => void> = [];
 
-function mediaObjectUrl(rawUrl: string): Promise<string> {
-  const hit = mediaObjectUrlCache.get(rawUrl);
-  if (hit) return hit;
-  const p = (async () => {
-    const res = await fetch(rawUrl);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const blob = await res.blob();
-    return URL.createObjectURL(blob);
-  })().catch(() => {
-    /* 取不到字节：把缓存清掉（下次挂载可重试），并回落原始地址。 */
-    mediaObjectUrlCache.delete(rawUrl);
-    return rawUrl;
-  });
-  mediaObjectUrlCache.set(rawUrl, p);
-  return p;
+function mediaFetchSlot(): Promise<void> {
+  if (mediaFetchActive < 4) {
+    mediaFetchActive += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => mediaFetchQueue.push(resolve));
+}
+function mediaFetchDone(): void {
+  const next = mediaFetchQueue.shift();
+  if (next) next();
+  else mediaFetchActive = Math.max(0, mediaFetchActive - 1);
+}
+function evictMediaCache(): void {
+  if (mediaCache.size <= MEDIA_MAX_ENTRIES && mediaCachedBytes <= MEDIA_MAX_BYTES)
+    return;
+  const idle = [...mediaCache.entries()]
+    .filter(([, e]) => e.refs <= 0)
+    .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+  for (const [url, e] of idle) {
+    if (mediaCache.size <= MEDIA_MAX_ENTRIES && mediaCachedBytes <= MEDIA_MAX_BYTES)
+      break;
+    mediaCache.delete(url);
+    mediaCachedBytes = Math.max(0, mediaCachedBytes - e.bytes);
+    if (e.objectUrl) URL.revokeObjectURL(e.objectUrl);
+  }
+}
+function acquireMedia(rawUrl: string): MediaEntry {
+  const hit = mediaCache.get(rawUrl);
+  if (hit) {
+    hit.refs += 1;
+    hit.lastUsed = Date.now();
+    return hit;
+  }
+  const entry: MediaEntry = {
+    promise: Promise.resolve(rawUrl),
+    objectUrl: null,
+    bytes: 0,
+    refs: 1,
+    lastUsed: Date.now(),
+  };
+  entry.promise = (async () => {
+    await mediaFetchSlot();
+    try {
+      const res = await fetch(rawUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      entry.bytes = blob.size;
+      mediaCachedBytes += blob.size;
+      entry.objectUrl = URL.createObjectURL(blob);
+      evictMediaCache();
+      return entry.objectUrl;
+    } catch {
+      /* 取不到字节：清缓存（下次挂载可重试），回落原始地址。 */
+      if (mediaCache.get(rawUrl) === entry) mediaCache.delete(rawUrl);
+      return rawUrl;
+    } finally {
+      mediaFetchDone();
+    }
+  })();
+  mediaCache.set(rawUrl, entry);
+  return entry;
+}
+/* 用户主动操作（截取探时长/抽帧）取字节：走同一有界缓存，
+   用完 60 秒后释放引用，可被淘汰回收。 */
+async function mediaObjectUrl(rawUrl: string): Promise<string> {
+  const entry = acquireMedia(rawUrl);
+  try {
+    return await entry.promise;
+  } finally {
+    window.setTimeout(() => releaseMedia(rawUrl), 60_000);
+  }
+}
+function releaseMedia(rawUrl: string): void {
+  const e = mediaCache.get(rawUrl);
+  if (!e) return;
+  e.refs = Math.max(0, e.refs - 1);
+  e.lastUsed = Date.now();
+  evictMediaCache();
 }
 
-/** 把服务端给的媒体地址解析成可显示的地址：解析完成前返回 null
- * （调用方先不渲染媒体元素，容器底色顶着），完成后返回 object
- * URL（或失败回落的原始地址）。 */
-function useMediaSrc(rawUrl: string | null | undefined): string | null {
+/** 把服务端给的媒体地址解析成可显示的地址。enabled=false 时
+ * 完全不取字节（视频/音频点按前），返回 null。 */
+function useMediaSrc(
+  rawUrl: string | null | undefined,
+  enabled = true,
+): string | null {
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
-    if (!rawUrl) {
+    if (!rawUrl || !enabled) {
       setSrc(null);
       return;
     }
     let alive = true;
     setSrc(null);
-    void mediaObjectUrl(rawUrl).then((u) => {
+    const entry = acquireMedia(rawUrl);
+    void entry.promise.then((u) => {
       if (alive) setSrc(u);
     });
     return () => {
       alive = false;
+      releaseMedia(rawUrl);
     };
-  }, [rawUrl]);
-  return rawUrl ? src : null;
+  }, [rawUrl, enabled]);
+  return rawUrl && enabled ? src : null;
 }
 
 type DataAttrs = {
@@ -433,27 +523,114 @@ function MediaImg({
   Omit<ImgHTMLAttributes<HTMLImageElement>, "src">) {
   const src = useMediaSrc(url);
   if (!src) return null;
-  return <img {...props} src={src} />;
+  return (
+    <img loading="lazy" decoding="async" {...props} src={src} />
+  );
 }
 
+/* 视频（闪退修复）：不再一挂载就把整文件拉进内存。
+   - 无 controls 且非 autoPlay = 缩略图：只显占位牌，零拉取；
+   - 有 controls：先显点按播放牌，点了才取字节并自动播放；
+   - autoPlay（悬停预览/放大层）：用户已明确要看，立即取。 */
 function MediaVideo({
   url,
   ...props
 }: { url: string } & DataAttrs &
   Omit<VideoHTMLAttributes<HTMLVideoElement>, "src">) {
-  const src = useMediaSrc(url);
-  if (!src) return null;
-  return <video {...props} src={src} />;
+  const playable = Boolean(props.controls || props.autoPlay);
+  const [activated, setActivated] = useState(Boolean(props.autoPlay));
+  const src = useMediaSrc(url, activated);
+  const dataAttrs: DataAttrs = {};
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith("data-")) dataAttrs[k as `data-${string}`] = v as string | boolean;
+  }
+  if (!playable) {
+    return (
+      <span
+        {...dataAttrs}
+        aria-hidden={props["aria-hidden"]}
+        aria-label={props["aria-label"]}
+        className={`grid place-items-center bg-black text-white/70 ${props.className ?? ""}`}
+        style={props.style}
+      >
+        <span aria-hidden="true" className="text-sm leading-none">▶</span>
+      </span>
+    );
+  }
+  if (!activated) {
+    return (
+      <button
+        type="button"
+        {...dataAttrs}
+        aria-label={props["aria-label"] ? `点按加载并播放：${props["aria-label"]}` : "点按加载并播放视频"}
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          setActivated(true);
+        }}
+        className={`grid place-items-center bg-black text-white ${props.className ?? ""}`}
+        style={props.style}
+      >
+        <span className="flex flex-col items-center gap-1">
+          <span aria-hidden="true" className="grid size-11 place-items-center rounded-full bg-white/15 text-lg leading-none">▶</span>
+          <span className="text-[11px] text-white/75">点按播放</span>
+        </span>
+      </button>
+    );
+  }
+  if (!src) {
+    return (
+      <span
+        {...dataAttrs}
+        role="status"
+        className={`grid place-items-center bg-black text-xs text-white/75 ${props.className ?? ""}`}
+        style={props.style}
+      >
+        视频加载中…
+      </span>
+    );
+  }
+  return <video {...props} autoPlay src={src} />;
 }
 
+/* 音频同理：点按才取字节，节点卡不再预拉配音文件。 */
 function MediaAudio({
   url,
   ...props
 }: { url: string } & DataAttrs &
   Omit<AudioHTMLAttributes<HTMLAudioElement>, "src">) {
-  const src = useMediaSrc(url);
-  if (!src) return null;
-  return <audio {...props} src={src} />;
+  const [activated, setActivated] = useState(Boolean(props.autoPlay));
+  const src = useMediaSrc(url, activated);
+  const dataAttrs: DataAttrs = {};
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith("data-")) dataAttrs[k as `data-${string}`] = v as string | boolean;
+  }
+  if (!activated) {
+    return (
+      <button
+        type="button"
+        {...dataAttrs}
+        aria-label={props["aria-label"] ? `点按加载并播放：${props["aria-label"]}` : "点按加载并播放音频"}
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          setActivated(true);
+        }}
+        className={`rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)] ${props.className ?? ""}`}
+        style={props.style}
+      >
+        ▶ 点按播放音频
+      </button>
+    );
+  }
+  if (!src) {
+    return (
+      <span role="status" className={`text-xs text-[var(--dim)] ${props.className ?? ""}`}>
+        音频加载中…
+      </span>
+    );
+  }
+  return <audio {...props} autoPlay src={src} />;
 }
 
 /** ZoomableImage 的媒体通道版：先把地址解析成 object URL 再交给它，
@@ -5808,8 +5985,9 @@ function BatchQueuePanel({
     queryKey: ["jj-batch", projectId],
     queryFn: () => api.jjListBatchTasks({ projectId }),
     refetchInterval: (q) =>
-      q.state.data?.tasks.some((t) => t.status === "queued" || t.status === "running")
-        ? 4000
+      q.state.data?.tasks.some((t) => t.status === "queued" || t.status === "running") &&
+      (typeof document === "undefined" || document.visibilityState === "visible")
+        ? 5000
         : false,
   });
   const rules = useQuery({
@@ -7184,6 +7362,8 @@ function Canvas({
   const project = useQuery({
     queryKey: ["jj-project", projectId],
     queryFn: () => api.jjGetProject({ id: projectId }),
+    /* 闪退修复：大项目数据离开画布 60 秒后释放，不常驻内存。 */
+    gcTime: 60_000,
     /* SPEED (owner 2026-11-19, both canvases alike): 1s while a
      * node is generating, down from 3s — a landed product lights
      * its node within about a second. */
@@ -7192,7 +7372,7 @@ function Canvas({
     refetchInterval: (query) =>
       query.state.data?.nodes.some((n) => n.status === "generating") &&
       (typeof document === "undefined" || document.visibilityState === "visible")
-        ? 2500
+        ? 4000
         : false,
   });
 
@@ -7346,8 +7526,9 @@ function Canvas({
     queryKey: ["jj-batch", projectId],
     queryFn: () => api.jjListBatchTasks({ projectId }),
     refetchInterval: (q) =>
-      q.state.data?.tasks.some((t) => t.status === "queued" || t.status === "running")
-        ? 4000
+      q.state.data?.tasks.some((t) => t.status === "queued" || t.status === "running") &&
+      (typeof document === "undefined" || document.visibilityState === "visible")
+        ? 5000
         : false,
   });
   /* 资产库的项目筛选清单：只在打开资产库时才拉，首屏不预拉。 */
@@ -7428,6 +7609,27 @@ function Canvas({
   const nodes: NodeT[] = localNodes ?? data?.nodes ?? [];
   const edges: EdgeT[] = data?.edges ?? [];
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  /* 闪退修复：邻接表与 allOthers 一次预计算（useMemo），旧版每个
+     节点渲染时都跑 nodes.filter + edges.some（O(n×e) 每节点一遍），
+     平移/轮询每帧全量重算，安卓主线程被拖垮。 */
+  const adjacency = useMemo(() => {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const others = new Map<number, NodeT[]>();
+    const allOthers = new Map<number, NodeT[]>();
+    for (const n of nodes) {
+      others.set(n.id, []);
+      allOthers.set(n.id, nodes.filter((o) => o.id !== n.id));
+    }
+    for (const e of edges) {
+      const f = byId.get(e.fromNodeId);
+      const t = byId.get(e.toNodeId);
+      if (f && t) {
+        others.get(f.id)?.push(t);
+        others.get(t.id)?.push(f);
+      }
+    }
+    return { others, allOthers };
+  }, [nodes, edges]);
   /* Optimistic lines not yet mirrored by a real edge. A pending line
    * whose pair is already linked — in EITHER direction — is not
    * shown: the pair's one line already exists (owner 2026-11-16). */
@@ -10876,6 +11078,26 @@ function Canvas({
           aria-hidden
         >
             {edges.filter((edge) => {
+              /* 闪退修复：两端都远离视口的连线不渲染（选中线除外），
+                 大项目不再全量画几百条 SVG 路径。 */
+              if (edge.id !== selectedEdgeId) {
+                const em = boardSize.w < 768 ? 400 : 900;
+                const ex1 = (0 - view.x) / view.k - em;
+                const ey1 = (0 - view.y) / view.k - em;
+                const ex2 = (boardSize.w - view.x) / view.k + em;
+                const ey2 = (boardSize.h - view.y) / view.k + em;
+                /* 包围盒相交：两端都在视口外但线身横穿画面的长连线
+                   也保留，不无故消失。 */
+                const fn = nodeById.get(edge.fromNodeId);
+                const tn = nodeById.get(edge.toNodeId);
+                if (fn && tn) {
+                  const bx1 = Math.min(fn.x, tn.x);
+                  const bx2 = Math.max(fn.x + fn.w, tn.x + tn.w);
+                  const by1 = Math.min(fn.y, tn.y);
+                  const by2 = Math.max(fn.y + TITLE_H + fn.h, tn.y + TITLE_H + tn.h);
+                  if (bx2 < ex1 || bx1 > ex2 || by2 < ey1 || by1 > ey2) return false;
+                }
+              }
               if (edgeMode === "all") return true;
               if (edge.id === selectedEdgeId) return true;
               if (edgeMode === "off") return false;
@@ -11246,7 +11468,7 @@ function Canvas({
             /* 视口裁剪（性能）：离视口很远的未选中节点只渲染
                轻量占位，不挂媒体与编辑面板；平移靠近自动恢复，
                滚出视口的视频随卸载暂停。 */
-            const margin = 700;
+            const margin = boardSize.w < 768 ? 300 : 700;
             const vx1 = (0 - view.x) / view.k - margin;
             const vy1 = (0 - view.y) / view.k - margin;
             const vx2 = (boardSize.w - view.x) / view.k + margin;
@@ -11284,24 +11506,19 @@ function Canvas({
               onClick={(e) => handleNodeClickConnect(node, e)}
               style={{
                 opacity: dimmed ? 0.35 : undefined,
-                filter: nodeFocusDimmed(node)
-                  ? "blur(1px) brightness(0.85)"
-                  : undefined,
+                /* 手机上去掉 blur 滤镜（大节点卡逐帧模糊很贵），
+                   只留 opacity 变暗。 */
+                filter:
+                  nodeFocusDimmed(node) && boardSize.w >= 768
+                    ? "blur(1px) brightness(0.85)"
+                    : undefined,
                 transition: "opacity 150ms ease, filter 150ms ease",
               }}
             >
               <NodeCard
                 node={node}
-                others={nodes.filter(
-                  (n) =>
-                    n.id !== node.id &&
-                    edges.some(
-                      (e) =>
-                        (e.fromNodeId === node.id && e.toNodeId === n.id) ||
-                        (e.fromNodeId === n.id && e.toNodeId === node.id),
-                    ),
-                )}
-                allOthers={nodes.filter((n) => n.id !== node.id)}
+                others={adjacency.others.get(node.id) ?? []}
+                allOthers={adjacency.allOthers.get(node.id) ?? []}
                 onDisconnectNode={(otherId) =>
                   disconnectBetween(node.id, otherId)
                 }
@@ -11662,18 +11879,8 @@ function Canvas({
                       <div className="min-h-0 overflow-y-auto">
                         <PromptBox
                           node={n}
-                          others={nodes.filter(
-                            (o) =>
-                              o.id !== n.id &&
-                              edges.some(
-                                (e) =>
-                                  (e.fromNodeId === n.id &&
-                                    e.toNodeId === o.id) ||
-                                  (e.fromNodeId === o.id &&
-                                    e.toNodeId === n.id),
-                              ),
-                          )}
-                          allOthers={nodes.filter((o) => o.id !== n.id)}
+                          others={adjacency.others.get(n.id) ?? []}
+                          allOthers={adjacency.allOthers.get(n.id) ?? []}
                           large
                           onSave={(prompt) =>
                             updateNode.mutate({ id: n.id, prompt })
@@ -12425,8 +12632,9 @@ function ChatPanel({
      * 2026-11-19): 500ms, down from 3.5s — the same interval as the
      * main canvas's chat panels. */
     refetchInterval: (query) =>
-      query.state.data?.messages.some((m) => m.state === "pending")
-        ? 500
+      query.state.data?.messages.some((m) => m.state === "pending") &&
+      (typeof document === "undefined" || document.visibilityState === "visible")
+        ? 1500
         : false,
   });
   const send = useMutation({
@@ -12974,7 +13182,7 @@ function ChatPanel({
             ) : (
               <div className="flex flex-col gap-3">
                 {messages.map((m) => (
-                  <div key={m.id}>
+                  <div key={m.id} className="[content-visibility:auto] [contain-intrinsic-size:auto_120px]">
                     <ChatMessageView role={m.role} text={m.text}>
                       <JjChatAttView atts={m.atts} />
                     </ChatMessageView>
@@ -13663,8 +13871,9 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
        足够及时，也比 500ms 少一半服务端压力（2026-12-30 加载失败
        排查时调的；画布内对话的 500ms 是作者定的速度偏好，不动）。 */
     refetchInterval: (query) =>
-      query.state.data?.messages.some((m) => m.state === "pending")
-        ? 1000
+      query.state.data?.messages.some((m) => m.state === "pending") &&
+      (typeof document === "undefined" || document.visibilityState === "visible")
+        ? 2000
         : false,
   });
   const send = useMutation({
@@ -13904,7 +14113,7 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
         ) : (
           <div className="flex flex-col gap-3">
             {messages.map((m) => (
-              <div key={m.id}>
+              <div key={m.id} className="[content-visibility:auto] [contain-intrinsic-size:auto_120px]">
                 <ChatMessageView role={m.role} text={m.text}>
                   <JjChatAttView atts={m.atts} />
                 </ChatMessageView>
@@ -14291,6 +14500,8 @@ function SkillsPage({ onBack }: { onBack: () => void }) {
   const skills = useQuery({
     queryKey: ["jj-skills", "full"],
     queryFn: () => api.jjListSkills({ includeContent: true }),
+    /* 技能全文约 50 万字：离开管理页 60 秒后释放缓存。 */
+    gcTime: 60_000,
   });
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -16375,13 +16586,64 @@ export function JinjieApp({
 }
 
 /* 空间入口：先到门户首页（九尾），点「九尾画布」才进九尾。 */
+/* 视图级错误兜底（闪退修复 2027-01-01）：每个一级视图独立套一层，
+   单页渲染崩溃只显示该页的恢复面板（返回首页/重新加载），不再整
+   空间白屏或被误认闪退。key 随 view 变化，切换视图自动复位。 */
+class ViewErrorBoundary extends Component<
+  { label: string; onHome: () => void; children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+  override componentDidCatch(error: unknown): void {
+    console.error(`view ${this.props.label} render failed`, error);
+  }
+  override render(): ReactNode {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-[var(--bg)] px-6 text-center text-[var(--text)]">
+        <p className="text-base leading-7">
+          「{this.props.label}」这一页打开时出了点问题。
+          <br />
+          数据都存在服务端，不会丢。先回首页，或重新加载一次。
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <button
+            type="button"
+            aria-label="返回九尾首页"
+            onClick={this.props.onHome}
+            className="min-h-11 rounded-[var(--radius)] bg-[var(--accent)] px-5 text-base font-semibold text-[var(--accent-text)]"
+          >
+            返回首页
+          </button>
+          <button
+            type="button"
+            aria-label="重新加载页面"
+            onClick={() => window.location.reload()}
+            className="min-h-11 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-5 text-base text-[var(--text)]"
+          >
+            重新加载
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
+
 export function App() {
   const [view, setView] = useState<
     "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit"
   >("home");
   const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
+  const wrap = (label: string, node: ReactNode) => (
+    <ViewErrorBoundary key={view} label={label} onHome={() => setView("home")}>
+      {node}
+    </ViewErrorBoundary>
+  );
   if (view === "lazy") {
-    return (
+    return wrap("懒人模式",
       <Suspense
         fallback={
           <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">
@@ -16396,11 +16658,11 @@ export function App() {
             setView("canvas");
           }}
         />
-      </Suspense>
+      </Suspense>,
     );
   }
   if (view === "canvas") {
-    return (
+    return wrap("画布",
       <JinjieApp
         key={canvasProjectId ?? "list"}
         initialProjectId={canvasProjectId}
@@ -16413,11 +16675,11 @@ export function App() {
           setCanvasProjectId(null);
           setView("home");
         }}
-      />
+      />,
     );
   }
   if (view === "learn") {
-    return (
+    return wrap("学习中心",
       <Suspense
         fallback={
           <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">
@@ -16426,18 +16688,18 @@ export function App() {
         }
       >
         <LearnCenter onBack={() => setView("home")} onOpenStyle={() => setView("style")} />
-      </Suspense>
+      </Suspense>,
     );
   }
   if (view === "style") {
-    return (
+    return wrap("画风实验室",
       <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">画风实验室加载中…</div>}>
         <StyleLab onBack={() => setView("home")} />
-      </Suspense>
+      </Suspense>,
     );
   }
   if (view === "kit") {
-    return (
+    return wrap("制作升级包",
       <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">制作升级包加载中…</div>}>
         <ProductionKit
           onBack={() => setView("home")}
@@ -16446,11 +16708,11 @@ export function App() {
             setView("canvas");
           }}
         />
-      </Suspense>
+      </Suspense>,
     );
   }
   if (view === "prompt") {
-    return (
+    return wrap("提示词优化器",
       <div className="min-h-dvh bg-[var(--bg)] text-[var(--text)]">
         <div className="mx-auto w-full max-w-3xl px-4 pb-16 pt-[calc(env(safe-area-inset-top,0px)+1.5rem)] sm:px-6">
           <div className="flex flex-wrap items-center gap-3">
@@ -16466,17 +16728,17 @@ export function App() {
             </Suspense>
           </div>
         </div>
-      </div>
+      </div>,
     );
   }
   if (view === "skills") {
-    return <SkillsPage onBack={() => setView("home")} />;
+    return wrap("技能库", <SkillsPage onBack={() => setView("home")} />);
   }
   if (view === "data") {
-    return <DataPage onBack={() => setView("home")} />;
+    return wrap("数据", <DataPage onBack={() => setView("home")} />);
   }
   if (view === "api") {
-    return <ApiSettingsPage onBack={() => setView("home")} onOpenLearn={() => setView("learn")} />;
+    return wrap("外部模型", <ApiSettingsPage onBack={() => setView("home")} onOpenLearn={() => setView("learn")} />);
   }
-  return <PortalHome onEnter={setView} />;
+  return wrap("首页", <PortalHome onEnter={setView} />);
 }

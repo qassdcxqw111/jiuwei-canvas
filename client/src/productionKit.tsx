@@ -347,7 +347,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
             <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
               {pending.map((n) => (
                 <label key={n.id} className={`block rounded-[var(--radius)] border bg-[var(--bg)] p-2 ${checkedPending[n.id] ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
-                  {n.mediaUrl ? <img src={n.mediaUrl} alt={n.title} className="aspect-video w-full rounded object-cover" /> : null}
+                  {n.mediaUrl ? <img loading="lazy" decoding="async" src={n.mediaUrl} alt={n.title} className="aspect-video w-full rounded object-cover" /> : null}
                   <span className="mt-2 flex items-start gap-2 text-xs leading-5">
                     <input type="checkbox" aria-label={`勾选审核 ${n.title}`} className="mt-0.5 h-5 w-5 shrink-0"
                       checked={!!checkedPending[n.id]}
@@ -519,7 +519,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
                   const st = node ? settingsOf(node) : {};
                   return (
                     <article key={c.nodeId} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-3 text-sm">
-                      {node?.mediaUrl ? <img src={node.mediaUrl} alt={c.label} className="aspect-video w-full rounded object-cover" />
+                      {node?.mediaUrl ? <img loading="lazy" decoding="async" src={node.mediaUrl} alt={c.label} className="aspect-video w-full rounded object-cover" />
                         : <div className="flex aspect-video items-center justify-center rounded bg-[var(--surface)] text-[var(--dim)]">还没图</div>}
                       <p className="mt-2 font-semibold">{c.label}</p>
                       <p className="text-xs leading-5 text-[var(--dim)]">节点{c.nodeId} · {c.priceNote}{node?.genSeconds ? ` · 耗时 ${node.genSeconds.toFixed(1)}秒` : ""} · 审核 {st["reviewStatus"] ?? "待生成"}</p>
@@ -601,7 +601,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
                 const check = packCheck[pn.nodeId] ?? { fixed: false, markers: false, light: false };
                 return (
                   <article key={pn.nodeId} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-3 text-sm">
-                    {node?.mediaUrl ? <img src={node.mediaUrl} alt={pn.label} className="aspect-video w-full rounded object-cover" />
+                    {node?.mediaUrl ? <img loading="lazy" decoding="async" src={node.mediaUrl} alt={pn.label} className="aspect-video w-full rounded object-cover" />
                       : <div className="flex aspect-video items-center justify-center rounded bg-[var(--surface)] text-[var(--dim)]">还没图</div>}
                     <p className="mt-2 font-semibold">{pn.label} · 节点{pn.nodeId} · 审核 {node ? settingsOf(node)["reviewStatus"] ?? "未标注" : ""}</p>
                     {pn.view !== "front" ? (
@@ -847,10 +847,10 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
             const retouched = imageNodes.filter((n) => settingsOf(n)["sourceNodeId"] === String(retouchSrc) && settingsOf(n)["retouched"] === "1");
             return src?.mediaUrl ? (
               <div className="mt-3 grid grid-cols-2 gap-3">
-                <figure><img src={src.mediaUrl} alt={`原图 ${src.title}`} className="aspect-video w-full rounded object-cover" />
+                <figure><img loading="lazy" decoding="async" src={src.mediaUrl} alt={`原图 ${src.title}`} className="aspect-video w-full rounded object-cover" />
                   <figcaption className="mt-1 text-xs text-[var(--dim)]">原图（保留不动）</figcaption></figure>
                 {retouched[retouched.length - 1]?.mediaUrl ? (
-                  <figure><img src={retouched[retouched.length - 1]?.mediaUrl ?? ""} alt="已修图" className="aspect-video w-full rounded object-cover" />
+                  <figure><img loading="lazy" decoding="async" src={retouched[retouched.length - 1]?.mediaUrl ?? ""} alt="已修图" className="aspect-video w-full rounded object-cover" />
                     <figcaption className="mt-1 text-xs text-[var(--dim)]">已修图（{retouched[retouched.length - 1]?.title}，审核 {settingsOf(retouched[retouched.length - 1] as KitNode)["reviewStatus"] ?? ""}）</figcaption></figure>
                 ) : <div className="flex aspect-video items-center justify-center rounded bg-[var(--bg)] text-sm text-[var(--dim)]">还没有已修图</div>}
               </div>
@@ -1006,7 +1006,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
               {(assetsQ.data?.assets ?? []).length === 0 ? <p className={hint}>没有符合的资产（资产/设定图/场景图会进素材库）。</p> : null}
               {(assetsQ.data?.assets ?? []).map((a) => (
                 <div key={a.node.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm">
-                  {a.node.mediaUrl ? <img src={a.node.mediaUrl} alt={a.node.title} className="h-14 w-24 rounded object-cover" /> : null}
+                  {a.node.mediaUrl ? <img loading="lazy" decoding="async" src={a.node.mediaUrl} alt={a.node.title} className="h-14 w-24 rounded object-cover" /> : null}
                   <span className="min-w-0 flex-1">
                     <span className="font-semibold">{a.node.title}</span>
                     <span className="block text-xs leading-5 text-[var(--dim)]">

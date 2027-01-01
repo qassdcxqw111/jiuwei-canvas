@@ -56,9 +56,11 @@ function label(n: { title: string; kind: string; id: number }): string {
   return n.title.trim() || `${KIND_LABEL[n.kind] ?? n.kind}节点 ${n.id}`;
 }
 
-/* 媒体地址解析（与 App.tsx 同口径的最小版）：fetch 成 object URL
-   再显示，带缓存；只解析当前页/当前轨真正渲染的缩略图。 */
-const thumbCache = new Map<string, Promise<string>>();
+/* 媒体地址解析（闪退修复 2027-01-01）：图片缩略图 fetch 成
+   object URL 显示，缓存上限 40 条、淘汰 revoke；视频缩略图
+   绝不拉整文件，只显占位牌（旧版为 20px 小图拉几十 MB 视频，
+   是安卓闪退主因之一）。 */
+const thumbCache = new Map<string, { p: Promise<string>; url: string | null }>();
 function useThumb(rawUrl: string | null | undefined): string | null {
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
@@ -67,19 +69,29 @@ function useThumb(rawUrl: string | null | undefined): string | null {
       return;
     }
     let alive = true;
-    let p = thumbCache.get(rawUrl);
-    if (!p) {
-      p = (async () => {
+    let entry = thumbCache.get(rawUrl);
+    if (!entry) {
+      entry = { p: Promise.resolve(rawUrl), url: null };
+      const e = entry;
+      e.p = (async () => {
         const res = await fetch(rawUrl);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return URL.createObjectURL(await res.blob());
+        e.url = URL.createObjectURL(await res.blob());
+        while (thumbCache.size > 40) {
+          const oldest = thumbCache.keys().next().value as string | undefined;
+          if (!oldest || oldest === rawUrl) break;
+          const old = thumbCache.get(oldest);
+          thumbCache.delete(oldest);
+          if (old?.url) URL.revokeObjectURL(old.url);
+        }
+        return e.url;
       })().catch(() => {
         thumbCache.delete(rawUrl);
         return rawUrl;
       });
-      thumbCache.set(rawUrl, p);
+      thumbCache.set(rawUrl, entry);
     }
-    void p.then((u) => {
+    void entry.p.then((u) => {
       if (alive) setSrc(u);
     });
     return () => {
@@ -100,19 +112,17 @@ function Thumb({
   title: string;
   className: string;
 }) {
-  const src = useThumb(kind === "image" || kind === "video" ? mediaUrl : null);
+  const src = useThumb(kind === "image" ? mediaUrl : null);
   if (kind === "image" && src)
-    return <img src={src} alt={`${title} 缩略图`} loading="lazy" className={className} />;
-  if (kind === "video" && src)
+    return <img src={src} alt={`${title} 缩略图`} loading="lazy" decoding="async" className={className} />;
+  if (kind === "video" && mediaUrl)
     return (
-      <video
-        src={src}
-        muted
-        playsInline
-        preload="none"
-        aria-label={`${title} 视频缩略图（不自动播放）`}
-        className={className}
-      />
+      <span
+        aria-label={`${title} 视频缩略图（点开节点播放）`}
+        className={`${className} grid place-items-center bg-black text-white/70`}
+      >
+        <span aria-hidden="true" className="text-sm leading-none">▶</span>
+      </span>
     );
   return (
     <span

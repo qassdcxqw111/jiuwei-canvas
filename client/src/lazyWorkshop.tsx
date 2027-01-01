@@ -677,7 +677,6 @@ export function LazyWorkshop({
   const [storyError, setStoryError] = useState("");
   const fullAuto = adv.fullAuto;
   const autoStyleLab = adv.autoStyleLab;
-  const skillIds = adv.skillIds;
   const errors = advErrors(adv);
   const hasErrors = Object.keys(errors).length > 0;
   const patchAdv = useCallback((patch: Partial<AdvValue>, field: string) => {
@@ -4067,7 +4066,10 @@ function SingleTools({
     enabled: result != null,
     refetchInterval: (q) => {
       const node = q.state.data?.nodes.find((n) => n.id === result?.nodeId);
-      return node && node.status === "generating" ? 3000 : false;
+      return node && node.status === "generating" &&
+        (typeof document === "undefined" || document.visibilityState === "visible")
+        ? 4000
+        : false;
     },
   });
   const resultNode = resultProject.data?.nodes.find((n) => n.id === result?.nodeId);

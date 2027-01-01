@@ -58,7 +58,7 @@ export function LearnCenter({ onBack, onOpenStyle }: { onBack: () => void; onOpe
   const upgrades = useQuery({
     queryKey: ["jj-upgrades"],
     queryFn: () => api.jjUpgradeList({}),
-    refetchInterval: (q) => q.state.data?.items.some((i) => i.status === "running" || i.status === "queued") ? 5000 : false,
+    refetchInterval: (q) => q.state.data?.items.some((i) => i.status === "running" || i.status === "queued") && (typeof document === "undefined" || document.visibilityState === "visible") ? 5000 : false,
   });
   const requestUpgrade = useMutation({
     mutationFn: (v: { text: string; source: "manual" | "learn" | "rollback"; recordId: number | null }) =>

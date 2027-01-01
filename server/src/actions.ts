@@ -6363,28 +6363,6 @@ async function lazySpawnAgent(
   });
 }
 
-function lazyMediaFileId(node: NodeRow): string {
-  const mime = (node.mimeType ?? "").toLowerCase();
-  const ext = mime.includes("mp4")
-    ? "mp4"
-    : mime.includes("wav")
-      ? "wav"
-      : mime.includes("mpeg") || mime.includes("mp3")
-        ? "mp3"
-        : mime.includes("png")
-          ? "png"
-          : mime.includes("webp")
-            ? "webp"
-            : mime.includes("jpeg") || mime.includes("jpg")
-              ? "jpg"
-              : node.kind === "video"
-                ? "mp4"
-                : node.kind === "audio"
-                  ? "mp3"
-                  : "bin";
-  return `node-${node.id}.${ext}`;
-}
-
 function lazyComposeToken(run: LazyRunRow): string {
   return `lazy-run-${run.id}-ep${run.currentEpisode}`;
 }

@@ -327,3 +327,11 @@
 .roam-cursor-hidden * {
   cursor: none !important;
 }
+
+/* 闪退修复：手机上去掉连线光效的 drop-shadow 滤镜（逐帧重绘贵），
+   光效本身保留。 */
+@media (max-width: 768px) {
+  .edge-pulse {
+    filter: none;
+  }
+}

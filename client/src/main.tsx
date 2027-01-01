@@ -71,6 +71,16 @@ class BootErrorBoundary extends Component<
   }
 }
 
+/* 全局错误只记录不弹窗（闪退修复）：避免未捕获异常把页面打死
+   或反复弹错；渲染崩溃由 BootErrorBoundary / 视图兜底接住。 */
+window.addEventListener("error", (e) => {
+  console.error("window error", e.message);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  console.error("unhandled rejection", e.reason);
+  e.preventDefault();
+});
+
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {
   throw new Error("missing generated space root element");
