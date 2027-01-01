@@ -7865,6 +7865,10 @@ const lazyActions = {
             color: z.string(),
             signature: z.string(),
           }),
+          /* 已审核锁定的三视图节点编号（2027-01-01 捏脸按钮
+             修复：面板要能就地显示「已锁定」，此前 packs 不带
+             锁定状态，点完审核通过页面上毫无变化）。 */
+          faceViewNodeIds: z.array(z.number()),
         }),
       ),
     }),
@@ -7911,6 +7915,14 @@ const lazyActions = {
             name: p.name,
             imageCount: parsePackImages(p.imagesJson).length,
             face: faceParamsOfPack(p, projectNodes),
+            faceViewNodeIds: projectNodes
+              .filter(
+                (n) =>
+                  lazyRoleOf(n) === "face-view" &&
+                  Number(parseSettings(n)["characterPackId"] ?? 0) === p.id,
+              )
+              .map((n) => n.id)
+              .sort((a, b) => a - b),
           })),
       };
     },

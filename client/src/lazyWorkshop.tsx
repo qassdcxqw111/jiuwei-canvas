@@ -1651,12 +1651,78 @@ function CreativeToolsPanel({
   const faceSyncRef = useRef<{ key: string; json: string }>({ key: "", json: "" });
   const faceRef = useRef(face);
   faceRef.current = face;
+  /* 捏脸按钮就地反馈（2027-01-01 修复「审核了不能同意」）：
+     此前两按钮走全局 runAction，结果只写页面最顶部的 notice，
+     按钮本身没有处理中/禁用/成功状态，面板也不显示已锁定——
+     用户滚在托管详情深处点完毫无可见变化，以为点不动。
+     现在处理中/成功/失败/缺项全部就地显示在按钮正下方。 */
+  const queryClient = useQueryClient();
+  const [faceBusy, setFaceBusy] = useState<"" | "save" | "approve">("");
+  const [faceMsg, setFaceMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
+  const [justLocked, setJustLocked] = useState<Record<number, number[]>>({});
   const [styleCard, setStyleCard] = useState("国漫");
   const [shotId, setShotId] = useState(0);
   const [voiceId, setVoiceId] = useState("female");
   const [bubbleStyle, setBubbleStyle] = useState<"对话框" | "旁白框" | "底部字幕">("对话框");
   const activePack = packs.find((p) => p.id === packId) ?? packs[0];
   const assetName = (activePack?.name.split("·").pop() ?? "").trim();
+  const lockedNodeIds = activePack
+    ? (justLocked[activePack.id] ?? activePack.faceViewNodeIds)
+    : [];
+  const submitFace = async (approved: boolean) => {
+    if (faceBusy) return;
+    const label = approved ? "审核通过" : "保存捏脸";
+    if (!activePack) {
+      setFaceMsg({ kind: "err", text: `${label}失败：还没有选中的角色锁定包，先生成资产与角色锁定包再捏脸。` });
+      return;
+    }
+    const missing = (
+      [
+        ["脸型", face.faceShape],
+        ["五官", face.features],
+        ["发型", face.hair],
+        ["识别色", face.color],
+        ["标志物", face.signature],
+      ] as const
+    ).filter(([, v]) => !v.trim()).map(([k]) => k);
+    if (missing.length) {
+      setFaceMsg({
+        kind: "err",
+        text: `还不能${approved ? "同意锁定" : "保存"}：缺 ${missing.join("、")}，补齐这${missing.length}项再点。`,
+      });
+      return;
+    }
+    setFaceBusy(approved ? "approve" : "save");
+    setFaceMsg({
+      kind: "info",
+      text: approved ? "处理中：正在锁定并生成正/侧/背三视图节点…" : "处理中：正在保存捏脸参数…",
+    });
+    try {
+      const r = await api.jjLazyFaceLock({
+        runId, packId: activePack.id, ...face, approved,
+      });
+      if (!r.ok) {
+        setFaceMsg({ kind: "err", text: `${label}失败：${r.message}` });
+        return;
+      }
+      if (approved) {
+        setJustLocked((m) => ({ ...m, [activePack.id]: r.nodeIds }));
+        setFaceMsg({
+          kind: "ok",
+          text: `已审核通过并锁定「${assetName || activePack.name}」：三视图节点已建 ${r.nodeIds.length} 个（编号 ${r.nodeIds.join("、")}）。在画布或出图审核关逐张生成审核，之后每镜自动带身份参考，换装不换脸。`,
+        });
+      } else {
+        setFaceMsg({ kind: "ok", text: r.message });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["jj-lazy-run"] });
+      void queryClient.invalidateQueries({ queryKey: ["jj-lazy-runs"] });
+      void queryClient.invalidateQueries({ queryKey: ["jj-projects"] });
+    } catch (e) {
+      setFaceMsg({ kind: "err", text: `${label}失败：${errText(e)}` });
+    } finally {
+      setFaceBusy("");
+    }
+  };
   useEffect(() => {
     if (!activePack) return;
     const key = `${runId}:${activePack.id}`;
@@ -1696,9 +1762,10 @@ function CreativeToolsPanel({
     URL.revokeObjectURL(url);
     setNotice("已导出独立字幕轨（.ass，含气泡样式与情绪字效）；合成成片时也可烧录字幕。");
   };
-  const faceInput = (label: string, key: keyof typeof face, ph: string) => (
+  const faceInput = (label: string, key: keyof typeof face, ph: string, maxLength: number) => (
     <label className="text-sm">{label}
-      <input aria-label={`捏脸${label}`} value={face[key]} placeholder={ph}
+      <input aria-label={`捏脸${label}`} value={face[key]} placeholder={ph} maxLength={maxLength}
+        disabled={faceBusy !== ""}
         onChange={(e) => setFace((f) => ({ ...f, [key]: e.target.value }))}
         className={`${inputCls} mt-1`} />
     </label>
@@ -1713,9 +1780,11 @@ function CreativeToolsPanel({
             <>
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 <select aria-label="选择捏脸角色" className={inputCls + " w-auto"} value={activePack?.id ?? 0}
+                  disabled={faceBusy !== ""}
                   onChange={(e) => {
                     const next = packs.find((p) => p.id === Number(e.target.value));
                     setPackId(Number(e.target.value));
+                    setFaceMsg(null);
                     if (next) {
                       faceSyncRef.current = { key: `${runId}:${next.id}`, json: JSON.stringify(next.face) };
                       setFace({ ...next.face });
@@ -1724,24 +1793,47 @@ function CreativeToolsPanel({
                   {packs.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
                 <span className="text-xs text-[var(--dim)]">五字段已从角色锁定包自动带出（识别色默认带服装主色），可直接改；捏脸先交你审核，审核通过才锁定，之后每镜自动带身份参考，换装不换脸。</span>
+                {lockedNodeIds.length ? (
+                  <span aria-label="捏脸已锁定状态" className="rounded-full border border-emerald-400/60 px-2.5 py-1 text-xs font-semibold text-emerald-300">
+                    已审核锁定 · 三视图节点 {lockedNodeIds.length} 个（编号 {lockedNodeIds.join("、")}）
+                  </span>
+                ) : (
+                  <span aria-label="捏脸待审核状态" className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--dim)]">
+                    待审核锁定
+                  </span>
+                )}
               </div>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {faceInput("脸型", "faceShape", "如：鹅蛋脸、下颌线柔和")}
-                {faceInput("五官", "features", "如：剑眉、丹凤眼、左眉尾小痣")}
-                {faceInput("发型", "hair", "如：黑色高马尾、碎发刘海")}
-                {faceInput("识别色", "color", "如：赭红布带")}
-                {faceInput("标志物", "signature", "如：右手虎口旧茧")}
+                {faceInput("脸型", "faceShape", "如：鹅蛋脸、下颌线柔和", 500)}
+                {faceInput("五官", "features", "如：剑眉、丹凤眼、左眉尾小痣", 500)}
+                {faceInput("发型", "hair", "如：黑色高马尾、碎发刘海", 300)}
+                {faceInput("识别色", "color", "如：赭红布带", 200)}
+                {faceInput("标志物", "signature", "如：右手虎口旧茧", 500)}
               </div>
               <div className="mt-2 flex flex-wrap gap-2">
                 <button type="button" aria-label="保存捏脸参数待审核" className={btn}
-                  onClick={() => void runAction("保存捏脸", async () => (await api.jjLazyFaceLock({ runId, packId: activePack?.id ?? 0, ...face, approved: false })).message)}>
-                  保存捏脸（待我审核）
+                  disabled={faceBusy !== ""}
+                  onClick={() => void submitFace(false)}>
+                  {faceBusy === "save" ? "保存中…" : "保存捏脸（待我审核）"}
                 </button>
                 <button type="button" aria-label="审核通过锁定并生成三视图" className={btnPrimary}
-                  onClick={() => void runAction("锁定三视图", async () => (await api.jjLazyFaceLock({ runId, packId: activePack?.id ?? 0, ...face, approved: true })).message)}>
-                  我审核通过，锁定并生成三视图
+                  disabled={faceBusy !== ""}
+                  onClick={() => void submitFace(true)}>
+                  {faceBusy === "approve" ? "处理中，正在锁定…" : "我审核通过，锁定并生成三视图"}
                 </button>
               </div>
+              {faceMsg ? (
+                <p role={faceMsg.kind === "err" ? "alert" : "status"} aria-label="捏脸操作结果"
+                  className={`mt-2 rounded-[var(--radius)] border px-3 py-2 text-sm leading-6 ${
+                    faceMsg.kind === "err"
+                      ? "border-red-400/60 text-red-200"
+                      : faceMsg.kind === "ok"
+                        ? "border-emerald-400/60 text-emerald-200"
+                        : "border-[var(--accent)] text-[var(--text)]"
+                  }`}>
+                  {faceMsg.text}
+                </p>
+              ) : null}
             </>
           ) : <p className="text-[var(--dim)]">先生成资产与角色锁定包，再捏脸。</p>}
         </div>
