@@ -26,9 +26,10 @@ type LazyRun = ApiResponse<typeof api, "jjLazyGetRun">["run"];
 type LazyPack = ApiResponse<typeof api, "jjLazyGetRun">["packs"][number];
 type Estimate = ApiResponse<typeof api, "jjLazyEstimate">;
 
-/* 风格库（与画风实验室/画布同一份）：16 种立体/写实类
-   可选，漫剧/短剧各取适用子集；2D 类待确认未启用，
-   不进懒人可选。默认仍 3D国漫；「赛博」为存量别名，
+/* 风格库（与画风实验室/画布同一份）：24 种可选
+   （16 种立体/写实类 + 8 种 2D 类），漫剧/短剧各取适用
+   子集，2D 类两种模式均可选。默认仍 3D国漫，AI 无明确
+   题材匹配不默认选 2D；「赛博」为存量别名，
    只为读回存量托管保留类型，新选择用赛博朋克霓虹。 */
 const STYLES = STYLE_LIBRARY;
 type StyleName = (typeof STYLE_LIBRARY)[number]["name"] | "赛博";
@@ -357,7 +358,7 @@ function LazyAdvancedEditor({
       <fieldset className="mt-4">
         <legend className="text-sm font-semibold">画风（风格库 {value.dramaMode === "short" ? "短剧" : "漫剧"}适用 {stylesForMode(value.dramaMode).length} 种 · 默认 3D国漫）<ManualBadge show={has("style")} /></legend>
         <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
-          选中后锚点句+负面词自动注入后续生图提示词（下方画风卡/锚点句同步，可手改）；手动选的 AI 决策不覆盖。2D 类风格待确认未启用，不在此可选。
+          选中后锚点句+负面词自动注入后续生图提示词（下方画风卡/锚点句同步，可手改）；手动选的 AI 决策不覆盖。2D 类 8 种已纳入可选（分类选「2D」：水墨国风/古风工笔/港漫硬派/美式漫画/像素风/田园手绘/日系赛璐璐/韩漫条漫厚涂），默认仍 3D国漫，AI 无明确题材匹配不默认选 2D。
           {value.style === "写实真人感" ? "写实真人感近景糊脸风险高：单人近景光线充足，多人改中景过肩；发布须带 AI 生成声明。" : ""}
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1739,7 +1740,7 @@ function DocsPanel({ runId, setNotice }: { runId: number; setNotice: (s: string)
    镜头分格模板与遮嘴借位 / 草图预览转高清 / 声线绑定与
    字幕气泡情绪字效。小白一键，自动调用优先。 */
 const SHOT_TEMPLATES = ["特写", "过肩", "对峙双人", "竖分格", "横分格", "遮嘴-背影", "遮嘴-侧脸", "遮嘴-遮挡物", "遮嘴-远景"] as const;
-const STYLE_CARD_NAMES = STYLE_LIBRARY.map((x) => x.name); /* 风格库16种；2D类待确认未启用，不进换皮 */
+const STYLE_CARD_NAMES = STYLE_LIBRARY.map((x) => x.name); /* 风格库24种（含2D类8种），换皮同样可选 */
 function emotionOf(line: string): { label: string; cls: string } {
   if (/[!！]{2,}|怒|吼|滚|住手/.test(line)) return { label: "怒吼", cls: "text-lg font-black tracking-wide" };
   if (/[?？]|什么|怎么|难道/.test(line)) return { label: "惊讶", cls: "text-base font-bold" };

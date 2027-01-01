@@ -3,9 +3,10 @@
    画布单点生图 / 制作升级包共用同一份定义，前后端同源，
    避免各处各维护一份风格串。只学风格描述，不用具体作品 /
    IP / 工作室名做锚点（合家欢3D动画、田园手绘为中性改名）。
-   16 种立体/写实类可选；8 种 2D 类只在画风实验室
-   「2D类·待确认」区展示，未启用——不进懒人/画布可选、
-   不进 AI 自动选卡、不设默认，等使用者确认再启用。
+   24 种可选：16 种立体/写实类 + 8 种 2D 类（2027-01-01
+   使用者拍板「2D类也纳入可选」）。2D 类进懒人/画风实验室/
+   画布/换皮/升级包可选与 AI 自动选卡候选池，但默认仍
+   3D国漫，无明确题材匹配时 AI 不默认选 2D。
    存量别名（赛博/国漫/半写实厚涂）只做查表映射，
    存量 run/项目的已存画风名不改写。 */
 
@@ -154,13 +155,11 @@ export const STYLE_LIBRARY: StyleDef[] = [
     negative: "血腥，军事标识，廉价游戏CG，文字水印",
     swatch: "linear-gradient(135deg,#3a352c,#8a7d5c 55%,#c96f2e)",
   },
-];
-
-/* 2D 类：只展示待确认，未启用（modes 为空即不可选）。 */
-export const STYLE_2D_PENDING: StyleDef[] = [
+  /* ---- 2D 类 8 种（2027-01-01 纳入可选，漫剧/短剧均可选；
+     负面词按各卡自身，不含平面二维类禁令） ---- */
   {
     name: "水墨国风", category: "2D", genre: "古风江湖山水",
-    modes: [], difficulty: "中高", blurRisk: "低",
+    modes: ["manhua", "short"], difficulty: "中高", blurRisk: "低",
     freeFit: "中", copyrightRisk: "低",
     anchor: "水墨国风平面绘画，宣纸留白，墨色浓淡干湿，成年人物修长比例，山水云雾层次，克制矿物色点缀",
     negative: "3D建模感，娃娃脸幼态，照片真人，满屏繁复，文字水印",
@@ -168,7 +167,7 @@ export const STYLE_2D_PENDING: StyleDef[] = [
   },
   {
     name: "古风工笔", category: "2D", genre: "古装言情宫廷",
-    modes: [], difficulty: "高", blurRisk: "低",
+    modes: ["manhua", "short"], difficulty: "高", blurRisk: "低",
     freeFit: "中", copyrightRisk: "低",
     anchor: "古风工笔重彩，细线勾勒，矿物色平涂罩染，成年人物端庄仪态，纹样精细，绢本质感",
     negative: "塑料3D，幼态，粗糙涂抹，文字水印",
@@ -176,7 +175,7 @@ export const STYLE_2D_PENDING: StyleDef[] = [
   },
   {
     name: "港漫硬派", category: "2D", genre: "江湖都市硬派动作",
-    modes: [], difficulty: "中高", blurRisk: "低",
+    modes: ["manhua", "short"], difficulty: "中高", blurRisk: "低",
     freeFit: "中", copyrightRisk: "低（打斗卸械不伤人）",
     anchor: "港漫硬派线条，强对比排线阴影，成年硬朗面孔，肌肉张力，城市江湖氛围，浓烈配色",
     negative: "血腥伤口，幼态，柔焦糖水色，文字水印",
@@ -184,7 +183,7 @@ export const STYLE_2D_PENDING: StyleDef[] = [
   },
   {
     name: "美式漫画", category: "2D", genre: "冒险都市英雄题材",
-    modes: [], difficulty: "中", blurRisk: "低",
+    modes: ["manhua", "short"], difficulty: "中", blurRisk: "低",
     freeFit: "高", copyrightRisk: "中（造型自创，不借具体角色）",
     anchor: "美式漫画墨线，分格叙事感，成年英雄比例，强明暗块面，网点质感，鲜明配色",
     negative: "抄袭式造型，幼态，照片真人，文字水印",
@@ -192,7 +191,7 @@ export const STYLE_2D_PENDING: StyleDef[] = [
   },
   {
     name: "像素风", category: "2D", genre: "复古游戏感轻喜剧",
-    modes: [], difficulty: "低中", blurRisk: "低",
+    modes: ["manhua", "short"], difficulty: "低中", blurRisk: "低",
     freeFit: "高", copyrightRisk: "低（不用具体游戏素材）",
     anchor: "像素艺术，清晰像素块，限定调色板，成年角色剪影可读，复古游戏场景层次，无抗锯齿糊边",
     negative: "高清写实，模糊像素，幼态大头，文字水印",
@@ -200,7 +199,7 @@ export const STYLE_2D_PENDING: StyleDef[] = [
   },
   {
     name: "田园手绘", category: "2D", genre: "乡村治愈生活流",
-    modes: [], difficulty: "中", blurRisk: "低",
+    modes: ["manhua", "short"], difficulty: "中", blurRisk: "低",
     freeFit: "中", copyrightRisk: "中（不用工作室名，造型自创）",
     anchor: "田园手绘动画质感，水彩背景，柔和线条，成年人物自然比例，乡村自然光，温暖生活气息",
     negative: "抄袭式造型，幼态，塑料3D，文字水印",
@@ -208,7 +207,7 @@ export const STYLE_2D_PENDING: StyleDef[] = [
   },
   {
     name: "日系赛璐璐", category: "2D", genre: "都市青春成年向",
-    modes: [], difficulty: "中", blurRisk: "低",
+    modes: ["manhua", "short"], difficulty: "中", blurRisk: "低",
     freeFit: "高", copyrightRisk: "中（造型自创）",
     anchor: "日系赛璐璐平涂，清晰线稿，两段阴影，成年人物比例，通透色彩，简洁背景层次",
     negative: "娃娃脸幼态，照片真人，厚涂油腻，文字水印",
@@ -216,7 +215,7 @@ export const STYLE_2D_PENDING: StyleDef[] = [
   },
   {
     name: "韩漫条漫厚涂", category: "2D", genre: "都市言情条漫",
-    modes: [], difficulty: "中高", blurRisk: "中",
+    modes: ["manhua", "short"], difficulty: "中高", blurRisk: "中",
     freeFit: "中", copyrightRisk: "低",
     anchor: "韩漫条漫厚涂，精致成年面孔，柔和渐变上色，细腻发丝高光，都市言情氛围，竖版构图",
     negative: "幼态，网红同脸，塑料3D，文字水印",
@@ -234,6 +233,14 @@ const STYLE_ALIASES: Record<string, string> = {
 export function styleByName(name: string): StyleDef | undefined {
   const key = STYLE_ALIASES[name.trim()] ?? name.trim();
   return STYLE_LIBRARY.find((s) => s.name === key);
+}
+
+/* 2D 类子集与判定：注入负面词时 2D 风格不叠加平面禁令。 */
+export const STYLE_2D_STYLES: StyleDef[] = STYLE_LIBRARY.filter(
+  (s) => s.category === "2D",
+);
+export function is2DStyle(name: string): boolean {
+  return styleByName(name)?.category === "2D";
 }
 
 export function stylesForMode(mode: StyleMode): StyleDef[] {

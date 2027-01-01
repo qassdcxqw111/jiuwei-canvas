@@ -1,5 +1,5 @@
 /* 制作升级包（2027-01-01，6 项可升级项升进九尾）：
-   ①设定图模板库 ②定妆 A/B 选型（风格库16种可选卡）
+   ①设定图模板库 ②定妆 A/B 选型（风格库24种可选卡，含2D类8种）
    ③场景四视角包+360全景试点 ④方位锚点/轴线/昼夜检查
    ⑤后期工序+四视图体检 ⑥素材版本/额度台账/试产门禁/五关看板。
    出图一律停审核关；A/B 只分发免费通道，付费明示确认。 */
@@ -300,7 +300,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
           <h1 className="text-2xl font-black sm:text-3xl">制作升级包</h1>
           <span className="text-sm text-[var(--dim)]">设定图 · 定妆选型 · 场景一致性 · 后期 · 流程</span>
         </div>
-        <p className={hint}>出图一律停审核关，不自动锁定、不批量推进；不生成红果/抖音封面；每镜参考上限角色≤2+场景1+道具1 不放松；风格库16种可选，懒人默认仍3D国漫。</p>
+        <p className={hint}>出图一律停审核关，不自动锁定、不批量推进；不生成红果/抖音封面；每镜参考上限角色≤2+场景1+道具1 不放松；风格库24种可选（16立体/写实+8种2D），懒人默认仍3D国漫。</p>
         <div className="mt-4 flex flex-wrap items-end gap-3">
           <label className={label}>当前项目
             <select aria-label="当前项目" className={`${input} mt-1 w-auto min-w-52`} value={pid}
@@ -422,7 +422,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
         </section>
 
         <section id="kit-casting" aria-label="定妆AB选型" className={`${card} mt-5`}>
-          <h2 className="text-lg font-bold">2. 定妆前 A/B 选型（风格库16种）</h2>
+          <h2 className="text-lg font-bold">2. 定妆前 A/B 选型（风格库24种，含2D类）</h2>
           <p className={hint}>同一模板提示词逐家免费通道各一张，或同角色多画风卡各一张；样张并排标注通道/模型/画风/耗时，审核通过后一键选定锁定。未选定不批量定妆。半写实精致厚涂近景糊脸风险高，男性群像须降美化层、大远景不用。</p>
           <label className={`${label} mt-3`}>选型提示词（同一套词分发）
             <textarea {...FIELDS.jjKitCastingDispatch.prompt} aria-label="选型提示词" className={`${input} mt-1`} rows={4} value={abPrompt}

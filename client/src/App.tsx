@@ -4492,7 +4492,7 @@ function NodeCard({
                     <option value="">不指定（按提示词）</option>
                     {STYLE_LIBRARY.map((st) => (
                       <option key={st.name} value={st.name}>
-                        {st.name}
+                        {st.name}{st.category === "2D" ? "（2D）" : ""}
                       </option>
                     ))}
                   </select>
@@ -5084,6 +5084,7 @@ function preflightIssues(
       }
       /* 半写实画风基底：最易崩的恐怖谷区间。 */
       if (/半写实|真人比例|电影CG|强景深|写实摄影|照片级|photoreal/i.test(n.prompt) &&
+        styleByName(nst["styleName"] ?? "")?.category !== "2D" &&
         !/远景|空镜|背影|剪影/.test(hay) &&
         !n.prompt.includes("【画风基底】") && !n.prompt.includes("风格化漫画基底")) {
         issues.push({
@@ -5091,7 +5092,7 @@ function preflightIssues(
           level: "warn",
           kind: "semi-real",
           label,
-          cause: "半写实电影CG画风基底（最易崩的恐怖谷区间）：改风格化3D国漫（立体建模、体积光影，不要2D/二维平面插画），写实只留远景背影剪影空镜，统一色温；点下方自动修复可一键追加基底条款",
+          cause: "半写实电影CG画风基底（最易崩的恐怖谷区间）：改风格化基底（默认3D国漫立体建模，或已选的2D风格卡），写实只留远景背影剪影空镜，统一色温；点下方自动修复可一键追加基底条款（已选2D风格的节点不追加平面禁令）",
           text: `「${label}」提示词是半写实电影CG基底，脸/手/多人同框最容易崩`,
         });
       }
