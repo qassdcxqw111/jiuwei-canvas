@@ -27,6 +27,7 @@ import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
+import { STYLE_LIBRARY, styleByName } from "../../server/src/styleLibrary";
 /* 3D 导演台按需加载（2026-12-30 加载失败修复）：DeskApp 连同 three.js
    占了首屏包的一大半（JS 共 1.53MB），而它只在点开导演台节点时才用。
    静态导入会让每次打开空间都先下载+解析整套 3D 代码，慢网络上壳层
@@ -4476,6 +4477,31 @@ function NodeCard({
                     className="w-36 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-xs text-[var(--text)] outline-none"
                   />
                 </label>
+              ) : null}
+              {node.kind === "image" ? (
+                <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+                  风格
+                  <select
+                    aria-label="生图风格"
+                    value={styleByName(settings["styleName"] ?? "")?.name ?? ""}
+                    onChange={(e) =>
+                      onSaveSettings({ ...settings, styleName: e.target.value })
+                    }
+                    className="max-w-36 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-xs text-[var(--text)]"
+                  >
+                    <option value="">不指定（按提示词）</option>
+                    {STYLE_LIBRARY.map((st) => (
+                      <option key={st.name} value={st.name}>
+                        {st.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+              {node.kind === "image" && styleByName(settings["styleName"] ?? "") ? (
+                <span className="text-xs leading-5 text-[var(--dim)]">
+                  生成时注入「{styleByName(settings["styleName"] ?? "")?.name}」锚点句与负面词
+                </span>
               ) : null}
               {node.kind === "image" || node.kind === "video" ? (
                 <label className="flex items-center gap-1 text-xs text-[var(--dim)]">

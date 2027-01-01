@@ -1,5 +1,5 @@
 /* 制作升级包（2027-01-01，6 项可升级项升进九尾）：
-   ①设定图模板库 ②定妆 A/B 选型（含半写实厚涂可选卡）
+   ①设定图模板库 ②定妆 A/B 选型（风格库16种可选卡）
    ③场景四视角包+360全景试点 ④方位锚点/轴线/昼夜检查
    ⑤后期工序+四视图体检 ⑥素材版本/额度台账/试产门禁/五关看板。
    出图一律停审核关；A/B 只分发免费通道，付费明示确认。 */
@@ -147,7 +147,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
   const [abMode, setAbMode] = useState<"providers" | "styles">("providers");
   const [abChecked, setAbChecked] = useState<Record<number, boolean>>({});
   const [abModel, setAbModel] = useState<Record<number, string>>({});
-  const [abStyles, setAbStyles] = useState<Record<string, boolean>>({ "3D国漫": true, "半写实厚涂": true });
+  const [abStyles, setAbStyles] = useState<Record<string, boolean>>({ "3D国漫": true, "半写实精致厚涂": true });
   const [abStyleProvider, setAbStyleProvider] = useState(0);
   const [confirmPaid, setConfirmPaid] = useState(false);
   const [candidates, setCandidates] = useState<{ nodeId: number; label: string; cls: string; priceNote: string; status: string }[]>([]);
@@ -300,7 +300,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
           <h1 className="text-2xl font-black sm:text-3xl">制作升级包</h1>
           <span className="text-sm text-[var(--dim)]">设定图 · 定妆选型 · 场景一致性 · 后期 · 流程</span>
         </div>
-        <p className={hint}>出图一律停审核关，不自动锁定、不批量推进；不生成红果/抖音封面；每镜参考上限角色≤2+场景1+道具1 不放松；半写实厚涂是可选卡，懒人默认画风不变。</p>
+        <p className={hint}>出图一律停审核关，不自动锁定、不批量推进；不生成红果/抖音封面；每镜参考上限角色≤2+场景1+道具1 不放松；风格库16种可选，懒人默认仍3D国漫。</p>
         <div className="mt-4 flex flex-wrap items-end gap-3">
           <label className={label}>当前项目
             <select aria-label="当前项目" className={`${input} mt-1 w-auto min-w-52`} value={pid}
@@ -391,7 +391,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
             <label className={label}>画风卡（风格串来源）
               <select aria-label="设定图画风卡" className={`${input} mt-1`} value={sheet.styleCard}
                 onChange={(e) => setSheet({ ...sheet, styleCard: e.target.value })}>
-                {(home.data?.styleCards ?? []).map((c) => <option key={c.name} value={c.name}>{c.name}{c.name === "半写实厚涂" ? "（可选，默认不启用）" : ""}</option>)}
+                {(home.data?.styleCards ?? []).map((c) => <option key={c.name} value={c.name}>{c.name}{c.name === "3D国漫" ? "（默认）" : ""}</option>)}
               </select></label>
             <label className={label}>项目常驻禁令（追加到禁令串，可空）
               <input {...FIELDS.jjKitBuildSheet.extraNegative} aria-label="项目常驻禁令" className={`${input} mt-1`} value={sheet.extraNegative}
@@ -422,8 +422,8 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
         </section>
 
         <section id="kit-casting" aria-label="定妆AB选型" className={`${card} mt-5`}>
-          <h2 className="text-lg font-bold">2. 定妆前 A/B 选型 + 半写实厚涂卡</h2>
-          <p className={hint}>同一模板提示词逐家免费通道各一张，或同角色多画风卡各一张；样张并排标注通道/模型/画风/耗时，审核通过后一键选定锁定。未选定不批量定妆。半写实厚涂默认不启用、不进懒人自动选卡；男性群像须降美化层、大远景不用。</p>
+          <h2 className="text-lg font-bold">2. 定妆前 A/B 选型（风格库16种）</h2>
+          <p className={hint}>同一模板提示词逐家免费通道各一张，或同角色多画风卡各一张；样张并排标注通道/模型/画风/耗时，审核通过后一键选定锁定。未选定不批量定妆。半写实精致厚涂近景糊脸风险高，男性群像须降美化层、大远景不用。</p>
           <label className={`${label} mt-3`}>选型提示词（同一套词分发）
             <textarea {...FIELDS.jjKitCastingDispatch.prompt} aria-label="选型提示词" className={`${input} mt-1`} rows={4} value={abPrompt}
               placeholder="先在上方按模板建设定图，提示词会自动填到这里；也可粘贴已有设定图提示词"
@@ -464,7 +464,7 @@ export function ProductionKit({ onBack, onOpenCanvas }: {
                     <input type="checkbox" aria-label={`画风卡 ${c.name}`} className="h-5 w-5"
                       checked={!!abStyles[c.name]}
                       onChange={(e) => setAbStyles({ ...abStyles, [c.name]: e.target.checked })} />
-                    {c.name}{c.name === "半写实厚涂" ? "（可选）" : ""}</label>
+                    {c.name}{c.name === "3D国漫" ? "（默认）" : ""}</label>
                 ))}
               </div>
             </div>

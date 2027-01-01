@@ -12,6 +12,12 @@ import { api, type ApiResponse } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { saveMediaFile } from "./mediaDownload";
 import { PromptOptimizerPanel } from "./promptOptimizer";
+import {
+  STYLE_CATEGORIES,
+  STYLE_LIBRARY,
+  styleByName,
+  stylesForMode,
+} from "../../server/src/styleLibrary";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -20,12 +26,18 @@ type LazyRun = ApiResponse<typeof api, "jjLazyGetRun">["run"];
 type LazyPack = ApiResponse<typeof api, "jjLazyGetRun">["packs"][number];
 type Estimate = ApiResponse<typeof api, "jjLazyEstimate">;
 
-const STYLES = [
-  { name: "3D国漫", desc: "立体国漫，推荐默认", swatch: "linear-gradient(135deg,#2b6f7e,#7fb069 55%,#e9c46a)" },
-  { name: "写实真人感", desc: "高风险：只宜远景空镜，近景自动风格化", swatch: "linear-gradient(135deg,#3a3a3a,#8a7967 55%,#d9c7a7)" },
-  { name: "赛博", desc: "风格化赛博国漫（非半写实）", swatch: "linear-gradient(135deg,#0f0c29,#302b63 55%,#00f5d4)" },
-] as const;
-type StyleName = (typeof STYLES)[number]["name"];
+/* 风格库（与画风实验室/画布同一份）：16 种立体/写实类
+   可选，漫剧/短剧各取适用子集；2D 类待确认未启用，
+   不进懒人可选。默认仍 3D国漫；「赛博」为存量别名，
+   只为读回存量托管保留类型，新选择用赛博朋克霓虹。 */
+const STYLES = STYLE_LIBRARY;
+type StyleName = (typeof STYLE_LIBRARY)[number]["name"] | "赛博";
+function stylePatch(name: string): Partial<AdvValue> {
+  const def = styleByName(name);
+  return def
+    ? { style: def.name as StyleName, styleCard: def.name, styleAnchor: def.anchor }
+    : { style: name as StyleName };
+}
 
 const FORMULA: { label: string; options: string[] }[] = [
   { label: "题材", options: ["武侠江湖", "都市夜市", "悬疑旧物", "职场逆袭", "乡村治愈", "科幻修复", "校园青春（成年）", "家庭温情"] },
@@ -39,7 +51,7 @@ const TEMPLATES: { name: string; title: string; style: StyleName; story: string 
   { name: "都市夜市", title: "夜市灯火", style: "3D国漫", story: "成年旧物修复师在夜市接下一盏坏掉的九尾灯，与成年灯匠一起修复它，灯亮起时揭开一段温暖的城市记忆。" },
   { name: "悬疑旧物", title: "旧物有回音", style: "3D国漫", story: "成年修复师收到一件来历不明的旧物，每修好一处就拼出一块真相，最终靠证据帮委托人洗清多年误会。" },
   { name: "甜宠职场", title: "茶馆合伙人", style: "3D国漫", story: "两位成年合伙人一起盘活一家老茶馆，在经营难题里互相扶持，靠真诚与手艺赢得街坊信任。" },
-  { name: "科幻修复", title: "星港维修员", style: "赛博", story: "成年机器人维修师在星港修好一台沉默多年的服务机器人，靠日志证据阻止一次误判，守护港区安全。" },
+  { name: "科幻修复", title: "星港维修员", style: "赛博朋克霓虹", story: "成年机器人维修师在星港修好一台沉默多年的服务机器人，靠日志证据阻止一次误判，守护港区安全。" },
   { name: "乡村治愈", title: "山村小诊所", style: "3D国漫", story: "成年乡村医生回到山村开小诊所，用耐心与医术化解误会，陪村民一起把日子过好。" },
 ];
 
@@ -251,7 +263,7 @@ interface DecisionValue {
   sources: { title: string; url: string }[];
   sourceNote: string;
   estimateSummary: string;
-  styleLab: { card: string; why: string; decide: string; keep: string; risk: string; anchor: string; anchorWords: number; anchorValid: boolean; abNeeded: boolean; abCard: string; abNote: string };
+  styleLab: { card: string; why: string; decide: string; keep: string; risk: string; anchor: string; negative?: string; anchorWords: number; anchorValid: boolean; abNeeded: boolean; abCard: string; abNote: string };
   optimize: { original: string; optimized: string; changes: string[] } | null;
   director: { pace: string; rhythm: { episode: number; hook: string; beats: string[]; reversal: string; cliffhanger: string }[]; shotLanguage: { scene: string; shotSize: string; camera: string; reason: string }[] };
 }
@@ -296,6 +308,18 @@ function LazyAdvancedEditor({
 }) {
   const L = (n: string) => `${labelPrefix}${n}`;
   const has = (f: string) => manual.includes(f);
+  const [styleQuery, setStyleQuery] = useState("");
+  const [styleCat, setStyleCat] = useState("全部");
+  const selectedStyle = styleByName(value.style);
+  const visibleStyles = (() => {
+    const subset = stylesForMode(value.dramaMode);
+    const withCurrent = selectedStyle && !subset.some((x) => x.name === selectedStyle.name)
+      ? [selectedStyle, ...subset] : subset;
+    const q = styleQuery.trim();
+    return withCurrent.filter((st) =>
+      (styleCat === "全部" || st.category.split("/").includes(styleCat)) &&
+      (!q || `${st.name}${st.category}${st.genre}${st.anchor}`.includes(q)));
+  })();
   return (
     <div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -331,26 +355,42 @@ function LazyAdvancedEditor({
       </div>
 
       <fieldset className="mt-4">
-        <legend className="text-sm font-semibold">画风（默认 3D国漫 · 立体建模基底，不要2D）<ManualBadge show={has("style")} /></legend>
+        <legend className="text-sm font-semibold">画风（风格库 {value.dramaMode === "short" ? "短剧" : "漫剧"}适用 {stylesForMode(value.dramaMode).length} 种 · 默认 3D国漫）<ManualBadge show={has("style")} /></legend>
         <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
-          基底铁律：只做立体画风（3D国漫/风格化3D，体积光影、轮廓立体），不要2D/二维平面插画；脸型嘴型不夸张；半写实电影CG是最易崩的恐怖谷区间，写实只留远景/背影/剪影/空镜，全剧统一色温光影。
-          {value.style === "写实真人感" ? "你选了写实真人感：人物近景仍会自动风格化处理防糊脸，写实只用于远景空镜。" : ""}
-          {value.style === "赛博" ? "赛博题材用3D国漫承载霓虹，不走半写实暗黑CG、不用平面二维。" : ""}
+          选中后锚点句+负面词自动注入后续生图提示词（下方画风卡/锚点句同步，可手改）；手动选的 AI 决策不覆盖。2D 类风格待确认未启用，不在此可选。
+          {value.style === "写实真人感" ? "写实真人感近景糊脸风险高：单人近景光线充足，多人改中景过肩；发布须带 AI 生成声明。" : ""}
         </p>
-        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {STYLES.map((st) => (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <input aria-label={L("搜索画风")} value={styleQuery} onChange={(e) => setStyleQuery(e.target.value)}
+            placeholder="搜索风格/题材，如 黏土、悬疑" className="min-w-40 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm" />
+          {["全部", ...STYLE_CATEGORIES].map((c) => (
+            <button key={c} type="button" aria-label={L(`画风分类${c}`)} aria-pressed={styleCat === c}
+              className={styleCat === c ? btnPrimary : btn} onClick={() => setStyleCat(c)}>{c}</button>
+          ))}
+        </div>
+        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+          {visibleStyles.map((st) => (
             <button key={st.name} type="button" aria-label={L(`画风${st.name}`)}
-              aria-pressed={value.style === st.name}
-              onClick={() => onPatch({ style: st.name }, "style")}
-              className={`overflow-hidden rounded-[var(--radius)] border text-left ${value.style === st.name ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
-              <span className="block h-10" style={{ background: st.swatch }} />
+              aria-pressed={selectedStyle?.name === st.name}
+              onClick={() => onPatch(stylePatch(st.name), "style")}
+              className={`overflow-hidden rounded-[var(--radius)] border text-left ${selectedStyle?.name === st.name ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
+              <span className="block h-8" style={{ background: st.swatch }} />
               <span className="block bg-[var(--surface)] px-2 py-1.5">
-                <span className="block text-sm font-semibold">{st.name}</span>
-                <span className="block text-xs text-[var(--dim)]">{st.desc}</span>
+                <span className="block text-sm font-semibold">{st.name}{st.name === "3D国漫" ? "（默认）" : ""}</span>
+                <span className="block text-xs leading-4 text-[var(--dim)]">{st.category} · {st.genre}</span>
+                <span className="block text-xs leading-4 text-[var(--dim)]">难度{st.difficulty} · 糊脸{st.blurRisk} · 免费适配{st.freeFit}</span>
               </span>
             </button>
           ))}
+          {visibleStyles.length === 0 ? <p className="col-span-full text-sm text-[var(--dim)]">这个分类/搜索下没有适用风格，换个词试试。</p> : null}
         </div>
+        {selectedStyle ? (
+          <p aria-label={L("已选画风风格串")} className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs leading-5">
+            已选「{value.style}」· 版权/平台风险：{selectedStyle.copyrightRisk}<br />
+            锚点句：{value.styleAnchor || selectedStyle.anchor}<br />
+            负面词：{selectedStyle.negative}
+          </p>
+        ) : null}
       </fieldset>
 
       <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -710,6 +750,7 @@ export function LazyWorkshop({
               ...decisionIn.styleLab,
               card: advIn.styleCard || decisionIn.styleLab.card,
               anchor: advIn.styleAnchor || decisionIn.styleLab.anchor,
+              negative: styleByName(advIn.style)?.negative ?? decisionIn.styleLab.negative ?? "",
             },
           }
         : null;
@@ -734,8 +775,9 @@ export function LazyWorkshop({
         autoStyleLab: advIn.autoStyleLab,
         qcThreshold: parseIntIn(advIn.qcText, 0, 100) ?? 70,
         dramaMode: advIn.dramaMode,
-        styleCard: advIn.styleCard || decisionIn?.styleLab.card || "",
-        styleAnchor: advIn.styleAnchor || decisionIn?.styleLab.anchor || "",
+        styleCard: advIn.styleCard || decisionIn?.styleLab.card || styleByName(advIn.style)?.name || "",
+        styleAnchor: advIn.styleAnchor || decisionIn?.styleLab.anchor || styleByName(advIn.style)?.anchor || "",
+        styleNegative: styleByName(advIn.style)?.negative ?? "",
         decisionJson: syncedDecision ? JSON.stringify(syncedDecision) : "",
       };
     },
@@ -1019,8 +1061,12 @@ export function LazyWorkshop({
           episodesText: manual.has("episodes") ? advIn.episodesText : String(d.episodes),
           durationText: manual.has("duration") ? advIn.durationText : String(d.durationSec),
           aspect: manual.has("aspect") ? advIn.aspect : d.aspect,
-          styleCard: manual.has("styleCard") ? advIn.styleCard : r.styleLab.card,
-          styleAnchor: manual.has("styleAnchor") ? advIn.styleAnchor : r.styleLab.anchor,
+          styleCard: manual.has("styleCard") ? advIn.styleCard
+            : manual.has("style") ? (styleByName(advIn.style)?.name ?? advIn.styleCard)
+            : r.styleLab.card,
+          styleAnchor: manual.has("styleAnchor") ? advIn.styleAnchor
+            : manual.has("style") ? (styleByName(advIn.style)?.anchor ?? advIn.styleAnchor)
+            : r.styleLab.anchor,
         };
         const finalDecision: DecisionValue = {
           ...aiDecision,
@@ -1029,7 +1075,7 @@ export function LazyWorkshop({
           episodes: parseIntIn(finalAdv.episodesText, 1, 60) ?? d.episodes,
           durationSec: parseIntIn(finalAdv.durationText, 30, 300) ?? d.durationSec,
           aspect: finalAdv.aspect,
-          styleLab: { ...r.styleLab, card: finalAdv.styleCard, anchor: finalAdv.styleAnchor },
+          styleLab: { ...r.styleLab, card: finalAdv.styleCard, anchor: finalAdv.styleAnchor, negative: styleByName(finalAdv.style)?.negative ?? "" },
         };
         setDecision(finalDecision);
         setAdv(finalAdv);
@@ -1174,7 +1220,7 @@ export function LazyWorkshop({
                 onClick={() => {
                   const d = MODE_DEFAULTS[m];
                   setAdv((prev) => ({ ...prev, dramaMode: m,
-                    style: manualFields.includes("style") ? prev.style : (d.style as StyleName),
+                    ...(manualFields.includes("style") ? { style: prev.style } : stylePatch(d.style)),
                     episodesText: manualFields.includes("episodesText") ? prev.episodesText : d.episodesText,
                     durationText: manualFields.includes("durationText") ? prev.durationText : d.durationText,
                     qcText: manualFields.includes("qcText") ? prev.qcText : d.qcText }));
@@ -1307,6 +1353,7 @@ export function LazyWorkshop({
                 <p className="font-semibold">已自动调用画风实验室：{adv.styleCard || decision.styleLab.card}卡——{decision.styleLab.why}</p>
                 <p>先决定：{decision.styleLab.decide}；重点保住：{decision.styleLab.keep}；常见风险：{decision.styleLab.risk}</p>
                 <p>锚点句（每镜同位置注入，高级设置可改）：「{adv.styleAnchor || decision.styleLab.anchor}」</p>
+                <p>风格负面词（每镜避免清单带上）：「{styleByName(adv.style)?.negative ?? decision.styleLab.negative ?? ""}」</p>
                 <p className="text-[var(--dim)]">{decision.styleLab.abNote}。一致性清单将在出图审核关逐镜跑，发布前自动权利核查，复现记录写入画风实验室。</p>
               </div>) : <p className="mt-2 text-[var(--dim)]">画风实验室自动调用已关（高级设置可开）。</p>}
               <div aria-label="智能导演代理节奏表" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] p-2">
@@ -1402,7 +1449,7 @@ export function LazyWorkshop({
                 onClick={() => {
                   setStoryDraft(t.story);
                   patchAdv({ title: t.title }, "title");
-                  patchAdv({ style: t.style }, "style");
+                  patchAdv(stylePatch(t.style), "style");
                 }}
               >
                 {t.name}
@@ -1692,7 +1739,7 @@ function DocsPanel({ runId, setNotice }: { runId: number; setNotice: (s: string)
    镜头分格模板与遮嘴借位 / 草图预览转高清 / 声线绑定与
    字幕气泡情绪字效。小白一键，自动调用优先。 */
 const SHOT_TEMPLATES = ["特写", "过肩", "对峙双人", "竖分格", "横分格", "遮嘴-背影", "遮嘴-侧脸", "遮嘴-遮挡物", "遮嘴-远景"] as const;
-const STYLE_CARD_NAMES = ["国漫"]; /* 2D类画风卡（动态漫/二次元/水墨/Q版/日系/韩漫）已移除，不要2D */
+const STYLE_CARD_NAMES = STYLE_LIBRARY.map((x) => x.name); /* 风格库16种；2D类待确认未启用，不进换皮 */
 function emotionOf(line: string): { label: string; cls: string } {
   if (/[!！]{2,}|怒|吼|滚|住手/.test(line)) return { label: "怒吼", cls: "text-lg font-black tracking-wide" };
   if (/[?？]|什么|怎么|难道/.test(line)) return { label: "惊讶", cls: "text-base font-bold" };
@@ -1728,7 +1775,7 @@ function CreativeToolsPanel({
   const [faceBusy, setFaceBusy] = useState<"" | "save" | "approve">("");
   const [faceMsg, setFaceMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
   const [justLocked, setJustLocked] = useState<Record<number, number[]>>({});
-  const [styleCard, setStyleCard] = useState("国漫");
+  const [styleCard, setStyleCard] = useState("3D国漫");
   const [shotId, setShotId] = useState(0);
   const [voiceId, setVoiceId] = useState("female");
   const [bubbleStyle, setBubbleStyle] = useState<"对话框" | "旁白框" | "底部字幕">("对话框");
@@ -2567,7 +2614,8 @@ function advFromRun(run: LazyRun): { adv: AdvValue; decision: DecisionValue; raw
     durationText: String(num(cfg["durationSec"], 120)),
     region: (REGIONS as readonly string[]).includes(String(cfg["region"]))
       ? (cfg["region"] as Region) : "中国大陆",
-    style: STYLES.some((x) => x.name === cfg["style"]) ? (cfg["style"] as StyleName) : "3D国漫",
+    style: STYLES.some((x) => x.name === cfg["style"]) || cfg["style"] === "赛博"
+      ? (cfg["style"] as StyleName) : "3D国漫",
     aspect: (["9:16", "16:9", "1:1"] as const).includes(cfg["aspect"] as Aspect)
       ? (cfg["aspect"] as Aspect) : "9:16",
     channelMode: (["free-first", "builtin", "external"] as const).includes(cfg["channelMode"] as ChannelMode)
@@ -4145,9 +4193,10 @@ function SingleTools({
                   const pid = await toolProjectId();
                   const nodeId = await makeNode(
                     pid, "image",
-                    `${imgStyle}，${imgPrompt.trim()}。提示词强度 ${imgStrength}。避免：${imgNegative}。画面无文字、无水印、无 logo。`,
+                    `${styleByName(imgStyle)?.anchor ?? imgStyle}。${imgPrompt.trim()}。提示词强度 ${imgStrength}。避免：${styleByName(imgStyle)?.negative ?? ""}、${imgNegative}。画面无文字、无水印、无 logo。`,
                     {
                       aspect: "9:16",
+                      styleName: imgStyle,
                       model: imgChannel === "external" ? "外部模型" : imgHd ? "Muse 图片 · 高清" : "Muse 图片",
                     },
                     "懒人单点生图",

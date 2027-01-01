@@ -1,29 +1,24 @@
-/* 画风实验室（2027-01-01）：画风卡库 / A/B对比 / 锚点句校验 /
-   一致性清单 / 复现记录 / 权利核查。记录落 jj_style_lab_records。 */
+/* 画风实验室（2027-01-01）：风格库可选卡 / A/B对比 /
+   锚点句校验 / 一致性清单 / 复现记录 / 权利核查。
+   风格定义与懒人/画布共用 server/src/styleLibrary.ts 一份；
+   2D 类只在「待确认」区展示，未启用。记录落 jj_style_lab_records。 */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
+import {
+  STYLE_2D_PENDING,
+  STYLE_CATEGORIES,
+  STYLE_LIBRARY,
+  type StyleDef,
+} from "../../server/src/styleLibrary";
 const FIELDS = actionFields<typeof Actions>();
 const btn = "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)] disabled:opacity-50";
 const btnP = "rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[#10222a] disabled:opacity-50";
 const card = "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4";
 const input = "w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm";
 
-/* 2D类画风卡（动态漫/二次元/水墨/Q版/日系/韩漫）已移除，不要2D；
-   只留立体建模的国漫卡，历史实验室记录不删。 */
-const STYLE_CARDS = [
-  { name: "国漫", decide: "先定服饰纹样与建筑形制", keep: "东方五官、衣纹走向、轮廓立体", risk: "元素堆砌、时代混搭、平面化", fit: "仙侠、历史、江湖、都市", anchor: "", note: "默认基底" },
-  {
-    name: "半写实厚涂", decide: "先定色调一条（奶油暖调/银蓝冷调二选一）全剧统一",
-    keep: "真人骨相、杏仁眼玻璃瞳、粉瓷肌体积光、笔触融合、克制珠光",
-    risk: "男性群像粉嫩削力量感须降美化层；大远景群像不用；近景糊脸高发收紧质检",
-    fit: "可选卡默认不启用：古风/仙侠/都市言情女主向、定妆与近景特写",
-    anchor: "半写实厚涂，真人骨相，杏仁眼玻璃瞳，粉瓷肌体积光，笔触融合，柔光珠光",
-    note: "风格串：3D半写实国漫插画风，精致厚涂CG质感，五官为真人立体骨相结构并做二次元精致美化，成年面孔，杏仁眼玻璃感瞳孔，柔和腮红粉润唇，粉瓷肌肤体积光渐变，笔触融合无硬线稿，柔光空气感，克制珠光高光点缀。负面词：平面二次元脸，娃娃脸幼态，照片真人脸，塑料3D感，硬线稿赛璐璐平涂，高饱和色块，硬边阴影，过度磨皮无体积，满屏闪钻亮片，影楼写真感，网红脸同脸化，文字水印边框拼格。不进懒人自动选卡，不替换在制项目基底。",
-  },
-];
 const CHECKS = ["剪影一致", "识别色一致", "比例一致", "服装结构一致", "关键物品可见"];
 const RIGHTS = ["原站授权已核", "模型条款已核（商用）", "素材/字体/音乐授权已核", "未声明许可证模板已改写", "肖像/品牌风险已核"];
 
@@ -38,6 +33,12 @@ export function StyleLab({ onBack }: { onBack: () => void }) {
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [repro, setRepro] = useState("");
   const [rights, setRights] = useState<Record<string, boolean>>({});
+  const [selected, setSelected] = useState<StyleDef>(STYLE_LIBRARY[0] as StyleDef);
+  const [query, setQuery] = useState("");
+  const [cat, setCat] = useState("全部");
+  const visible = STYLE_LIBRARY.filter((c) =>
+    (cat === "全部" || c.category.split("/").includes(cat)) &&
+    (!query.trim() || `${c.name}${c.category}${c.genre}${c.anchor}`.includes(query.trim())));
   const list = useQuery({ queryKey: ["jj-style-lab"], queryFn: () => api.jjStyleLabList({ kind: "" }) });
   const save = useMutation({
     mutationFn: (v: { kind: "ab" | "consistency" | "repro" | "rights"; title: string; dataJson: string }) => api.jjStyleLabSave(v),
@@ -51,7 +52,7 @@ export function StyleLab({ onBack }: { onBack: () => void }) {
   const observable = /(线条|色|光|影|比例|质感|笔触|留白|高光|轮廓|饱和|明暗)/.test(anchor);
   const vague = /(好看|高级|精美|唯美|震撼|大片感)/.test(anchor);
   const anchorIssues = [
-    words.length < 6 || words.length > 10 ? `风格词 ${words.length} 个，应为 6-10 个` : "",
+    words.length < 5 || words.length > 10 ? `风格词 ${words.length} 个，应为 5-10 个` : "",
     !observable ? "缺可观察描述（线条/色彩/光影/比例/质感等）" : "",
     vague ? "含含糊词（好看/高级/精美等），改成可观察描述" : "",
   ].filter(Boolean);
@@ -66,17 +67,66 @@ export function StyleLab({ onBack }: { onBack: () => void }) {
         </div>
         {notice ? <p role="status" className="mt-4 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm">{notice}</p> : null}
 
-        <section aria-label="画风卡库" className={`${card} mt-6`}>
-          <h2 className="text-lg font-bold">1. 画风卡库（立体画风，不要2D；半写实厚涂为可选卡，默认不启用）</h2>
+        <section aria-label="风格库" className={`${card} mt-6`}>
+          <h2 className="text-lg font-bold">1. 风格库（可选 {STYLE_LIBRARY.length} 种立体/写实类 · 默认 3D国漫）</h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">点卡选中，锚点句与负面词可带入下方校验器和 A/B 对比；懒人新建/高级设置与画布生图用的是同一套风格。</p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <input aria-label="搜索风格" value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索风格/题材，如 黏土、悬疑、武侠" className="min-w-44 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm" />
+            {["全部", ...STYLE_CATEGORIES].map((c) => (
+              <button key={c} type="button" aria-label={`风格分类${c}`} aria-pressed={cat === c}
+                className={cat === c ? btnP : btn} onClick={() => setCat(c)}>{c}</button>
+            ))}
+          </div>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {STYLE_CARDS.map((c) => (
-              <article key={c.name} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-3 text-sm leading-6">
-                <h3 className="font-bold text-[var(--accent)]">{c.name}</h3>
-                <p>先决定：{c.decide}</p><p>重点保住：{c.keep}</p>
-                <p>常见风险：{c.risk}</p><p>适用题材：{c.fit}</p>
-                {c.note ? <p className="text-xs leading-5 text-[var(--dim)]">{c.note}</p> : null}
-                <button type="button" aria-label={`用${c.name}填锚点句`} className={`${btn} mt-2`}
-                  onClick={() => setAnchor(c.anchor || `${c.name}，${c.keep}，${c.decide.replace("先定", "")}`)}>填入锚点句</button>
+            {visible.map((c) => (
+              <article key={c.name}
+                className={`overflow-hidden rounded-[var(--radius)] border bg-[var(--bg)] text-sm leading-6 ${selected.name === c.name ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
+                <button type="button" aria-label={`选中风格${c.name}`} aria-pressed={selected.name === c.name}
+                  className="block w-full text-left" onClick={() => setSelected(c)}>
+                  <span className="block h-9" style={{ background: c.swatch }} />
+                  <span className="block p-3">
+                    <span className="font-bold text-[var(--accent)]">{c.name}{c.name === "3D国漫" ? "（默认）" : ""}{selected.name === c.name ? " · 已选中" : ""}</span>
+                    <span className="block">{c.category} · 适用：{c.genre} · {c.modes.map((m) => (m === "manhua" ? "漫剧" : "短剧")).join("+")}</span>
+                    <span className="block text-xs leading-5 text-[var(--dim)]">
+                      一致性难度{c.difficulty} · 近景糊脸风险{c.blurRisk} · 免费通道适配{c.freeFit}<br />
+                      版权/平台风险：{c.copyrightRisk}
+                    </span>
+                    <span className="mt-1 block text-xs leading-5">锚点：{c.anchor}</span>
+                    <span className="block text-xs leading-5 text-[var(--dim)]">负面：{c.negative}</span>
+                  </span>
+                </button>
+              </article>
+            ))}
+            {visible.length === 0 ? <p className="text-sm text-[var(--dim)]">这个分类/搜索下没有风格，换个词试试。</p> : null}
+          </div>
+          <div aria-label="已选风格操作" className="mt-3 flex flex-wrap items-center gap-2 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--bg)] px-3 py-2 text-sm">
+            <span className="font-semibold">已选：{selected.name}</span>
+            <button type="button" aria-label={`用${selected.name}填锚点句`} className={btn}
+              onClick={() => { setAnchor(selected.anchor); setNotice(`已把「${selected.name}」锚点句填入校验器。`); }}>填入锚点句校验</button>
+            <button type="button" aria-label={`用${selected.name}填方案A`} className={btn}
+              onClick={() => { setPlanA(`${selected.name}：${selected.anchor}。负面：${selected.negative}`); setNotice(`已把「${selected.name}」填入 A/B 方案A。`); }}>填入方案A</button>
+            <button type="button" aria-label={`用${selected.name}填方案B`} className={btn}
+              onClick={() => { setPlanB(`${selected.name}：${selected.anchor}。负面：${selected.negative}`); setNotice(`已把「${selected.name}」填入 A/B 方案B。`); }}>填入方案B</button>
+          </div>
+        </section>
+
+        <section aria-label="2D类待确认风格" className={`${card} mt-5`}>
+          <h2 className="text-lg font-bold">2D类 · 待确认（{STYLE_2D_PENDING.length} 种，未启用）</h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">以下 2D 风格只展示供确认：不进懒人/画布可选、不进 AI 自动选卡、不设默认。确认启用后再开放选择。</p>
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {STYLE_2D_PENDING.map((c) => (
+              <article key={c.name} className="overflow-hidden rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--bg)] text-sm leading-6 opacity-80">
+                <span className="block h-8" style={{ background: c.swatch }} />
+                <div className="p-3">
+                  <h3 className="font-bold">{c.name}
+                    <span className="ml-2 rounded-full border border-amber-400 px-1.5 py-px text-[11px] font-semibold text-amber-300">待确认，未启用</span>
+                  </h3>
+                  <p>适用：{c.genre}</p>
+                  <p className="text-xs leading-5 text-[var(--dim)]">一致性难度{c.difficulty} · 近景糊脸风险{c.blurRisk} · 免费通道适配{c.freeFit}<br />版权/平台风险：{c.copyrightRisk}</p>
+                  <p className="mt-1 text-xs leading-5">锚点：{c.anchor}</p>
+                  <p className="text-xs leading-5 text-[var(--dim)]">负面：{c.negative}</p>
+                </div>
               </article>
             ))}
           </div>
@@ -84,7 +134,7 @@ export function StyleLab({ onBack }: { onBack: () => void }) {
 
         <section aria-label="锚点句校验器" className={`${card} mt-5`}>
           <h2 className="text-lg font-bold">2. 锚点句校验器</h2>
-          <p className="mt-1 text-sm text-[var(--dim)]">风格词 6-10 个、含可观察描述、每镜在提示词同一位置（开头）注入。</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">风格词 5-10 个、含可观察描述、每镜在提示词同一位置（开头）注入。</p>
           <textarea aria-label="锚点句" className={`${input} mt-3`} rows={2} value={anchor} onChange={(e) => setAnchor(e.target.value)}
             placeholder="例：3D国漫，粗线条，暖色光影，修长比例，水彩质感，留白构图，轮廓清晰" />
           {anchor ? (anchorIssues.length
