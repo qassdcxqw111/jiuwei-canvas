@@ -2259,8 +2259,8 @@ function GuardPanel({
         subtitle: "字幕轨见字幕气泡 .ass 导出",
       },
       platforms: {
-        抖音: { aspect: "9:16", cover: "960×1440 (2:3)", titleMax: 30, aiLabel: "发布勾选 AI 生成声明", copy: publish["douyin"] ?? null },
-        红果: { aspect: "9:16", cover: "1050×1500 (7:10)", introMax: 200, aiLabel: "片头 AI 标识 + 平台声明", copy: null },
+        抖音: { aspect: "9:16", titleMax: 30, aiLabel: "发布勾选 AI 生成声明", copy: publish["douyin"] ?? null },
+        红果: { aspect: "9:16", introMax: 200, aiLabel: "片头 AI 标识 + 平台声明", copy: null },
         快手: { aspect: "9:16", cover: "960×1440", aiLabel: "勾选 AI 生成", copy: publish["kuaishou"] ?? null },
         B站: { aspect: "9:16/16:9", cover: "1146×717", aiLabel: "标注 AI 生成", copy: publish["bilibili"] ?? null },
       },
@@ -2651,16 +2651,19 @@ function RunDetail({
       ),
     [nodes, ep],
   );
-  const covers = useMemo(() => byRole("cover"), [nodes, ep]);
-  const reviewImages = [...assets, ...shotImages, ...covers];
+  /* 红果7:10/抖音2:3封面已停用（2027-01-01）：审核关只看资产图与分镜图，
+     存量封面节点不再进审核计数、不卡放行。 */
+  const reviewImages = [...assets, ...shotImages];
   const shotVideos = byRole("shot-video");
   const shotAudios = byRole("shot-audio");
   const finalNode = nodes.find((n) => n.id === run.finalNodeId) ?? byRole("final")[0];
   const subtitle = byRole("subtitle")[0];
+  /* 存量 complianceJson 里可能还留着旧「双封面」条目（红果7:10/
+     抖音2:3已停用）：显示与导出都滤掉，不再提示生成封面。 */
   const compliance = parseJson<{ level: string; title: string; detail: string }[]>(
     run.complianceJson,
     [],
-  );
+  ).filter((c) => c.title !== "双封面");
   const publish = parseJson<Record<string, { title: string; body: string; tags: string }>>(
     run.publishJson,
     {},
@@ -2670,6 +2673,54 @@ function RunDetail({
     (n) => n.status === "done" && n.mediaUrl && settingsOf(n)["reviewStatus"] === "approved",
   ).length;
   const allApproved = reviewImages.length > 0 && approvedCount === reviewImages.length;
+  /* 批量审图（2027-01-01 使用者：不要一个一个点通过，改成
+     一键通过或者勾选）：勾选状态只在页面内存，换托管/换集
+     清空；一键只通过已生成待审核（已驳回不含，勾选才改判）。 */
+  const [selectedReviewIds, setSelectedReviewIds] = useState<number[]>([]);
+  useEffect(() => {
+    setSelectedReviewIds([]);
+  }, [run.id, ep]);
+  const reviewStateOf = (n: LazyNode) =>
+    settingsOf(n)["reviewStatus"] ?? "pending";
+  const generatedReview = reviewImages.filter(
+    (n) => n.status === "done" && n.mediaUrl,
+  );
+  const pendingGenerated = generatedReview.filter(
+    (n) => reviewStateOf(n) !== "approved" && reviewStateOf(n) !== "rejected",
+  );
+  const rejectedGenerated = generatedReview.filter(
+    (n) => reviewStateOf(n) === "rejected",
+  );
+  const selectableReview = generatedReview.filter(
+    (n) => reviewStateOf(n) !== "approved",
+  );
+  const selectedEligible = selectableReview.filter((n) =>
+    selectedReviewIds.includes(n.id),
+  );
+  const ungeneratedReviewCount = reviewImages.length - generatedReview.length;
+  const toggleReviewSelect = (nodeId: number, checked: boolean) =>
+    setSelectedReviewIds((prev) =>
+      checked ? [...new Set([...prev, nodeId])] : prev.filter((id) => id !== nodeId),
+    );
+  const approveAllPending = () =>
+    runAction("一键通过全部待审核", async () => {
+      const out = await api.jjLazyBatchReviewImages({
+        runId: run.id,
+        approveAllPending: true,
+      });
+      setSelectedReviewIds([]);
+      return out.message;
+    });
+  const approveSelected = () =>
+    runAction("批量通过所选图片", async () => {
+      const out = await api.jjLazyBatchReviewImages({
+        runId: run.id,
+        nodeIds: selectedEligible.map((n) => n.id),
+        approveAllPending: false,
+      });
+      setSelectedReviewIds([]);
+      return out.message;
+    });
   const hasRed = compliance.some((c) => c.level === "red");
   /* 过审预检红灯暂停判定（2027-01-01 用户截图：清单下方没有
      确认放行按钮，只能去远处找「继续托管」）：清单有红灯、尚未
@@ -2812,7 +2863,7 @@ function RunDetail({
         }),
       ].join("\n");
       pushText(`第${ep}集分镜表.csv`, csv);
-      const mediaNodes = [...assets, ...shotImages, ...covers, ...shotVideos, ...shotAudios, ...(finalNode ? [finalNode] : [])].filter(
+      const mediaNodes = [...assets, ...shotImages, ...shotVideos, ...shotAudios, ...(finalNode ? [finalNode] : [])].filter(
         (n) => n.mediaUrl,
       );
       let total = 0;
@@ -3049,7 +3100,7 @@ function RunDetail({
         出图审核关（{approvedCount}/{reviewImages.length} 已通过）
       </h3>
       <p className="mt-1 text-sm text-[var(--dim)]">
-        资产图、分镜图、封面先经你审核，全部通过才批量做视频。单张可改描述重做，不重跑整集。
+        资产图、分镜图先经你审核，全部通过才批量做视频。不用逐张点「通过」：点「一键通过全部待审核」，或勾选几张后「批量通过所选」；单张仍可改描述重做，不重跑整集。红果封面 7:10 与抖音封面 2:3 已停用，不再生成、不进审核、不卡放行。
         画风实验室一致性清单逐镜自查：剪影/识别色/比例/服装结构/关键物品，异常镜驳回重做并回溯负面词（脸部漂移、服装变化等已在负面词里）。
         自动质检+资产语义体检逐张打分（一致性/合规/质量/语义识别/光影色温），合格自动放行；语义不清（认不出主体、颗粒碎屑）或色温跳变的资产不合格、生成时自动隔离不连下游，低于阈值精准停在该张并写明扣分与修复法。体检红点清零才生成视频。
       </p>
@@ -3098,19 +3149,79 @@ function RunDetail({
       {reviewImages.length === 0 ? (
         <p className="mt-2 text-sm text-[var(--dim)]">还没有图片节点，先开始托管生成大纲与分镜。</p>
       ) : (
-        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {reviewImages.map((node) => (
-            <ReviewCard
-              key={node.id}
-              runId={run.id}
-              node={node}
-              assetNodes={assets}
-              busy={busy}
-              runAction={runAction}
-              setNotice={setNotice}
-            />
-          ))}
-        </div>
+        <>
+          <div
+            aria-label="批量审核工具条"
+            className="sticky top-2 z-20 mt-3 flex flex-wrap items-center gap-2 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] p-2 shadow-lg"
+          >
+            <button
+              type="button"
+              aria-label="一键通过全部待审核"
+              className={`${btnPrimary} min-h-[44px] px-5 py-3 text-base font-bold`}
+              disabled={pendingGenerated.length === 0 || busy !== ""}
+              onClick={() => void approveAllPending()}
+            >
+              {busy === "一键通过全部待审核"
+                ? "正在一键通过…"
+                : `一键通过全部待审核（${pendingGenerated.length} 张）`}
+            </button>
+            <button
+              type="button"
+              aria-label="全选可通过图片"
+              className={`${btn} min-h-[44px]`}
+              disabled={selectableReview.length === 0 || busy !== ""}
+              onClick={() =>
+                setSelectedReviewIds(selectableReview.map((n) => n.id))
+              }
+            >
+              全选（{selectableReview.length} 张）
+            </button>
+            <button
+              type="button"
+              aria-label="清空勾选"
+              className={`${btn} min-h-[44px]`}
+              disabled={selectedReviewIds.length === 0 || busy !== ""}
+              onClick={() => setSelectedReviewIds([])}
+            >
+              清空勾选
+            </button>
+            <button
+              type="button"
+              aria-label="批量通过所选图片"
+              className={`${btnPrimary} min-h-[44px] px-5 py-3 text-base font-bold`}
+              disabled={selectedEligible.length === 0 || busy !== ""}
+              onClick={() => void approveSelected()}
+            >
+              {busy === "批量通过所选图片"
+                ? "正在批量通过…"
+                : `批量通过所选（${selectedEligible.length} 张）`}
+            </button>
+            <span className="text-sm text-[var(--dim)]">
+              已勾选 {selectedEligible.length} 张 · 待审核 {pendingGenerated.length} 张
+              {rejectedGenerated.length > 0
+                ? ` · 已驳回 ${rejectedGenerated.length} 张（一键不含已驳回，勾选后可批量通过）`
+                : ""}
+              {ungeneratedReviewCount > 0
+                ? ` · 未生成 ${ungeneratedReviewCount} 张（生成后才能通过）`
+                : ""}
+            </span>
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {reviewImages.map((node) => (
+              <ReviewCard
+                key={node.id}
+                runId={run.id}
+                node={node}
+                assetNodes={assets}
+                busy={busy}
+                runAction={runAction}
+                setNotice={setNotice}
+                selected={selectedReviewIds.includes(node.id)}
+                onToggleSelect={toggleReviewSelect}
+              />
+            ))}
+          </div>
+        </>
       )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <button
@@ -3122,9 +3233,20 @@ function RunDetail({
         >
           全部通过，开始做视频/配音/合成
         </button>
+        {!allApproved && pendingGenerated.length > 0 ? (
+          <button
+            type="button"
+            aria-label="在审核关底部一键通过全部待审核"
+            className={`${btn} min-h-[44px] border-[var(--accent)] font-bold`}
+            disabled={busy !== ""}
+            onClick={() => void approveAllPending()}
+          >
+            一键通过全部待审核（{pendingGenerated.length} 张）
+          </button>
+        ) : null}
         {!allApproved ? (
           <span className="text-sm text-[var(--dim)]">
-            还有 {reviewImages.length - approvedCount} 张没生成或没通过，审核关未放行。
+            审核关还差 {reviewImages.length - approvedCount} 张：待审核 {pendingGenerated.length}、已驳回 {rejectedGenerated.length}、未生成 {ungeneratedReviewCount}。不用逐张点，用上方一键通过或勾选批量通过；全部通过后这里才能放行做视频。
           </span>
         ) : null}
         {hasRed && allApproved ? (
@@ -3215,29 +3337,6 @@ function RunDetail({
         >
           分镜素材打包下载
         </button>
-        {covers.map((cover) => {
-          const ratio = settingsOf(cover)["coverRatio"] ?? "";
-          const isHongguo = ratio === "7:10";
-          return (
-            <button
-              key={cover.id}
-              type="button"
-              aria-label={`下载${isHongguo ? "红果7比10" : "抖音2比3"}封面`}
-              className={btn}
-              disabled={!cover.mediaUrl}
-              onClick={() =>
-                void cropCover(
-                  cover.mediaUrl ?? "",
-                  isHongguo ? 1050 : 960,
-                  isHongguo ? 1500 : 1440,
-                  `${run.title || "封面"}-${isHongguo ? "红果7x10" : "抖音2x3"}.jpg`,
-                ).then(setNotice)
-              }
-            >
-              {isHongguo ? "红果封面 7:10" : "抖音封面 2:3"}
-            </button>
-          );
-        })}
       </div>
 
       <h3 className="mt-5 text-base font-bold">过审预检</h3>
@@ -3255,7 +3354,7 @@ function RunDetail({
           </li>
         ))}
         {compliance.length === 0 ? (
-          <li className="text-[var(--dim)]">托管生成大纲后自动预检未成年、军事、擦边、拜金、迷信、AI标识、规格与双封面。</li>
+          <li className="text-[var(--dim)]">托管生成大纲后自动预检未成年、军事、擦边、拜金、迷信、AI标识与规格。</li>
         ) : null}
       </ul>
       {showComplianceGate ? (
@@ -3375,36 +3474,6 @@ function TextBlock({ title, text }: { title: string; text: string }) {
   );
 }
 
-async function cropCover(
-  url: string,
-  w: number,
-  h: number,
-  name: string,
-): Promise<string> {
-  try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const blob = await res.blob();
-    const bmp = await createImageBitmap(blob);
-    const scale = Math.max(w / bmp.width, h / bmp.height);
-    const sw = w / scale;
-    const sh = h / scale;
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("浏览器不支持画布裁切");
-    ctx.drawImage(bmp, (bmp.width - sw) / 2, (bmp.height - sh) / 2, sw, sh, 0, 0, w, h);
-    const out = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/jpeg", 0.92),
-    );
-    if (!out) throw new Error("封面导出失败");
-    return downloadBlob(out, name);
-  } catch (e) {
-    return `封面下载失败：${errText(e)}`;
-  }
-}
-
 const ReviewCard = memo(function ReviewCard({
   runId,
   node,
@@ -3412,6 +3481,8 @@ const ReviewCard = memo(function ReviewCard({
   busy,
   runAction,
   setNotice,
+  selected,
+  onToggleSelect,
 }: {
   runId: number;
   node: LazyNode;
@@ -3419,6 +3490,8 @@ const ReviewCard = memo(function ReviewCard({
   busy: string;
   runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
   setNotice: (s: string) => void;
+  selected: boolean;
+  onToggleSelect: (nodeId: number, checked: boolean) => void;
 }) {
   const s = settingsOf(node);
   const review = s["reviewStatus"] ?? "pending";
@@ -3465,8 +3538,12 @@ const ReviewCard = memo(function ReviewCard({
       return `「${node.title}」已重做${refs.length ? `（带入 ${refs.length} 张资产参考图）` : ""}，请重新审核。`;
     });
 
+  const selectable =
+    node.status === "done" && Boolean(node.mediaUrl) && review !== "approved";
   return (
-    <div className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)] [content-visibility:auto] [contain-intrinsic-size:auto_420px]">
+    <div
+      className={`overflow-hidden rounded-[var(--radius)] border [content-visibility:auto] [contain-intrinsic-size:auto_420px] ${selected ? "border-[var(--accent)] ring-2 ring-[var(--accent)]" : "border-[var(--border)]"}`}
+    >
       {node.mediaUrl ? (
         <img
           src={node.mediaUrl}
@@ -3485,13 +3562,31 @@ const ReviewCard = memo(function ReviewCard({
         </div>
       )}
       <div className="p-3">
+        <label className="mb-1 flex min-h-[44px] cursor-pointer items-center gap-2 text-sm font-semibold">
+          <input
+            type="checkbox"
+            aria-label={`勾选${node.title}批量通过`}
+            checked={selected}
+            disabled={!selectable || busy !== ""}
+            onChange={(e) => onToggleSelect(node.id, e.target.checked)}
+            className="h-6 w-6 shrink-0"
+          />
+          <span>
+            勾选批量通过
+            {review === "approved"
+              ? "（已通过）"
+              : !node.mediaUrl
+                ? "（未生成，不能通过）"
+                : review === "rejected"
+                  ? "（已驳回，勾选后批量通过）"
+                  : ""}
+          </span>
+        </label>
         <p className="text-sm font-semibold">{node.title}</p>
         <p className="mt-0.5 text-xs text-[var(--dim)]">
           {s["lazyRole"] === "asset"
             ? `资产${s["assetType"] ? ` · ${s["assetType"]}` : ""} · 跨集复用`
-            : s["lazyRole"] === "cover"
-              ? `封面 ${s["coverRatio"] ?? ""}`
-              : `分镜 · ${s["shotSize"] ?? ""} · ${s["camera"] ?? ""}`}
+            : `分镜 · ${s["shotSize"] ?? ""} · ${s["camera"] ?? ""}`}
           {" · "}
           {review === "approved" ? "已通过" : review === "rejected" ? "已驳回" : "待审核"}
         </p>

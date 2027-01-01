@@ -5405,11 +5405,6 @@ function lazyCompliance(
     },
     {
       level: "green",
-      title: "双封面",
-      detail: "生成封面图后可下载红果 7:10（1050×1500）与抖音 2:3（960×1440）裁切版。",
-    },
-    {
-      level: "green",
       title: "发布人工确认",
       detail: "成片和文案只停在待确认，绝不自动发布到任何平台。",
     },
@@ -5782,7 +5777,7 @@ async function lazyTextStage(
       `《${title}》懒人模式托管`,
       `一句话：${result.logline}`,
       `画风：${config.style}；${config.episodes} 集；单集约 ${config.durationSec} 秒；画幅 ${config.aspect}；地区 ${config.region}`,
-      "两个审核关：①资产图/分镜图/封面生成后先审核，通过才做视频；②成片和发布文案生成后停在待确认，绝不自动发布。",
+      "两个审核关：①资产图/分镜图生成后先审核，通过才做视频；②成片和发布文案生成后停在待确认，绝不自动发布。",
       `通道：生图 ${picks.image.providerName} ${picks.image.model}；生视频 ${picks.video.providerName} ${picks.video.model}；配音 ${picks.voice.providerName} ${picks.voice.model}`,
       skillInfo.usedNames.length
         ? `本轮技能：${skillInfo.usedNames.join("、")}`
@@ -6125,37 +6120,10 @@ async function lazyTextStage(
   });
   await lazyEnsureEdge(db, run.projectId, subtitleNode.id, finalNode.id);
 
-  const coverPrompt = `${config.style}立体建模漫剧封面（非平面二维插画），主角与核心冲突同框，画面有冲击力，竖版构图，标题留白区域干净。故事：${result.logline}。避免：${config.negative}。画面无文字、无字幕、无水印、无 logo。`;
-  for (const cover of [
-    { key: `cover-hongguo-ep${ep}`, title: `红果封面7比10·第${ep}集`, ratio: "7:10" },
-    { key: `cover-douyin-ep${ep}`, title: `抖音封面2比3·第${ep}集`, ratio: "2:3" },
-  ]) {
-    const coverNode = await lazyUpsertNode(db, run, cover.key, {
-      kind: "image",
-      title: cover.title,
-      prompt: coverPrompt,
-      content: `下载时按 ${cover.ratio} 精确裁切：${cover.ratio === "7:10" ? "1050×1500" : "960×1440"}。`,
-      x: baseX + 3800,
-      y: epY + (cover.ratio === "7:10" ? 0 : 280),
-      settings: lazyNodeSettings(run, "cover", {
-        ...(picks.image.providerId > 0
-          ? {
-              model: "外部模型",
-              extProviderId: String(picks.image.providerId),
-              extModel: picks.image.model,
-            }
-          : { model: config.hd ? "Muse 图片 · 高清" : "Muse 图片" }),
-        aspect: "9:16",
-        coverRatio: cover.ratio,
-        negative: config.negative,
-        promptStrength: String(config.promptStrength),
-      }),
-      tags: ["懒人模式", "封面"],
-      preserveMediaPrompt: true,
-    });
-    await lazyEnsureEdge(db, run.projectId, outline.id, coverNode.id);
-  }
-
+  /* 红果封面7:10与抖音封面2:3已停用（2027-01-01 用户定版：
+     不用生成、以后都不用这两项）——文本阶段不再建封面节点，
+     出图审核关、质检与发布预检也不再卡封面。存量封面节点
+     不自动删除，用户已手动删的不会被重建。 */
   const publish = lazyPublishCopy(title, result.logline, ep, config.style);
   const publishNode = await lazyUpsertNode(db, run, `publish-ep${ep}`, {
     kind: "text",
@@ -6165,7 +6133,7 @@ async function lazyTextStage(
       .map(([platform, copy]) => `${platform}\n标题：${copy.title}\n简介：${copy.body}\n话题：${copy.tags}`)
       .join("\n\n"),
     x: baseX + 3800,
-    y: epY + 560,
+    y: epY,
     settings: lazyNodeSettings(run, "publish"),
     tags: ["懒人模式", "发布文案"],
   });
@@ -6183,7 +6151,7 @@ async function lazyTextStage(
       .map((i) => `${i.level === "red" ? "红灯" : i.level === "yellow" ? "黄灯" : "绿灯"}｜${i.title}：${i.detail}`)
       .join("\n"),
     x: baseX + 3800,
-    y: epY + 840,
+    y: epY + 280,
     settings: lazyNodeSettings(run, "compliance"),
     tags: ["懒人模式", "过审预检"],
   });
@@ -6230,7 +6198,7 @@ async function lazyTextStage(
     status: "waiting_image_review",
     stage: "image_review",
     progress: 45,
-    message: `第 ${ep} 集大纲、剧本、${result.assets.length} 个资产、${result.shots.length} 镜分镜已落到画布。下一步生成资产图/分镜图/封面，生成后停在出图审核关。`,
+    message: `第 ${ep} 集大纲、剧本、${result.assets.length} 个资产、${result.shots.length} 镜分镜已落到画布。下一步生成资产图/分镜图，生成后停在出图审核关。`,
     error: "",
     costJson: JSON.stringify(actualEstimate),
     complianceJson: JSON.stringify(compliance),
@@ -6253,19 +6221,19 @@ async function lazySpawnAgent(
     `你是九尾「懒人模式 / 一键漫剧」的后台托管执行者。空间 slug：${ctx.slug}；托管 runId=${run.id}；项目 projectId=${run.projectId}；当前第 ${run.currentEpisode}/${run.totalEpisodes} 集；阶段=${phase === "images" ? "出图" : "视频配音合成"}。`,
     `配置：${JSON.stringify(config)}`,
     `成本快照：${JSON.stringify(estimate)}`,
-    "铁律：只动这个 run 的节点（settings.lazyRunId 等于 runId）；已完成且有媒体的节点跳过不重复生成；失败只重试单镜/单步最多一次；付费或未知价通道未在成本快照里确认时停下报告，绝不要求绑卡或身份证；绝不自动发布到任何平台。",
+    "铁律：只动这个 run 的节点（settings.lazyRunId 等于 runId）；已完成且有媒体的节点跳过不重复生成；失败只重试单镜/单步最多一次；付费或未知价通道未在成本快照里确认时停下报告，绝不要求绑卡或身份证；绝不自动发布到任何平台。红果封面7:10与抖音封面2:3已停用，绝不生成这两项封面，也不要新建封面节点。",
     "开始前先调用 jjLazyGetRun(runId) 核对状态。若 status=paused/completed/waiting_publish_review，立即用 jjLazyAgentReport 如实报告并停止。若合规有红灯且 state.complianceOverride 不是 true，停下报告。",
     phase === "images"
       ? [
-          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动做参考瘦身（角色≤2+场景1+道具1）与多人暗光近景避坑改镜；再按资产图→分镜图→封面顺序生成，资产图全部 done 后才生成引用它的分镜图，失败/语义不清的资产先重做、不带着坏资产进分镜。画风基底3D国漫立体建模（不要2D/二维平面插画），禁止平面二维与半写实电影CG，统一色温光影。",
-          "本阶段只生成图片：资产图（lazyRole=asset）、分镜图（shot-image）、封面（cover）。逐个调用 jjGenerateImage(nodeId, refImages=[])；外部参考图像素无法由 agent 内联时，靠连线文字清单与角色锁定包，不要谎称像素锁脸。每个节点生成后用 jjGetProject 或 jjLazyGetRun 确认 status；error 只重试该节点一次。",
+          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动做参考瘦身（角色≤2+场景1+道具1）与多人暗光近景避坑改镜；再按资产图→分镜图顺序生成，资产图全部 done 后才生成引用它的分镜图，失败/语义不清的资产先重做、不带着坏资产进分镜。画风基底3D国漫立体建模（不要2D/二维平面插画），禁止平面二维与半写实电影CG，统一色温光影。",
+          "本阶段只生成图片：资产图（lazyRole=asset）、分镜图（shot-image）。存量封面节点（lazyRole=cover，如有）一律跳过不生成。逐个调用 jjGenerateImage(nodeId, refImages=[])；外部参考图像素无法由 agent 内联时，靠连线文字清单与角色锁定包，不要谎称像素锁脸。每个节点生成后用 jjGetProject 或 jjLazyGetRun 确认 status；error 只重试该节点一次。",
           config.fullAuto
             ? "用户已打开「全自动到底」并授权跳过出图审核：全部图片 done 后仍调用 jjLazyAgentReport（status=waiting_image_review，stage=image_review，progress=55），服务端会自动审图并推进视频阶段，你不要自己生成视频。"
             : "每完成约 3 张调用 jjLazyAgentReport 更新 progress/message。全部图片 done 后调用 jjLazyAgentReport：status=waiting_image_review，stage=image_review，progress=55，message 说明待审核张数。不要生成视频、配音或成片，必须停在出图审核关。",
           "若某张图两次失败，继续其他图，最后报告 status=waiting_image_review 并在 error/message 点名失败节点，用户可单张重做；不要整集重跑。",
         ].join("\n")
       : [
-          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动参考瘦身+避坑改镜，再确认资产图/分镜图/封面全部 reviewStatus=approved 且无失败/质检不合格节点（体检红点清零）；没清零就报告 waiting_image_review 并点名红点停止，绝不绕过出图审核关、绝不带着红点生成视频。",
+          "自主调度（不用等用户点）：开工先调用 jjLazyShotRiskFix(runId) 自动参考瘦身+避坑改镜，再确认资产图/分镜图全部 reviewStatus=approved 且无失败/质检不合格节点（体检红点清零）；没清零就报告 waiting_image_review 并点名红点停止，绝不绕过出图审核关、绝不带着红点生成视频。",
           "依次生成逐镜视频（shot-video，jjGenerateVideo 后轮询 jjGetProject 直到 done/error）、逐镜配音（shot-audio，jjGenerateAudio；无台词节点跳过）、确认字幕节点存在。已 done 跳过；失败单镜只重试一次。每完成一镜用 jjLazyAgentReport 更新进度。",
           "视频和配音齐后调用 jjLazyComposeEpisode(runId) 真合成整集（配音、烧录字幕、氛围配乐、AI生成标识、默认1080×1920/25fps）。若合成报素材缓存缺失，报告 status=paused、stage=compose，message 明确让用户打开懒人模式点「补传素材并合成」，不要假装成片完成。",
           "合成成功后核对发布文案与过审预检节点，调用 jjLazyAgentReport：status=waiting_publish_review，stage=publish，progress=95，message 说明成片和文案待确认。绝不发布到抖音/小红书/快手/B站或任何平台。",
@@ -6293,7 +6261,7 @@ async function lazySpawnAgent(
     error: "",
     message:
       phase === "images"
-        ? "后台正在生成资产图、分镜图和封面，关页面也会继续；完成后停在出图审核关。"
+        ? "后台正在生成资产图和分镜图，关页面也会继续；完成后停在出图审核关。"
         : "后台正在逐镜生成视频、配音并合成整集，关页面也会继续；完成后停在发布确认关。",
   });
 }
@@ -6521,7 +6489,7 @@ async function lazyAutoReviewImages(
 ): Promise<{ passed: boolean; note: string }> {
   const nodes = await lazyRunNodes(db, run);
   const images = nodes.filter((n) =>
-    ["asset", "shot-image", "cover"].includes(
+    ["asset", "shot-image"].includes(
       parseSettings(n)["lazyRole"] ?? "",
     ),
   );
@@ -6764,8 +6732,8 @@ async function lazyConsistencyOf(db: DB, run: LazyRunRow): Promise<{ items: Lazy
     if (badAssets.length) add("yellow", "资产未过体检", `${badAssets.length} 个资产失败或被驳回（${badAssets.slice(0, 3).map((n) => n.title).join("、")}），语义不清会污染下游`, "先重做资产并审核通过，再生成引用它的分镜；生成时已自动跳过不合格参考");
     else add("green", "资产体检", "无失败/驳回资产污染下游", "");
   }
-  const unreviewed = nodes.filter((n) => ["asset", "shot-image", "cover"].includes(lazyRoleOf(n)) && n.blobKey && parseSettings(n)["reviewStatus"] !== "approved" && !config.fullAuto);
-  if (unreviewed.length) add("yellow", "有图未过审核关", `${unreviewed.length} 张图已生成但未审核通过`, "在出图审核关逐张通过或重做");
+  const unreviewed = nodes.filter((n) => ["asset", "shot-image"].includes(lazyRoleOf(n)) && n.blobKey && parseSettings(n)["reviewStatus"] !== "approved" && !config.fullAuto);
+  if (unreviewed.length) add("yellow", "有图未过审核关", `${unreviewed.length} 张图已生成但未审核通过`, "在出图审核关一键通过全部待审核，或勾选后批量通过；不合格的单张重做");
   const hay = `${run.story}\n${script?.content ?? ""}\n${storyboard?.content ?? ""}`;
   const redWords = JJ_COMPLIANCE_RED.filter((w) => hay.includes(w));
   if (redWords.length) add("red", "合规红线词", `故事/剧本/分镜出现「${redWords.join("、")}」，与九尾合规口径矛盾`, "改写为中性守护表述后再推进下一集");
@@ -6806,9 +6774,6 @@ async function lazyConsistencyOf(db: DB, run: LazyRunRow): Promise<{ items: Lazy
   const bindings = (state["voiceBindings"] ?? {}) as Record<string, string>;
   if (Object.keys(bindings).length) add("green", "声线已绑定", Object.entries(bindings).map(([k, v]) => `${k}=${v}`).join("、"), "");
   else add("yellow", "声线未绑定", "角色声线未固定，跨集可能漂移", "在创作工具里绑定声线");
-  const cover = nodes.find((n) => lazyRoleOf(n) === "cover");
-  if (cover?.blobKey) add("green", "封面在位", "可下载红果 7:10 与抖音 2:3 双封面", "");
-  else add("yellow", "封面未生成", "发布前需要双封面", "出图阶段生成封面后审核");
   return {
     items,
     red: items.filter((i) => i.level === "red").length,
@@ -7999,7 +7964,7 @@ const lazyActions = {
       }
       const nodes = await lazyArchNodes(db, run);
       const imageNodes = nodes.filter((n) =>
-        ["asset", "shot-image", "cover"].includes(
+        ["asset", "shot-image"].includes(
           parseSettings(n)["lazyRole"] ?? "",
         ),
       );
@@ -8044,7 +8009,7 @@ const lazyActions = {
         "分镜生图": "补：景别、构图、光影方向、画风锚点、角色外观锁、负面词（文字/水印/畸形手指/脸部漂移）、画幅；禁用电影感等玄学词，验收=单图可审",
         "图生视频": "补：运镜参数（推近/横移/环绕）、时长秒、动作受力链、首尾帧承接、运动幅度、负面词；验收=动作连贯不飘",
         "配音台词": "补：角色音色、语速、情绪曲线、停顿标记、单句字数；验收=可直接合成",
-        "封面文案": "补：标题字数、卖点钩子、平台规格（红果7:10/抖音2:3）、禁用词；验收=一眼看懂题材冲突",
+        "封面文案": "补：标题字数、卖点钩子、禁用词；验收=一眼看懂题材冲突",
         "通用写作": "补：受众、语气、篇幅、结构提纲、验收标准",
         "代码": "补：语言/框架、输入输出、边界条件、错误处理、验收=可运行测试",
       };
@@ -8187,7 +8152,7 @@ const lazyActions = {
 
   jjLazyConsistencyCheck: defineAction({
     description:
-      "跨文档一致性检查（学习 ManjuForge 检查口径与 drama-skills 软门禁，只学思路）：确定性规则查剧本/分镜/资产引用/锚点注入/时长/台词/失败节点/未审核图/合规词/节奏表/封面，红黄绿清单，每条给矛盾两处与修法；红项拦截推进下一集。",
+      "跨文档一致性检查（学习 ManjuForge 检查口径与 drama-skills 软门禁，只学思路）：确定性规则查剧本/分镜/资产引用/锚点注入/时长/台词/失败节点/未审核图/合规词/节奏表，红黄绿清单，每条给矛盾两处与修法；红项拦截推进下一集。",
     request: z.object({ runId: z.number() }),
     response: z.object({
       items: z.array(z.object({
@@ -8857,7 +8822,7 @@ const lazyActions = {
       const db = ctx.db<typeof schema>();
       const run = await getLazyRun(db, args.runId);
       const nodes = await lazyArchNodes(db, run);
-      const media = nodes.filter((n) => ["asset", "shot-image", "shot-video", "cover", "reskin", "sketch", "face-view", "crowd-shot"].includes(lazyRoleOf(n)));
+      const media = nodes.filter((n) => ["asset", "shot-image", "shot-video", "reskin", "sketch", "face-view", "crowd-shot"].includes(lazyRoleOf(n)));
       let fixed = 0;
       for (const n of media) {
         if (!/无文字|无字幕/.test(n.prompt)) {
@@ -8954,10 +8919,6 @@ const lazyActions = {
       if (ages.length) items.push({ level: "red", title: "未成年年龄", detail: `出现 ${ages.join("、")} 岁表述`, fix: "主角全部改成年并同步人设卡" });
       else items.push({ level: "green", title: "全员成年", detail: "未检出未成年年龄表述", fix: "" });
       items.push({ level: "green", title: "AI 生成标识", detail: "合成片头明显显示 AI 生成，发布时勾选平台 AI 声明", fix: "" });
-      const cover = nodes.find((n) => lazyRoleOf(n) === "cover" && n.blobKey);
-      items.push(cover
-        ? { level: "green", title: "双封面", detail: "红果 7:10 / 抖音 2:3 可下载", fix: "" }
-        : { level: "yellow", title: "封面未生成", detail: "发布前需要双封面", fix: "出图阶段生成封面" });
       const finalNode = nodes.find((n) => lazyRoleOf(n) === "final" && n.blobKey);
       items.push(finalNode
         ? { level: "green", title: "成片规格", detail: "1080×1920/25fps 合成口径", fix: "" }
@@ -9310,7 +9271,7 @@ const lazyActions = {
 
   jjLazyQcImages: defineAction({
     description:
-      "自动质检+资产语义体检：对懒人模式已生成的资产/分镜/封面图逐张视觉打分（一致性=角色脸/服装/场景漂移，合规，质量=崩坏/畸形/低清，语义识别=资产主体是否一眼可识别为标题所指、轮廓完整、无颗粒噪点碎屑糊成一团，光影色温=是否与全剧统一色温光源一致、不跳橙蓝粉青紫白、非半写实恐怖谷）。任一低于阈值精准标出哪张哪项扣分与修复建议，不合格资产生成时自动跳过不连下游；合格自动标通过。图片像素由客户端内联传入。分数写回节点设置，审核关直接显示。",
+      "自动质检+资产语义体检：对懒人模式已生成的资产/分镜图逐张视觉打分（一致性=角色脸/服装/场景漂移，合规，质量=崩坏/畸形/低清，语义识别=资产主体是否一眼可识别为标题所指、轮廓完整、无颗粒噪点碎屑糊成一团，光影色温=是否与全剧统一色温光源一致、不跳橙蓝粉青紫白、非半写实恐怖谷）。任一低于阈值精准标出哪张哪项扣分与修复建议，不合格资产生成时自动跳过不连下游；合格自动标通过。图片像素由客户端内联传入。分数写回节点设置，审核关直接显示。",
     request: z.object({
       runId: z.number(),
       images: z.array(z.object({
@@ -9394,7 +9355,7 @@ const lazyActions = {
 
   jjLazyUpdateReview: defineAction({
     description:
-      "Updates one lazy asset/storyboard/cover image review state and optionally edits its description/prompt before single-image regeneration. Approval is required before video generation.",
+      "Updates one lazy asset/storyboard image review state and optionally edits its description/prompt before single-image regeneration. Approval is required before video generation.",
     request: z.object({
       runId: z.number(),
       nodeId: z.number(),
@@ -9435,9 +9396,123 @@ const lazyActions = {
     },
   }),
 
+  /* 批量审图（2027-01-01 使用者：不要一个一个点通过，改成
+     一键通过或者勾选）：approveAllPending=true 一键通过全部
+     已生成待审核图（已驳回的不含在内，防误放行用户明确驳回
+     的图）；传 nodeIds 则只通过勾选的（勾选已驳回图即明确
+     改判通过）。只认资产图+当前集分镜图，存量封面节点
+     （lazyRole=cover，红果7:10/抖音2:3已停用）一律跳过；
+     未生成/已通过/不属于本 run 的逐项点名跳过，不假装通过。
+     只改 reviewStatus，不生成、不派视频任务——放行仍走
+     jjLazyApproveImages 那一下显式确认。 */
+  jjLazyBatchReviewImages: defineAction({
+    description:
+      "Batch-approves lazy asset/storyboard images in one call: either every generated pending image (approveAllPending, rejected ones excluded) or exactly the checked nodeIds (checking a rejected image approves it). Legacy cover nodes are always skipped; ungenerated or foreign nodes are named as skipped. Does not start video generation.",
+    request: z.object({
+      runId: z.number(),
+      nodeIds: z.array(z.number().int().positive()).max(300).optional(),
+      approveAllPending: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      approved: z.number(),
+      skipped: z.number(),
+      approvedNodeIds: z.array(z.number()),
+      skippedTitles: z.array(z.string()),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const run = await getLazyRun(db, args.runId);
+      const checkedIds = [...new Set(args.nodeIds ?? [])];
+      if (!args.approveAllPending && checkedIds.length === 0)
+        throw new Error("先勾选要通过的图片，或点「一键通过全部待审核」。");
+      const nodes = await lazyArchNodes(db, run);
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const inReviewScope = (n: NodeRow) => {
+        const st = parseSettings(n);
+        return (
+          ["asset", "shot-image"].includes(st["lazyRole"] ?? "") &&
+          (st["lazyRole"] === "asset" ||
+            Number(st["lazyEpisode"] ?? 0) === run.currentEpisode)
+        );
+      };
+      const reviewImages = nodes.filter(inReviewScope);
+      const generated = (n: NodeRow) => n.status === "done" && Boolean(n.blobKey);
+      const reviewOf = (n: NodeRow) =>
+        parseSettings(n)["reviewStatus"] ?? "pending";
+      const targets: NodeRow[] = [];
+      const skippedTitles: string[] = [];
+      if (args.approveAllPending) {
+        for (const n of reviewImages) {
+          if (generated(n) && reviewOf(n) !== "approved" && reviewOf(n) !== "rejected")
+            targets.push(n);
+        }
+      } else {
+        for (const id of checkedIds) {
+          const n = byId.get(id);
+          if (!n) {
+            skippedTitles.push(`节点 ${id}（不属于当前托管）`);
+          } else if (parseSettings(n)["lazyRole"] === "cover") {
+            skippedTitles.push(`${n.title}（封面已停用，不生成不审核）`);
+          } else if (!inReviewScope(n)) {
+            skippedTitles.push(`${n.title}（不在本集审核范围）`);
+          } else if (!generated(n)) {
+            skippedTitles.push(`${n.title}（还没生成完成）`);
+          } else if (reviewOf(n) === "approved") {
+            skippedTitles.push(`${n.title}（已通过）`);
+          } else {
+            targets.push(n);
+          }
+        }
+      }
+      for (const n of targets) {
+        const settings = {
+          ...parseSettings(n),
+          reviewStatus: "approved",
+          reviewedVia: args.approveAllPending ? "one-click-all" : "batch-checked",
+        };
+        await db
+          .update(schema.jjNodes)
+          .set({ settingsJson: JSON.stringify(settings) })
+          .where(eq(schema.jjNodes.id, n.id));
+      }
+      const approvedIds = new Set(targets.map((n) => n.id));
+      const remaining = reviewImages.filter(
+        (n) =>
+          !approvedIds.has(n.id) &&
+          !(generated(n) && reviewOf(n) === "approved"),
+      );
+      const rejectedLeft = remaining.filter(
+        (n) => generated(n) && reviewOf(n) === "rejected",
+      ).length;
+      const ungeneratedLeft = remaining.filter((n) => !generated(n)).length;
+      const pendingLeft = remaining.length - rejectedLeft - ungeneratedLeft;
+      const gateNote =
+        reviewImages.length > 0 && remaining.length === 0
+          ? "全部图片已通过审核，点下方「全部通过，开始做视频/配音/合成」放行。"
+          : `审核关还差 ${remaining.length} 张：待审核 ${pendingLeft}、已驳回 ${rejectedLeft}（一键通过不含已驳回，勾选后可批量通过）、未生成 ${ungeneratedLeft}。`;
+      const message =
+        targets.length > 0
+          ? `已${args.approveAllPending ? "一键" : "批量"}通过 ${targets.length} 张图片，不用逐张点。${skippedTitles.length ? `跳过 ${skippedTitles.length} 张：${skippedTitles.join("、")}。` : ""}${gateNote}`
+          : args.approveAllPending
+            ? `没有可一键通过的待审核图片（已通过的不用重复点）。${gateNote}`
+            : `勾选的图片一张都没能通过：${skippedTitles.join("、")}。${gateNote}`;
+      ctx.invalidateQueries();
+      return {
+        ok: targets.length > 0,
+        approved: targets.length,
+        skipped: skippedTitles.length,
+        approvedNodeIds: targets.map((n) => n.id),
+        skippedTitles,
+        message,
+      };
+    },
+  }),
+
   jjLazyApproveImages: defineAction({
     description:
-      "Passes the image review gate only when every asset/storyboard/cover image for the current episode is generated and approved, then spawns background video/voice/compose work that stops at publish confirmation.",
+      "Passes the image review gate only when every asset/storyboard image for the current episode is generated and approved, then spawns background video/voice/compose work that stops at publish confirmation.",
     request: z.object({
       runId: z.number(),
       overrideCompliance: z.boolean().default(false),
@@ -9486,7 +9561,7 @@ const lazyActions = {
       const images = nodes.filter((n) => {
         const s = parseSettings(n);
         return (
-          ["asset", "shot-image", "cover"].includes(s["lazyRole"] ?? "") &&
+          ["asset", "shot-image"].includes(s["lazyRole"] ?? "") &&
           (s["lazyRole"] === "asset" ||
             Number(s["lazyEpisode"] ?? 0) === run.currentEpisode)
         );
@@ -9549,7 +9624,7 @@ const lazyActions = {
         const images = nodes.filter((n) => {
           const st = parseSettings(n);
           return (
-            ["asset", "shot-image", "cover"].includes(st["lazyRole"] ?? "") &&
+            ["asset", "shot-image"].includes(st["lazyRole"] ?? "") &&
             (st["lazyRole"] === "asset" ||
               Number(st["lazyEpisode"] ?? 0) === run.currentEpisode)
           );
@@ -9686,7 +9761,7 @@ const lazyActions = {
           });
           const fresh2 = await getLazyRun(db, run.id);
           await lazySpawnAgent(ctx, db, fresh2, "images",
-            `自动质检第 ${qcRedo + 1} 次重做：上一轮质检结论「${review.note}」。把资产/分镜/封面图片节点逐个重新生成一遍（这次不要跳过已 done 的图片，逐个 jjGenerateImage 重做），提示词按扣分项修正一致性/合规/质量；全部完成后照常报告 waiting_image_review，服务端会再次质检。`);
+            `自动质检第 ${qcRedo + 1} 次重做：上一轮质检结论「${review.note}」。把资产/分镜图片节点逐个重新生成一遍（这次不要跳过已 done 的图片，逐个 jjGenerateImage 重做），提示词按扣分项修正一致性/合规/质量；全部完成后照常报告 waiting_image_review，服务端会再次质检。`);
           return { ok: true as const };
         }
         await updateLazyRun(ctx, db, run.id, {
@@ -9837,7 +9912,7 @@ const lazyActions = {
         status: "completed",
         stage: "done",
         progress: 100,
-        message: "全部集数已完成并停在人工发布口径：成片、封面和文案都在画布里，未自动发布。",
+        message: "全部集数已完成并停在人工发布口径：成片和文案都在画布里，未自动发布。",
         stateJson: JSON.stringify(nextState),
         error: "",
       });
@@ -11454,6 +11529,13 @@ const jinjieActions = {
       const db = ctx.db<typeof schema>();
       const node = await getNode(db, args.nodeId);
       if (!node || node.kind !== "image") throw new Error("图片节点不存在");
+      /* 红果封面7:10/抖音封面2:3已停用（2027-01-01 使用者定版：
+         不用生成、以后都不用这两项）：存量封面节点即使还在画布
+         里，任何路径（页面点击/批量队列/后台 agent）都不再生成。 */
+      if (parseSettings(node)["lazyRole"] === "cover")
+        throw new Error(
+          "红果封面 7:10 与抖音封面 2:3 已停用，不再生成。这张存量封面节点可以删掉，不影响审核关放行。",
+        );
       const base = node.prompt.trim();
       if (!base) throw new Error("请先在提示词框里写下画面描述");
       const previousBlobKey = node.blobKey;
