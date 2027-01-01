@@ -4355,6 +4355,137 @@ function parsePackImages(json: string): PackImage[] {
   }
 }
 
+/* ---- 角色捏脸参数（2027-01-01 修复自动填充） ----
+   捏脸表单五字段没有独立存储，落在角色锁定包的六层里：
+   脸型=face、五官=features、发型=hair、标志物=signature，
+   识别色没有专列——保存时以「识别色：X」段拼进 signature
+   （jjLazyFaceLock 原有口径），读时再拆出来；包里还没存过
+   识别色段时，用服装（outfit）第一分句作服装识别色预填。
+   包字段为空的角色（刚导入定妆图、只建了节点还没写包），
+   回退解析角色锁定文本节点 / 资产描述里的标注行
+   （面部：/五官：/发型：/服装：/标志物：/识别色：），
+   解析不到留空，不报错、不编造。 */
+interface FaceParams {
+  faceShape: string;
+  features: string;
+  hair: string;
+  color: string;
+  signature: string;
+}
+
+/* 把 signature 里的「识别色：X」段拆出来，避免预填后每次
+   保存都再拼一遍、越存越长。 */
+function splitSignatureColor(signature: string): { base: string; color: string } {
+  const parts = signature.split(/[；;]/).map((s) => s.trim()).filter(Boolean);
+  let color = "";
+  const baseParts: string[] = [];
+  for (const part of parts) {
+    const m = part.match(/^识别色\s*[:：]\s*(.+)$/);
+    if (m?.[1]) color = m[1].trim();
+    else baseParts.push(part);
+  }
+  return { base: baseParts.join("；"), color };
+}
+
+/* 服装识别色：outfit 第一分句（如「深青交领长衫」）。 */
+function outfitColorOf(outfit: string): string {
+  const first = outfit.split(/[，,、]/)[0]?.trim() ?? "";
+  return first.slice(0, 100);
+}
+
+const FACE_LABEL_FIELD: Record<string, keyof FaceParams | "outfit"> = {
+  脸型: "faceShape",
+  面部轮廓: "faceShape",
+  面部: "faceShape",
+  五官: "features",
+  面部特征: "features",
+  特征: "features",
+  发型发色: "hair",
+  发型: "hair",
+  识别色: "color",
+  服装识别色: "color",
+  服装主色: "outfit",
+  服装: "outfit",
+  衣着: "outfit",
+  标志物与气质: "signature",
+  标志物: "signature",
+  标志特征: "signature",
+  标志: "signature",
+};
+const FACE_LABEL_RE =
+  /(脸型|面部轮廓|面部|五官|面部特征|特征|发型发色|发型|识别色|服装识别色|服装主色|服装|衣着|标志物与气质|标志物|标志特征|标志)\s*[:：]\s*([^；;\n]+)/g;
+
+/* 从一段文本里解析标注行，先到先得、不覆盖已解析到的字段。
+   整行以标注开头时取整行余下部分（值里可含分号）；行内
+   嵌着的标注（如资产描述一句话里带「发型：…；标志物：…」）
+   按分号断句取。 */
+function parseFaceLabels(
+  text: string,
+  into: Partial<Record<keyof FaceParams | "outfit", string>>,
+): void {
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim().replace(/^[-*·]\s*/, "");
+    if (!line) continue;
+    const head = line.match(
+      /^(脸型|面部轮廓|面部|五官|面部特征|特征|发型发色|发型|识别色|服装识别色|服装主色|服装|衣着|标志物与气质|标志物|标志特征|标志)\s*[:：]\s*(.+)$/,
+    );
+    if (head?.[1] && head[2]) {
+      const field = FACE_LABEL_FIELD[head[1]];
+      if (field && !into[field]) into[field] = head[2].trim();
+      continue;
+    }
+    for (const m of line.matchAll(FACE_LABEL_RE)) {
+      const field = m[1] ? FACE_LABEL_FIELD[m[1]] : undefined;
+      const value = m[2]?.trim();
+      if (field && value && !into[field]) into[field] = value;
+    }
+  }
+}
+
+/* 一个角色包的捏脸五字段：先读包里已存的，空字段再回退
+   解析同项目节点（角色锁定文本节点优先，其次资产节点，
+   最后资产清单里该角色那一行）。 */
+function faceParamsOfPack(pack: PackRow, projectNodes: NodeRow[]): FaceParams {
+  const shortName = (pack.name.split("·").pop() ?? pack.name).trim();
+  const parsed: Partial<Record<keyof FaceParams | "outfit", string>> = {};
+  const roleOf = (n: NodeRow) => parseSettings(n)["lazyRole"] ?? "";
+  const mine = projectNodes.filter((n) => {
+    const s = parseSettings(n);
+    return (
+      Number(s["characterPackId"] ?? 0) === pack.id ||
+      (s["assetName"] === shortName &&
+        ["character-pack", "asset"].includes(roleOf(n)))
+    );
+  });
+  const ordered = [
+    ...mine.filter((n) => roleOf(n) === "character-pack"),
+    ...mine.filter((n) => roleOf(n) !== "character-pack"),
+  ];
+  for (const n of ordered) {
+    parseFaceLabels(n.content, parsed);
+    if (roleOf(n) === "character-pack") parseFaceLabels(n.prompt, parsed);
+  }
+  for (const n of projectNodes.filter((x) => roleOf(x) === "asset-list")) {
+    for (const line of n.content.split("\n")) {
+      const m = line.match(new RegExp(`「${shortName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}」\\s*[:：]\\s*(.+)$`));
+      if (m?.[1]) parseFaceLabels(m[1], parsed);
+    }
+  }
+  const sig = splitSignatureColor(pack.signature);
+  const parsedSig = splitSignatureColor(parsed.signature ?? "");
+  return {
+    faceShape: pack.face.trim() || parsed.faceShape || "",
+    features: pack.features.trim() || parsed.features || "",
+    hair: pack.hair.trim() || parsed.hair || "",
+    color:
+      sig.color ||
+      parsed.color ||
+      parsedSig.color ||
+      outfitColorOf(pack.outfit.trim() || parsed.outfit || ""),
+    signature: sig.base || parsedSig.base || "",
+  };
+}
+
 const PACK_LAYER_LABEL: [keyof PackRow, string][] = [
   ["face", "面部轮廓"],
   ["hair", "发型发色"],
@@ -7723,6 +7854,17 @@ const lazyActions = {
           id: z.number(),
           name: z.string(),
           imageCount: z.number(),
+          /* 捏脸五字段预填值（2027-01-01 修复：此前只下发
+             id/name/imageCount，前端表单永远空占位）：包里
+             已存参数优先，空字段回退解析角色锁定/资产节点
+             标注行，见 faceParamsOfPack。 */
+          face: z.object({
+            faceShape: z.string(),
+            features: z.string(),
+            hair: z.string(),
+            color: z.string(),
+            signature: z.string(),
+          }),
         }),
       ),
     }),
@@ -7746,6 +7888,12 @@ const lazyActions = {
           .filter((id) => id > 0),
       );
       const packRows = await db.select().from(schema.jjCharacterPacks);
+      /* 捏脸回退解析要看同项目全部节点（导入的定妆图/资产
+         节点可能不在本 run 的 lazyRunId 名下）。 */
+      const projectNodes = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, run.projectId));
       return {
         run: lazyRunToOut(run, projectRows[0]?.name ?? "项目"),
         nodes: await Promise.all(nodes.map((n) => nodeOut(ctx, n))),
@@ -7762,6 +7910,7 @@ const lazyActions = {
             id: p.id,
             name: p.name,
             imageCount: parsePackImages(p.imagesJson).length,
+            face: faceParamsOfPack(p, projectNodes),
           })),
       };
     },
@@ -8161,11 +8310,13 @@ const lazyActions = {
     request: z.object({
       runId: z.number(),
       packId: z.number(),
-      faceShape: z.string().trim().max(200).default(""),
-      features: z.string().trim().max(300).default(""),
-      hair: z.string().trim().max(200).default(""),
-      color: z.string().trim().max(100).default(""),
-      signature: z.string().trim().max(200).default(""),
+      /* 上限放宽到能装下锁定包里已存的长参数：预填值原样
+         保存不能被 zod 拦下（2027-01-01 自动填充修复）。 */
+      faceShape: z.string().trim().max(500).default(""),
+      features: z.string().trim().max(500).default(""),
+      hair: z.string().trim().max(300).default(""),
+      color: z.string().trim().max(200).default(""),
+      signature: z.string().trim().max(500).default(""),
       approved: z.boolean().default(false),
     }),
     response: z.object({ ok: z.boolean(), nodeIds: z.array(z.number()), message: z.string() }),
@@ -8176,11 +8327,34 @@ const lazyActions = {
       const packs = await db.select().from(schema.jjCharacterPacks).where(eq(schema.jjCharacterPacks.id, args.packId)).limit(1);
       const pack = packs[0];
       if (!pack) return { ok: false, nodeIds: [], message: "角色锁定包不存在，先生成资产再捏脸。" };
+      /* 识别色存 signature 的「识别色：X」段：先拆旧段再拼
+         新段，预填后原样保存不重复拼、参数不漂移；识别色
+         只是服装预填值（outfit 第一分句）且包里还没存过段
+         时不落段——它已在 outfit 里，下次打开照样带出，
+         无改动保存不改动存量。清空识别色则去掉该段。
+         脸型/五官/发型/标志物传空保留已存值，防空表单误冲。 */
+      const storedSig = splitSignatureColor(pack.signature);
+      const argSig = splitSignatureColor(args.signature);
+      const savedFace = args.faceShape || pack.face;
+      const savedFeatures = args.features || pack.features;
+      const savedHair = args.hair || pack.hair;
+      const savedSignatureBase = argSig.base || storedSig.base;
+      const savedColor = args.color || argSig.color;
+      const colorIsOutfitPrefill =
+        savedColor !== "" &&
+        savedColor === outfitColorOf(pack.outfit) &&
+        !storedSig.color;
+      const savedSignature = [
+        savedSignatureBase,
+        savedColor && !colorIsOutfitPrefill ? `识别色：${savedColor}` : "",
+      ]
+        .filter(Boolean)
+        .join("；");
       await db.update(schema.jjCharacterPacks).set({
-        face: args.faceShape || pack.face,
-        features: args.features || pack.features,
-        hair: args.hair || pack.hair,
-        signature: [args.signature || pack.signature, args.color ? `识别色：${args.color}` : ""].filter(Boolean).join("；"),
+        face: savedFace,
+        features: savedFeatures,
+        hair: savedHair,
+        signature: savedSignature,
         lockStrength: "strong",
         updatedAt: new Date(),
       }).where(eq(schema.jjCharacterPacks.id, pack.id));
@@ -8188,7 +8362,7 @@ const lazyActions = {
         ctx.invalidateQueries();
         return { ok: true, nodeIds: [], message: `捏脸参数已存入「${pack.name}」角色卡，待你审核；审核通过后点「锁定并生成三视图」。` };
       }
-      const identity = [args.faceShape, args.features, args.hair, args.color ? `识别色${args.color}` : "", args.signature].filter(Boolean).join("，");
+      const identity = [savedFace, savedFeatures, savedHair, savedColor ? `识别色${savedColor}` : "", savedSignatureBase].filter(Boolean).join("，");
       const views = [
         { key: "front", label: "正面", desc: "正面半身，面部完整清晰，正视镜头" },
         { key: "side", label: "侧面", desc: "左侧面半身，轮廓与发型层次清晰" },

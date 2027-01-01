@@ -17,6 +17,7 @@ const FIELDS = actionFields<typeof Actions>();
 
 type LazyNode = ApiResponse<typeof api, "jjLazyGetRun">["nodes"][number];
 type LazyRun = ApiResponse<typeof api, "jjLazyGetRun">["run"];
+type LazyPack = ApiResponse<typeof api, "jjLazyGetRun">["packs"][number];
 type Estimate = ApiResponse<typeof api, "jjLazyEstimate">;
 
 const STYLES = [
@@ -1634,19 +1635,45 @@ function CreativeToolsPanel({
   runId, packs, shotImages, runAction, setNotice,
 }: {
   runId: number;
-  packs: { id: number; name: string; imageCount: number }[];
+  packs: LazyPack[];
   shotImages: LazyNode[];
   runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
   setNotice: (s: string) => void;
 }) {
   const [packId, setPackId] = useState(0);
   const [face, setFace] = useState({ faceShape: "", features: "", hair: "", color: "", signature: "" });
+  /* 捏脸自动填充（2027-01-01 修复：此前 face 恒为空初值、
+     选中/切换角色从不回填，锁定包里明明有参数也只显示占位）。
+     服务端 jjLazyGetRun 已按包字段+节点标注行算好预填值
+     （packs[].face），这里在首次载入/切换角色/切换托管时
+     整表重填；同一角色的轮询/保存回读只在用户没改动时
+     同步，绝不冲掉正在编辑未保存的内容。 */
+  const faceSyncRef = useRef<{ key: string; json: string }>({ key: "", json: "" });
+  const faceRef = useRef(face);
+  faceRef.current = face;
   const [styleCard, setStyleCard] = useState("国漫");
   const [shotId, setShotId] = useState(0);
   const [voiceId, setVoiceId] = useState("female");
   const [bubbleStyle, setBubbleStyle] = useState<"对话框" | "旁白框" | "底部字幕">("对话框");
   const activePack = packs.find((p) => p.id === packId) ?? packs[0];
   const assetName = (activePack?.name.split("·").pop() ?? "").trim();
+  useEffect(() => {
+    if (!activePack) return;
+    const key = `${runId}:${activePack.id}`;
+    const json = JSON.stringify(activePack.face);
+    const synced = faceSyncRef.current;
+    if (synced.key !== key) {
+      /* 首次载入或切换角色/托管：按新角色整表重填，
+         不残留上一角色的值。 */
+      faceSyncRef.current = { key, json };
+      setFace({ ...activePack.face });
+    } else if (synced.json !== json && JSON.stringify(faceRef.current) === synced.json) {
+      /* 同一角色服务端值变了（保存回读/外部更新）且用户
+         没改动过：同步新值；改动过则保留编辑不冲。 */
+      faceSyncRef.current = { key, json };
+      setFace({ ...activePack.face });
+    }
+  }, [activePack, runId]);
   const lines = shotImages.map((n) => {
     const s = settingsOf(n);
     return { shot: s["shot"] ?? "?", dialogue: s["dialogue"] ?? "", narration: s["narration"] ?? "" };
@@ -1686,10 +1713,17 @@ function CreativeToolsPanel({
             <>
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 <select aria-label="选择捏脸角色" className={inputCls + " w-auto"} value={activePack?.id ?? 0}
-                  onChange={(e) => setPackId(Number(e.target.value))}>
+                  onChange={(e) => {
+                    const next = packs.find((p) => p.id === Number(e.target.value));
+                    setPackId(Number(e.target.value));
+                    if (next) {
+                      faceSyncRef.current = { key: `${runId}:${next.id}`, json: JSON.stringify(next.face) };
+                      setFace({ ...next.face });
+                    }
+                  }}>
                   {packs.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
-                <span className="text-xs text-[var(--dim)]">捏脸先交你审核，审核通过才锁定；之后每镜自动带身份参考，换装不换脸。</span>
+                <span className="text-xs text-[var(--dim)]">五字段已从角色锁定包自动带出（识别色默认带服装主色），可直接改；捏脸先交你审核，审核通过才锁定，之后每镜自动带身份参考，换装不换脸。</span>
               </div>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {faceInput("脸型", "faceShape", "如：鹅蛋脸、下颌线柔和")}
@@ -2488,7 +2522,7 @@ function RunDetail({
   run: LazyRun;
   skills: { id: number; name: string; enabled: boolean }[];
   nodes: LazyNode[];
-  packs: { id: number; name: string; imageCount: number }[];
+  packs: LazyPack[];
   busy: string;
   runAction: (label: string, fn: () => Promise<string>) => Promise<void>;
   onOpenCanvas: (projectId: number) => void;
