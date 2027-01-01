@@ -5744,17 +5744,19 @@ async function lazyTextStage(
       system:
         "你是九尾懒人漫剧工坊的总编剧与分镜导演。只输出结构化成品，不解释。故事完整、钩子明确、台词口语化，资产与分镜可直接进入生成流水线。",
         schema: lazyTextSchema,
-        timeout_secs: 240,
+        timeout_secs: 90,
       },
     );
   let result: Awaited<ReturnType<typeof completeOnce>>;
+  const inferStarted = Date.now();
   try {
     result = await completeOnce();
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    if (!/timed out|timeout/i.test(msg)) throw e;
-    /* 推理超时自动重试一次（沙箱实测第二次可成），仍失败如实报错。 */
-    result = await completeOnce();
+    if (!isInferenceDeadlineError(e)) throw e;
+    /* 只在剩余时间充足时重试一次；接近时限再调推理必报
+       deadline too close，改为落库暂停等用户点重试。 */
+    if (Date.now() - inferStarted > 45000) throw friendlyInferenceError(e);
+    try { result = await completeOnce(); } catch (e2) { throw friendlyInferenceError(e2); }
   }
   const title = (config.title || result.title).slice(0, 60);
   const picks = {
@@ -7223,6 +7225,19 @@ function directorBlockOf(config: LazyConfig, episode: number): string {
 interface LazyDoc { name: string; markdown: string }
 interface LazyCheckItem { level: "red" | "yellow" | "green"; title: string; detail: string; fix: string }
 
+/* 推理时限防护（2027-01-01 修复 deadline too close）：动作总时限约
+   120 秒，timeout_secs 设 240/180 会让推理跑满后重试无剩余时间，
+   直接报英文 deadline 错误。统一封顶 90 秒；deadline/超时错误转
+   中文可重试提示，输入已落库不丢失。 */
+function isInferenceDeadlineError(e: unknown): boolean {
+  const m = e instanceof Error ? e.message : String(e);
+  return /deadline is too close|timed out|timeout/i.test(m);
+}
+function friendlyInferenceError(e: unknown): Error {
+  return isInferenceDeadlineError(e)
+    ? new Error("AI 思考超时（单次时限内没跑完），你的输入已保存，点重试即可，不用重填。")
+    : e instanceof Error ? e : new Error(String(e));
+}
 async function lazyArchNodes(db: DB, run: LazyRunRow): Promise<NodeRow[]> {
   const rows = await db.select().from(schema.jjNodes).where(eq(schema.jjNodes.projectId, run.projectId));
   return rows.filter((n) => parseSettings(n)["lazyRunId"] === String(run.id));
@@ -8145,8 +8160,9 @@ const lazyActions = {
               })).min(3).max(8),
             }),
           }),
+          timeout_secs: 90,
         },
-      ).catch(async (e: unknown) => { await markFailed(e); throw e; });
+      ).catch(async (e: unknown) => { const f = friendlyInferenceError(e); await markFailed(f); throw f; });
       /* 不要2D纠正：模型返回2D类画风/理由/大纲字样一律改3D国漫。 */
       decision.style = coerceLazyStyle(decision.style);
       decision.outline = sanitizeStyleText(decision.outline);
@@ -8632,9 +8648,9 @@ const lazyActions = {
       try {
         run = await lazyTextStage(ctx, db, run, args.forceText);
       } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
+        const message = friendlyInferenceError(e).message;
         run = await updateLazyRun(ctx, db, run.id, {
-          status: "failed",
+          status: isInferenceDeadlineError(e) ? "paused" : "failed",
           stage: "outline",
           error: message,
           message: `大纲/剧本/资产/分镜阶段失败：${message}`,
@@ -8733,7 +8749,7 @@ const lazyActions = {
           optimized: z.string().min(1).max(6000),
           changes: z.array(z.string().max(200)).min(1).max(10),
           structure: z.object({ role: z.string().max(200), constraints: z.array(z.string().max(200)).max(10), outputFormat: z.string().max(300), acceptance: z.array(z.string().max(200)).max(8) }),
-        }), timeout_secs: 120 },
+        }), timeout_secs: 90 },
       );
     },
   }),
@@ -8758,7 +8774,7 @@ const lazyActions = {
           originalScore: z.number().min(0).max(100), optimizedScore: z.number().min(0).max(100),
           dimensions: z.array(z.object({ name: z.string().max(40), original: z.number().min(0).max(100), optimized: z.number().min(0).max(100), why: z.string().max(240) })).min(3).max(6),
           recommendation: z.string().max(400),
-        }), timeout_secs: 120 },
+        }), timeout_secs: 90 },
       );
     },
   }),
@@ -10358,7 +10374,7 @@ const lazyActions = {
             })).max(16),
           }),
           images: items.map((i) => ({ dataBase64: i.dataBase64, mimeType: i.mimeType as "image/jpeg" | "image/png" })),
-          timeout_secs: 180,
+          timeout_secs: 90,
         },
       );
       const results = [];

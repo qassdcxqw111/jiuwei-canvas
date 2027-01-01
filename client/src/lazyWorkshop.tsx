@@ -77,7 +77,11 @@ function parseJson<T>(raw: string, fallback: T): T {
   }
 }
 function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
+  const m = e instanceof Error ? e.message : String(e);
+  if (/deadline is too close|timed out|timeout/i.test(m)) {
+    return "AI 思考超时（单次时限内没跑完），你的输入已保存，点重试即可，不用重填。";
+  }
+  return m;
 }
 /* 想法→大纲思考状态（stateJson.thinkState，提交即落草稿 run）。 */
 type ThinkState = "running" | "done" | "failed" | "waiting_paid" | "";
@@ -981,7 +985,17 @@ export function LazyWorkshop({
             }
           } catch { /* 优化通道失败：用原想法继续，决策卡不宣称优化 */ }
         }
-        const r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId, mode: advIn.dramaMode });
+        /* 推理超时自动重试一次（新动作新时限），前端保持处理中，
+           输入已落草稿 run 不丢失；第二次仍超时才报中文提示。 */
+        let r: Awaited<ReturnType<typeof api.jjLazyThink>>;
+        try {
+          r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId, mode: advIn.dramaMode });
+        } catch (e) {
+          if (!/超时|deadline|timed out/i.test(errText(e))) throw e;
+          setNotice("AI 思考超时，正在自动重试一次，想法已保存不用重填…");
+          await new Promise((res) => window.setTimeout(res, 1500));
+          r = await api.jjLazyThink({ idea, skillIds: advIn.skillIds, runId, mode: advIn.dramaMode });
+        }
         const d = r.decision;
         const aiDecision: DecisionValue = {
           ...d,
