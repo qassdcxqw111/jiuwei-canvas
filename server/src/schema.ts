@@ -353,6 +353,13 @@ export const jjApiProviders = sqliteTable("jj_api_providers", {
   modelsJson: text("models_json").notNull().default("[]"),
   sortOrder: integer("sort_order").notNull().default(0),
   enabled: integer("enabled").notNull().default(1),
+  /* 免Key供应商（迁移 0038，Kilo Gateway）：1 = 请求绝不带
+     Authorization 头（即使误存了 Key 也不带，假 Key 反而 401），
+     且不因缺 Key 被故障转移跳过。fallback_only=1 = 兜底专用：
+     常规队列全部失败后才试它，绝不提前（防提示词泄露到
+     免Key免费模型）；钉住供应商时直达、不受兜底限制。 */
+  keyless: integer("keyless").notNull().default(0),
+  fallbackOnly: integer("fallback_only").notNull().default(0),
   /* 备注（迁移 0024，AMD 预置时新增）：额度/积分口径等说明文字，
      设置页供应商行下显示；预置供应商 Key 留空时也在这里写清
      「填好后自动参与故障转移」。 */

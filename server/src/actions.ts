@@ -1257,6 +1257,11 @@ interface ExtConfig {
   providerName?: string;
   /* 供应商备注：额度耗尽标记写在这里，设置页供应商行下明示。 */
   providerNote?: string;
+  /* 免Key（迁移 0038）：true 时请求绝不带 Authorization 头、
+     不因缺 Key 被跳过。fallbackOnly：兜底专用，常规队列
+     全部失败后才试（Kilo 防泄露口径），钉住时直达。 */
+  keyless?: boolean;
+  fallbackOnly?: boolean;
   /* 勾选清单：使用者在设置页从加载出的模型列表里勾选的常用模型，
      逐个出现在外部下拉里供随时切换（2026-11-24）。为空时各处回落
      到 model 单个字段。 */
@@ -1301,6 +1306,37 @@ const EXT_CHANNEL_LABEL: Record<ExtChannel, string> = {
 
 function normalizeExtBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, "");
+}
+
+/* 供应商行 → ExtConfig 的唯一构造口径：keyless/fallbackOnly
+   标记随行带出，任何路径（对话/生图/生视频/配音/测试/模型
+   列表）都不会漏掉免Key判断。modelOverride 供节点 extModel。 */
+function providerToExtConfig(
+  r: typeof schema.jjApiProviders.$inferSelect,
+  modelOverride?: string,
+): ExtConfig {
+  return {
+    baseUrl: normalizeExtBaseUrl(r.baseUrl),
+    apiKey: r.apiKey.trim(),
+    model: (modelOverride ?? "").trim() || r.model.trim(),
+    models: parseExtModelsJson(r.modelsJson),
+    providerId: r.id,
+    providerName: r.name,
+    providerNote: r.note,
+    keyless: r.keyless === 1,
+    fallbackOnly: r.fallbackOnly === 1,
+  };
+}
+
+/* 供应商是否可参与请求：免Key供应商没 Key 也可（请求不带
+   Authorization）；非免Key仍须填 Key（AMD 创意工场等预置
+   没填 Key 照旧跳过）。 */
+function providerReady(r: typeof schema.jjApiProviders.$inferSelect): boolean {
+  return (
+    r.enabled === 1 &&
+    !!r.baseUrl.trim() &&
+    (r.keyless === 1 || !!r.apiKey.trim())
+  );
 }
 
 async function loadExtSettingsRow(db: DB) {
@@ -1363,26 +1399,27 @@ async function extProviders(
       asc(schema.jjApiProviders.id),
     );
   const list = rows
-    /* 没填 Key 的供应商（如 AMD 预置、Key 留空待本人粘贴）直接跳过：
-       它不可能请求成功，留在队列里只会在对话故障转移时以 401
-       截断后面的供应商。填好 Key 后自动参与，无需再改开关。 */
-    .filter((r) => r.enabled === 1 && r.baseUrl.trim() && r.apiKey.trim())
-    .map((r) => ({
-      baseUrl: normalizeExtBaseUrl(r.baseUrl),
-      apiKey: r.apiKey,
-      model: r.model.trim(),
-      models: parseExtModelsJson(r.modelsJson),
-      providerId: r.id,
-      providerName: r.name,
-      providerNote: r.note,
-    }));
+    /* 没填 Key 的非免Key供应商（如 AMD 预置、Key 留空待本人
+       粘贴）直接跳过：它不可能请求成功，留在队列里只会在
+       对话故障转移时以 401 截断后面的供应商。填好 Key 后
+       自动参与。免Key供应商（Kilo）没 Key 也参与，请求
+       不带 Authorization。 */
+    .filter(providerReady)
+    .map((r) => providerToExtConfig(r));
   if (list.length > 0) {
-    /* 额度耗尽标记过的供应商排到队尾：有别家可用时不反复打它。 */
-    return [...list].sort(
-      (a, b) =>
+    /* 排序口径：常规供应商在前（额度耗尽标记的排常规队尾），
+       兜底专用（fallbackOnly，Kilo）恒排最后——不管
+       sortOrder 怎么排、额度标记如何，绝不提前，防提示词
+       泄露到免Key免费模型。钉住供应商不走这里、直达。 */
+    return [...list].sort((a, b) => {
+      const fb =
+        Number(a.fallbackOnly === true) - Number(b.fallbackOnly === true);
+      if (fb !== 0) return fb;
+      return (
         Number(isQuotaExhaustedNote(a.providerNote)) -
-        Number(isQuotaExhaustedNote(b.providerNote)),
-    );
+        Number(isQuotaExhaustedNote(b.providerNote))
+      );
+    });
   }
   const legacy = await extConfig(db, channel);
   return legacy.baseUrl ? [legacy] : [];
@@ -1402,16 +1439,7 @@ async function extProviderById(
       .where(eq(schema.jjApiProviders.id, providerId))
       .limit(1);
     const r = rows[0];
-    if (r)
-      return {
-        baseUrl: normalizeExtBaseUrl(r.baseUrl),
-        apiKey: r.apiKey,
-        model: r.model.trim(),
-        models: parseExtModelsJson(r.modelsJson),
-        providerId: r.id,
-        providerName: r.name,
-        providerNote: r.note,
-      };
+    if (r) return providerToExtConfig(r);
   }
   const list = await extProviders(db, channel);
   return list[0] ?? (await extConfig(db, channel));
@@ -1451,6 +1479,7 @@ function isQuotaExhaustedNote(note: string | undefined): boolean {
 function isFreeExtProvider(cfg: ExtConfig): boolean {
   /* 额度耗尽标记本身含「免费通道」字样，判定前先摘掉，
      免得付费供应商被标记误判成免费后备。 */
+  if (cfg.keyless) return true;
   const label = `${cfg.providerName ?? ""} ${(cfg.providerNote ?? "").replace(/【额度耗尽[^】]*】/g, "")}`;
   if (/免费|free/i.test(label)) return true;
   if (/:free$/i.test(cfg.model.trim())) return true;
@@ -1545,7 +1574,8 @@ function isModelScopeBaseUrl(baseUrl: string): boolean {
 function extMissingFields(cfg: ExtConfig): string[] {
   const missing: string[] = [];
   if (!cfg.baseUrl) missing.push("接口地址");
-  if (!cfg.apiKey) missing.push("API Key");
+  /* 免Key供应商不缺 Key（带假 Key 反而 401）。 */
+  if (!cfg.apiKey && !cfg.keyless) missing.push("API Key");
   if (!cfg.model) missing.push("模型名");
   return missing;
 }
@@ -1553,17 +1583,22 @@ function extMissingFields(cfg: ExtConfig): string[] {
 function extNotConfiguredError(channel: ExtChannel, cfg: ExtConfig): Error {
   const missing = extMissingFields(cfg);
   return new Error(
-    `外部${EXT_CHANNEL_LABEL[channel]}还没配置好（缺：${missing.join("、")}）。请先到首页「外部模型」里把${EXT_CHANNEL_LABEL[channel]}通道的接口地址、API Key 和模型名填好保存，再回来用。`,
+    `外部${EXT_CHANNEL_LABEL[channel]}还没配置好（缺：${missing.join("、")}）。请先到首页「外部模型」里把${EXT_CHANNEL_LABEL[channel]}通道的接口地址、API Key（免Key供应商不用填）和模型名填好保存，再回来用。`,
   );
 }
 
 /* 带超时的 fetch：外部接口慢或挂死时不能把动作一直吊住。 */
 async function extFetch(
   url: string,
-  apiKey: string,
+  auth: string | ExtConfig,
   init: RequestInit,
   timeoutMs: number,
 ): Promise<Response> {
+  /* Authorization 的唯一判断口径：免Key供应商绝不带头
+     （即使误存了 Key 也不带，Kilo 带假 Key 反而 401）；
+     非免Key有 Key 才带 Bearer，空 Key 不带。 */
+  const bearer =
+    typeof auth === "string" ? auth.trim() : auth.keyless ? "" : auth.apiKey.trim();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -1571,7 +1606,7 @@ async function extFetch(
       ...init,
       signal: ctrl.signal,
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
         ...(init.headers ?? {}),
       },
     });
@@ -1976,7 +2011,7 @@ async function extChatOnce(
 ): Promise<string> {
   const res = await extFetch(
     `${cfg.baseUrl}/chat/completions`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2022,18 +2057,56 @@ async function extChatOnce(
 async function extChatCompletion(
   providers: ExtConfig[],
   messages: { role: string; content: unknown }[],
-): Promise<{ text: string; model: string; failed: string[] }> {
-  /* 尝试队列：首选供应商先试选中模型+勾选清单（最多 3 个），
-     再按启用顺序切下一供应商（各试其默认模型+清单前 2 个），
-     总尝试上限 6 次。 */
+  opts: { pinned?: boolean } = {},
+): Promise<{
+  text: string;
+  model: string;
+  modelName: string;
+  providerId: number;
+  providerName: string;
+  keyless: boolean;
+  fallbackOnly: boolean;
+  failed: string[];
+}> {
+  /* 尝试队列口径：
+     - 钉住供应商（pinned）：只试那一家、只试选中/默认模型
+       一次，失败直接报，绝不转移（与生图节点钉供应商同规矩；
+       兜底供应商被钉住时直达、不受兜底限制）。
+     - 常规：首选供应商先试选中模型+勾选清单（最多 3 个），
+       再按启用顺序切下一常规供应商（各试默认模型+清单前
+       2 个），常规尝试上限 6 次（原口径不变）。
+     - 兜底专用（fallbackOnly，如 Kilo 免Key）：排在常规队列
+       之后，常规全部以可重试错误（429/402/5xx/超时/空回复）
+       失败后才试它（默认模型+清单下一个，最多 2 次），绝不
+       提前，防提示词泄露到免Key免费模型。401/403/400 这类
+       不可重试错误仍立即停、不进兜底。没有常规供应商时
+       （只剩兜底一家）直接试兜底。 */
+  const regular = providers.filter((c) => !c.fallbackOnly);
+  const fallback = providers.filter((c) => c.fallbackOnly);
   const attempts: { cfg: ExtConfig; model: string }[] = [];
-  providers.forEach((cfg, pi) => {
-    const models = [cfg.model, ...cfg.models.filter((m) => m !== cfg.model)]
-      .filter(Boolean)
-      .slice(0, pi === 0 ? 3 : 2);
-    for (const model of models) attempts.push({ cfg, model });
-  });
-  const queue = attempts.slice(0, 6);
+  if (opts.pinned) {
+    const cfg = providers[0];
+    if (cfg && cfg.model) attempts.push({ cfg, model: cfg.model });
+  } else {
+    regular.forEach((cfg, pi) => {
+      const models = [cfg.model, ...cfg.models.filter((m) => m !== cfg.model)]
+        .filter(Boolean)
+        .slice(0, pi === 0 ? 3 : 2);
+      for (const model of models) attempts.push({ cfg, model });
+    });
+    const queue0 = attempts.slice(0, 6);
+    attempts.length = 0;
+    attempts.push(...queue0);
+    const fbAttempts: { cfg: ExtConfig; model: string }[] = [];
+    for (const cfg of fallback) {
+      const models = [cfg.model, ...cfg.models.filter((m) => m !== cfg.model)]
+        .filter(Boolean)
+        .slice(0, 2);
+      for (const model of models) fbAttempts.push({ cfg, model });
+    }
+    attempts.push(...fbAttempts.slice(0, 2));
+  }
+  const queue = attempts;
   const failures: { label: string; reason: string; status?: number }[] = [];
   for (let i = 0; i < queue.length; i++) {
     const { cfg, model } = queue[i] as { cfg: ExtConfig; model: string };
@@ -2041,7 +2114,16 @@ async function extChatCompletion(
     const label = cfg.providerName ? `${cfg.providerName} · ${model}` : model;
     try {
       const text = await extChatOnce(cfg, model, messages);
-      return { text, model: label, failed: failures.map((f) => f.label) };
+      return {
+        text,
+        model: label,
+        modelName: model,
+        providerId: cfg.providerId ?? 0,
+        providerName: cfg.providerName ?? "",
+        keyless: cfg.keyless === true,
+        fallbackOnly: cfg.fallbackOnly === true,
+        failed: failures.map((f) => f.label),
+      };
     } catch (e) {
       failures.push({
         label,
@@ -2060,6 +2142,7 @@ async function extChatCompletion(
         : ""),
   );
 }
+
 
 /* 生图通道的画幅 → OpenAI 兼容 size。标准三档（1024x1024 /
    1536x1024 / 1024x1536）是各家兼容接口最稳的交集。 */
@@ -2178,14 +2261,14 @@ async function extGenerateImageOnce(
     });
     res = await extFetch(
       `${cfg.baseUrl}/images/edits`,
-      cfg.apiKey,
+      cfg,
       { method: "POST", body: form },
       300_000,
     );
   } else {
     res = await extFetch(
       `${cfg.baseUrl}/images/generations`,
-      cfg.apiKey,
+      cfg,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2265,7 +2348,7 @@ async function extModelScopeGenerateImage(
   );
   const submitRes = await extFetch(
     `${cfg.baseUrl}/images/generations`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: {
@@ -2310,7 +2393,7 @@ async function extModelScopeGenerateImage(
     try {
       const pollRes = await extFetch(
         `${cfg.baseUrl}/tasks/${encodeURIComponent(String(taskId))}`,
-        cfg.apiKey,
+        cfg,
         {
           method: "GET",
           headers: { "X-ModelScope-Task-Type": "image_generation" },
@@ -2391,7 +2474,7 @@ async function extMediaGenerateImage(
   }
   const submitRes = await extFetch(
     `${cfg.baseUrl}/media/generate`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2451,7 +2534,7 @@ async function extMediaGenerateImage(
     try {
       const stRes = await extFetch(
         `${cfg.baseUrl}/skills/task-status?task_id=${encodeURIComponent(String(taskId))}`,
-        cfg.apiKey,
+        cfg,
         { method: "GET" },
         30_000,
       );
@@ -2524,7 +2607,7 @@ async function extAudioModelSpec(
   try {
     const res = await extFetch(
       `${cfg.baseUrl}/skills/models/${encodeURIComponent(cfg.model)}`,
-      cfg.apiKey,
+      cfg,
       { method: "GET" },
       30_000,
     );
@@ -2583,7 +2666,7 @@ async function extFirstVoiceId(cfg: ExtConfig): Promise<string> {
   try {
     const res = await extFetch(
       `${cfg.baseUrl}/skills/voices?model=${encodeURIComponent(cfg.model)}`,
-      cfg.apiKey,
+      cfg,
       { method: "GET" },
       30_000,
     );
@@ -2823,7 +2906,7 @@ async function extSpeechOpenAi(
   };
   const res = await extFetch(
     `${cfg.baseUrl}/audio/speech`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2880,7 +2963,7 @@ async function extSpeechBailian(
   const url = `https://${host}/api/v1/services/aigc/multimodal-generation/generation`;
   const res = await extFetch(
     url,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3050,7 +3133,7 @@ async function extSpeechTencent(
   text: string,
   opts: ExtSpeechOpts,
 ): Promise<{ bytes: Uint8Array; mime: string; voiceUsed: string }> {
-  const sep = cfg.apiKey.indexOf(":");
+  const sep = cfg.keyless ? -1 : cfg.apiKey.indexOf(":");
   const secretId = sep > 0 ? cfg.apiKey.slice(0, sep).trim() : "";
   const secretKey = sep > 0 ? cfg.apiKey.slice(sep + 1).trim() : "";
   if (!secretId || !secretKey) {
@@ -3233,7 +3316,7 @@ async function extMediaSubmitTask(
 ): Promise<string> {
   const submitRes = await extFetch(
     `${cfg.baseUrl}/media/generate`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3287,7 +3370,7 @@ async function extMediaTaskStatus(
 ): Promise<ExtMediaTaskStatus> {
   const stRes = await extFetch(
     `${cfg.baseUrl}/skills/task-status?task_id=${encodeURIComponent(taskId)}`,
-    cfg.apiKey,
+    cfg,
     { method: "GET" },
     30_000,
   );
@@ -3351,7 +3434,7 @@ async function siliconFlowVideoSubmit(
   }));
   const res = await extFetch(
     `${cfg.baseUrl}/video/submit`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3398,7 +3481,7 @@ async function siliconFlowVideoStatus(
 ): Promise<ExtMediaTaskStatus> {
   const res = await extFetch(
     `${cfg.baseUrl}/video/status`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3450,7 +3533,7 @@ async function zhipuVideoSubmit(
   const first = refs[0];
   const res = await extFetch(
     `${cfg.baseUrl}/videos/generations`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3493,7 +3576,7 @@ async function zhipuVideoStatus(
 ): Promise<ExtMediaTaskStatus> {
   const res = await extFetch(
     `${cfg.baseUrl}/async-result/${encodeURIComponent(taskId)}`,
-    cfg.apiKey,
+    cfg,
     { method: "GET" },
     30_000,
   );
@@ -3584,7 +3667,7 @@ async function amdCreativeVideoSubmit(
   });
   const res = await extFetch(
     `${cfg.baseUrl}/v2/video_generation`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3636,7 +3719,7 @@ async function amdCreativeVideoStatus(
 ): Promise<ExtMediaTaskStatus> {
   const res = await extFetch(
     `${cfg.baseUrl}/v2/query/video_generation/${encodeURIComponent(taskId)}`,
-    cfg.apiKey,
+    cfg,
     { method: "GET" },
     30_000,
   );
@@ -3753,7 +3836,7 @@ async function agnesVideoSubmit(
       : prompt;
   const res = await extFetch(
     `${cfg.baseUrl}/videos`,
-    cfg.apiKey,
+    cfg,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3818,7 +3901,7 @@ async function agnesVideoStatus(
   }
   const res = await extFetch(
     `${origin}/agnesapi?video_id=${encodeURIComponent(taskId)}&model_name=${encodeURIComponent(cfg.model)}`,
-    cfg.apiKey,
+    cfg,
     { method: "GET" },
     30_000,
   );
@@ -3900,7 +3983,7 @@ async function extVideoModelSpec(
   try {
     const res = await extFetch(
       `${cfg.baseUrl}/skills/models/${encodeURIComponent(cfg.model)}`,
-      cfg.apiKey,
+      cfg,
       { method: "GET" },
       30_000,
     );
@@ -4802,7 +4885,7 @@ async function lazyPickChannel(
       asc(schema.jjApiProviders.id),
     );
   const ready = rows.filter(
-    (r) => r.enabled === 1 && r.baseUrl.trim() && r.apiKey.trim() && r.model.trim(),
+    (r) => providerReady(r) && r.fallbackOnly !== 1 && !!r.model.trim(),
   );
   const chosen =
     mode === "external"
@@ -6909,7 +6992,7 @@ const lazyActions = {
         (channel) => {
           const rows = providers.filter((p) => p.channel === channel);
           const ready = rows.filter(
-            (p) => p.enabled === 1 && p.baseUrl.trim() && p.apiKey.trim(),
+            (p) => providerReady(p),
           );
           return {
             channel: EXT_CHANNEL_LABEL[channel],
@@ -9362,9 +9445,9 @@ const lazyActions = {
       const provider = providers.find((p) => {
         const hay = `${p.name} ${p.model} ${p.note}`.toLowerCase();
         return (
-          p.enabled === 1 &&
+          p.enabled === 1 && p.fallbackOnly !== 1 &&
           p.baseUrl.trim() &&
-          p.apiKey.trim() &&
+          (p.keyless === 1 || !!p.apiKey.trim()) &&
           /whisper|sensevoice|asr|transcri|语音识别|转写/.test(hay)
         );
       });
@@ -9397,7 +9480,7 @@ const lazyActions = {
           `${normalizeExtBaseUrl(provider.baseUrl)}/audio/transcriptions`,
           {
             method: "POST",
-            headers: { Authorization: `Bearer ${provider.apiKey}` },
+            headers: provider.keyless === 1 ? {} : { Authorization: `Bearer ${provider.apiKey}` },
             body: form,
           },
         );
@@ -10841,17 +10924,7 @@ const jinjieActions = {
                 `节点指定的生图供应商「${r.name || "未命名"}」已停用。已按指定供应商口径停下，没有转移到其他生图供应商；请先到「外部模型」里启用它，或改节点设置。`,
               );
             }
-            providers = [
-              {
-                baseUrl: normalizeExtBaseUrl(r.baseUrl),
-                apiKey: r.apiKey.trim(),
-                model: pickedModel || r.model.trim(),
-                models: parseExtModelsJson(r.modelsJson),
-                providerId: r.id,
-                providerName: r.name,
-                providerNote: r.note,
-              },
-            ];
+            providers = [providerToExtConfig(r, pickedModel)];
             /* 钉供应商口径不变（普通失败不转移、防误扣付费），
                唯一例外：402/额度耗尽时允许换到免费通道救活，
                付费/未知价供应商绝不进这条后备队。 */
@@ -11142,16 +11215,7 @@ const jinjieActions = {
               `节点指定的配音供应商「${r.name || "未命名"}」已停用。已按指定供应商口径停下，没有转移到其他配音供应商；请先到「外部模型」里启用它，或改节点设置。`,
             );
           }
-          providers = [
-            {
-              baseUrl: normalizeExtBaseUrl(r.baseUrl),
-              apiKey: r.apiKey.trim(),
-              model: pickedModel || r.model.trim(),
-              models: parseExtModelsJson(r.modelsJson),
-              providerId: r.id,
-              providerName: r.name,
-            },
-          ];
+          providers = [providerToExtConfig(r, pickedModel)];
         } else {
           providers = await extProviders(db, "voice");
           if (providers[0] && pickedModel)
@@ -11514,16 +11578,7 @@ const jinjieActions = {
               `生成失败：节点指定的生视频供应商「${r.name || "未命名"}」已停用。已按指定供应商口径停下，没有转移到其他生视频供应商；请先到「外部模型」里启用它，或改节点设置。`,
             );
           }
-          providers = [
-            {
-              baseUrl: normalizeExtBaseUrl(r.baseUrl),
-              apiKey: r.apiKey,
-              model: pickedModel || r.model.trim(),
-              models: parseExtModelsJson(r.modelsJson),
-              providerId: r.id,
-              providerName: r.name,
-            },
-          ];
+          providers = [providerToExtConfig(r, pickedModel)];
         } else {
           providers = await extProviders(db, "video");
           if (pickedModel) {
@@ -12507,7 +12562,7 @@ const jinjieActions = {
 
   jjChatSend: defineAction({
     description:
-      "Sends a message in one of the two chat surfaces and stores both sides of the exchange in that surface's own record: scope=canvas (default) is the in-canvas chat panel, scope=portal is the portal homepage 九尾Agent — histories, context and the auto-video options-sheet return path are all scoped, never shared. model=canvas (default): the artifact's built-in Muse （画布 Muse) answers in-call via inference. model=own: an assistant placeholder is stored as pending and the deployer's own assistant writes the reply back through jjSaveChatReply. model=external: the reply comes from the user's own OpenAI-compatible endpoint (jj_api_settings chat channel, configured on the portal's 外部模型 page) via POST /chat/completions — the optional extModel names the specific model picked in the chat dropdown from the channel's checked quick-switch list (falling back to the channel's stored single model name when omitted), with the same system prompt and skill injection as the canvas path; an unconfigured channel or a provider error lands as an honest failure reply naming the real cause. Special route: a production instruction to make a full video from a topic/script （全自动长视频， segment count computed as ceil(total seconds / 10), 60s default) spawns the auto-video pipeline task instead — it builds everything in a NEW 九尾 project and reports progress through jjUpdateChatProgress and the final report through jjSaveChatReply. There is no UI entry for this; the chat instruction is the only trigger. Ask-first rule and pipeline flow: a rough one-liner topic first gets an options sheet （风格/时间段/地点场景/时长， marked 【全自动长视频·待选】) and the user's selection routes back into the pipeline; the pipeline runs this node chain: full-length script master node (「{title}完整剧本」), per-segment script nodes, one asset-prompt text node per segment, one image node per asset prompt (all assets first), one complete storyboard-prompt node wired from ALL asset nodes, split into per-segment storyboard nodes, each pulling a video node wired to the assets it needs; nodes are auto-named from their content （九尾 has no canvas groups, so nodes are laid out in flow order instead); character voice descriptions written into segment 1's video prompts anchor every later segment verbatim, and segments with lines also get an audio node dubbed through jjGenerateAudio (the external voice channel; the same voice_id per character across all segments); the automation ends when every segment video is generated. There is deliberately NO merge/edit route in 九尾： the pipeline ends with segment nodes unstitched on the new project's canvas. Web search （九尾搜索通道）: when the user explicitly asks to look something up, search for the latest, or fetch a page's full text, the canvas/external paths first call the Keenable search channel for real (keyed endpoint when a key is stored in 外部模型 settings, otherwise the keyless rate-limited public endpoint, stated in the reply) and answer with source links; a search failure is reported honestly instead of answering from memory. The own-Muse path is instructed to call jjSearch/jjFetchUrls itself. Skill library （九尾空间， internal-only): enabled jj_skills act as standing instructions for the 九尾Agent — when skillIds is omitted all enabled skills apply, when provided only the listed (still-enabled) ones do; their content is injected into the reply path (system prompt for canvas, task brief for own / auto-video), capped in total length with truncation honestly reported, and the response's usedSkills plus a note line on the stored reply name the skills that actually took effect this turn.",
+      "Sends a message in one of the two chat surfaces and stores both sides of the exchange in that surface's own record: scope=canvas (default) is the in-canvas chat panel, scope=portal is the portal homepage 九尾Agent — histories, context and the auto-video options-sheet return path are all scoped, never shared. model=canvas (default): the artifact's built-in Muse （画布 Muse) answers in-call via inference. model=own: an assistant placeholder is stored as pending and the deployer's own assistant writes the reply back through jjSaveChatReply. model=external: the reply comes from the user's own OpenAI-compatible endpoint (jj_api_settings chat channel, configured on the portal's 外部模型 page) via POST /chat/completions — the optional extModel names the specific model picked in the chat dropdown from the channel's checked quick-switch list (falling back to the channel's stored single model name when omitted), with the same system prompt and skill injection as the canvas path; an unconfigured channel or a provider error lands as an honest failure reply naming the real cause. Optional extProviderId pins exactly one chat provider (single attempt with extModel, never fails over; a fallbackOnly keyless provider such as Kilo Gateway is reached directly when pinned, otherwise it is tried only after the regular failover queue fails, with no Authorization header); the response extProviderId/extProviderName/extModelUsed/extKeyless identify the provider that actually answered. Special route: a production instruction to make a full video from a topic/script （全自动长视频， segment count computed as ceil(total seconds / 10), 60s default) spawns the auto-video pipeline task instead — it builds everything in a NEW 九尾 project and reports progress through jjUpdateChatProgress and the final report through jjSaveChatReply. There is no UI entry for this; the chat instruction is the only trigger. Ask-first rule and pipeline flow: a rough one-liner topic first gets an options sheet （风格/时间段/地点场景/时长， marked 【全自动长视频·待选】) and the user's selection routes back into the pipeline; the pipeline runs this node chain: full-length script master node (「{title}完整剧本」), per-segment script nodes, one asset-prompt text node per segment, one image node per asset prompt (all assets first), one complete storyboard-prompt node wired from ALL asset nodes, split into per-segment storyboard nodes, each pulling a video node wired to the assets it needs; nodes are auto-named from their content （九尾 has no canvas groups, so nodes are laid out in flow order instead); character voice descriptions written into segment 1's video prompts anchor every later segment verbatim, and segments with lines also get an audio node dubbed through jjGenerateAudio (the external voice channel; the same voice_id per character across all segments); the automation ends when every segment video is generated. There is deliberately NO merge/edit route in 九尾： the pipeline ends with segment nodes unstitched on the new project's canvas. Web search （九尾搜索通道）: when the user explicitly asks to look something up, search for the latest, or fetch a page's full text, the canvas/external paths first call the Keenable search channel for real (keyed endpoint when a key is stored in 外部模型 settings, otherwise the keyless rate-limited public endpoint, stated in the reply) and answer with source links; a search failure is reported honestly instead of answering from memory. The own-Muse path is instructed to call jjSearch/jjFetchUrls itself. Skill library （九尾空间， internal-only): enabled jj_skills act as standing instructions for the 九尾Agent — when skillIds is omitted all enabled skills apply, when provided only the listed (still-enabled) ones do; their content is injected into the reply path (system prompt for canvas, task brief for own / auto-video), capped in total length with truncation honestly reported, and the response's usedSkills plus a note line on the stored reply name the skills that actually took effect this turn.",
     request: z.object({
       text: z.string().max(2000),
       model: z.enum(["canvas", "own", "external"]).default("canvas"),
@@ -12515,6 +12570,11 @@ const jinjieActions = {
          列出的是设置页勾选清单里的模型名，选中哪个就把名字经这里
          传进来，本轮就用它；省略 / 空 = 用设置里单个存的模型名。 */
       extModel: z.string().max(200).optional(),
+      /* 钉住对话供应商（与生图节点 extProviderId 同口径）：
+         给了就只用那一家+extModel 一次、失败直接报、绝不
+         转移；兜底供应商（如 Kilo）被钉住时直达。省略 =
+         原顺序故障转移，兜底供应商排最后才试。 */
+      extProviderId: z.number().optional(),
       /* 对话归属：canvas = 画布内对话面板，portal = 门户首页九尾
          Agent。消息、上下文、待选回程都只在本 scope 内读写。 */
       scope: z.enum(["canvas", "portal"]).default("canvas"),
@@ -12553,6 +12613,12 @@ const jinjieActions = {
       /* 本轮实际注入的技能名（含被截断的），与回复末尾的标注一致。 */
       usedSkills: z.array(z.string()),
       upgradeDraft: z.string(),
+      /* 本轮外部对话实际用的供应商（0/空 = 没走外部通道），
+         可辨识是否走了 Kilo 等免Key兜底。 */
+      extProviderId: z.number(),
+      extProviderName: z.string(),
+      extModelUsed: z.string(),
+      extKeyless: z.boolean(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -12848,10 +12914,10 @@ const jinjieActions = {
             })
             .where(eq(schema.jjChatMessages.id, pending.id));
           ctx.invalidateQueries();
-          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
+          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft, extProviderId: 0, extProviderName: "", extModelUsed: "", extKeyless: false };
         }
         ctx.invalidateQueries();
-        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
+        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft, extProviderId: 0, extProviderName: "", extModelUsed: "", extKeyless: false };
       }
       if (args.model === "own") {
         /* 自己的 Muse（九尾）: the the deployer's assistant answers —
@@ -12902,10 +12968,10 @@ const jinjieActions = {
             })
             .where(eq(schema.jjChatMessages.id, pending.id));
           ctx.invalidateQueries();
-          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
+          return { reply: "", pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft, extProviderId: 0, extProviderName: "", extModelUsed: "", extKeyless: false };
         }
         ctx.invalidateQueries();
-        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
+        return { reply: "", pending: true, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft, extProviderId: 0, extProviderName: "", extModelUsed: "", extKeyless: false };
       }
       /* 联网搜索（九尾搜索通道，真调用 Keenable）：用户明确要求查
          资料/搜最新/抓原文时，先真搜（或抓正文）再把结果注入系统
@@ -12950,6 +13016,10 @@ const jinjieActions = {
         (upgradeDraft
           ? "\n\n【代码升级识别】用户这句是代码升级请求。回复：已识别为代码升级，对话下方已生成升级确认卡（已带入原文），点「确认派发」即可，Muse 代理会在后台真改代码发布，进度在升级历史可见。不要声称已经改完。"
           : "");
+      let extUsedProviderId = 0;
+      let extUsedProviderName = "";
+      let extUsedModel = "";
+      let extUsedKeyless = false;
       let reply: string;
       if (args.model === "external") {
         /* 外部模型（OpenAI 兼容）：走使用者在「外部模型」设置里填的
@@ -12957,13 +13027,39 @@ const jinjieActions = {
            同，这是 chat/completions 的标准形状）；本轮图片附件按
            image_url 分片挂在最后一条用户消息上。 */
         try {
-          const providers = await extProviders(db, "chat");
-          /* 本轮在下拉里具体选中的模型名优先（多选清单），没传才
-             回落到设置里单个存的模型名。选中模型只套首选供应商，
-             故障转移到下一家时用那家的模型。 */
           const picked = (args.extModel ?? "").trim();
-          if (providers[0] && picked)
-            providers[0] = { ...providers[0], model: picked };
+          let providers: ExtConfig[];
+          const pinnedChatId = args.extProviderId ?? 0;
+          if (pinnedChatId > 0) {
+            /* 钉供应商：只用那一家，兜底供应商直达不受限制；
+               不存在/非对话通道/已停用如实报错、不转移。 */
+            const rows = await db
+              .select()
+              .from(schema.jjApiProviders)
+              .where(eq(schema.jjApiProviders.id, pinnedChatId))
+              .limit(1);
+            const r = rows[0];
+            if (!r)
+              throw new Error(
+                `指定的对话供应商（extProviderId=${pinnedChatId}）不存在了。已停下，没有转移到其他供应商。`,
+              );
+            if (r.channel !== "chat")
+              throw new Error(
+                `指定的供应商「${r.name || "未命名"}」是${EXT_CHANNEL_LABEL[r.channel]}通道的，不是对话供应商。已停下，没有转移。`,
+              );
+            if (r.enabled !== 1)
+              throw new Error(
+                `指定的对话供应商「${r.name || "未命名"}」已停用。已停下，没有转移；请先到「外部模型」里启用它。`,
+              );
+            providers = [providerToExtConfig(r, picked)];
+          } else {
+            providers = await extProviders(db, "chat");
+            /* 本轮选中的模型名只套首选常规供应商；首选若是
+               兜底供应商（只剩它一家）才套它。故障转移到
+               下一家时用那家的模型。 */
+            if (providers[0] && picked)
+              providers[0] = { ...providers[0], model: picked };
+          }
           const cfg = providers[0] ?? (await extConfig(db, "chat"));
           if (extMissingFields(cfg).length > 0)
             throw extNotConfiguredError("chat", cfg);
@@ -12998,11 +13094,19 @@ const jinjieActions = {
               });
             }
           });
-          const ext = await extChatCompletion(providers, msgs);
+          const ext = await extChatCompletion(providers, msgs, {
+            pinned: pinnedChatId > 0,
+          });
+          extUsedProviderId = ext.providerId;
+          extUsedProviderName = ext.providerName;
+          extUsedModel = ext.modelName;
+          extUsedKeyless = ext.keyless;
           reply =
             ext.failed.length > 0
               ? `${ext.text}\n\n（注：${ext.failed.join("、")} 暂时不可用，已自动切换 ${ext.model} 回复）`
               : ext.text;
+          if (ext.keyless)
+            reply += `\n\n（注：本轮由免Key供应商「${ext.providerName || "未命名"}」· ${ext.modelName} 回复，未带 Authorization。免Key免费模型可能记录提示词，私密资料勿走此通道。）`;
         } catch (e) {
           reply = `刚才回复失败了：${e instanceof Error ? e.message : String(e)}。可以再发一次试试。`;
         }
@@ -13053,7 +13157,7 @@ const jinjieActions = {
         .set({ updatedAt: new Date() })
         .where(eq(schema.jjChatConversations.id, conversationId));
       ctx.invalidateQueries();
-      return { reply: storedReply, pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft };
+      return { reply: storedReply, pending: false, conversationId, contextNote, usedSkills: skillInfo.usedNames, upgradeDraft, extProviderId: extUsedProviderId, extProviderName: extUsedProviderName, extModelUsed: extUsedModel, extKeyless: extUsedKeyless };
     },
   }),
 
@@ -13460,7 +13564,7 @@ const jinjieActions = {
      如实报错，不复制空值冲掉目标原有 Key。 */
   jjCopyProviderKey: defineAction({
     description:
-      "Copies the stored API key from one multi-provider config to another (fromProviderId -> toProviderId), entirely server-side: the key is never returned to the client/agent, displayed, or logged. Only the target provider's key column changes — its name, base URL, model, checked models, order, enabled state and note are untouched. Fails honestly when either provider does not exist or the source has no stored key. Typical use: create a ModelScope image provider with jjSaveProvider, then copy the key from the existing ModelScope chat provider into it.",
+      "Copies the stored API key from one multi-provider config to another (fromProviderId -> toProviderId), entirely server-side: the key is never returned to the client/agent, displayed, or logged. Only the target provider's key column changes — its name, base URL, model, checked models, order, enabled state and note are untouched. Fails honestly when either provider does not exist, the source has no stored key, or either side is a keyless provider (keys are never copied into or out of a keyless provider). Typical use: create a ModelScope image provider with jjSaveProvider, then copy the key from the existing ModelScope chat provider into it.",
     request: z.object({
       fromProviderId: z.number(),
       toProviderId: z.number(),
@@ -13497,6 +13601,16 @@ const jinjieActions = {
       if (!to) {
         throw new Error(
           `目标供应商（id=${args.toProviderId}）不存在，没有复制任何 Key。`,
+        );
+      }
+      if (to.keyless === 1) {
+        throw new Error(
+          `目标供应商「${to.name || "未命名"}」是免Key供应商，绝不把任何 Key 复制进去（带 Key 反而会被拒、也防泄露）。没有复制任何 Key。`,
+        );
+      }
+      if (from.keyless === 1) {
+        throw new Error(
+          `源供应商「${from.name || "未命名"}」是免Key供应商，不从它复制 Key。没有复制任何 Key。`,
         );
       }
       if (!from.apiKey.trim()) {
@@ -14203,7 +14317,7 @@ const jinjieActions = {
 
   jjTestApiConnection: defineAction({
     description:
-      "Tests one external-model channel (or one provider when providerId is given) without generating anything: GET {baseUrl}/models with the stored key. Reports honestly whether the endpoint answered, whether the key was accepted, and whether the configured model name appears in the returned model list (when the provider returns one). AMD 创意工场 (creative.oneclickamd.ai) has no /models list, so it probes the task-query endpoint with a placeholder id instead: 401/403 means the key was rejected, anything else means the address answered and the key was not rejected. Tencent TokenHub chat providers test via GET /models with the stored key (no key yet reports honestly that it is unfilled); Tencent Cloud TTS (tts.tencentcloudapi.com) has no /models, so its test only validates the SecretId:SecretKey credential format without synthesizing or spending the free resource pack. ModelScope （魔搭） image providers are tested the same GET /models way with the stored key; its AIGC image models (e.g. Qwen/Qwen-Image-Edit-2509) not appearing in the chat-model list is normal and reported as such. Generates nothing and spends no credits.",
+      "Tests one external-model channel (or one provider when providerId is given) without generating anything: GET {baseUrl}/models with the stored key. Reports honestly whether the endpoint answered, whether the key was accepted, and whether the configured model name appears in the returned model list (when the provider returns one). AMD 创意工场 (creative.oneclickamd.ai) has no /models list, so it probes the task-query endpoint with a placeholder id instead: 401/403 means the key was rejected, anything else means the address answered and the key was not rejected. Tencent TokenHub chat providers test via GET /models with the stored key (no key yet reports honestly that it is unfilled); Tencent Cloud TTS (tts.tencentcloudapi.com) has no /models, so its test only validates the SecretId:SecretKey credential format without synthesizing or spending the free resource pack. ModelScope （魔搭） image providers are tested the same GET /models way with the stored key; its AIGC image models (e.g. Qwen/Qwen-Image-Edit-2509) not appearing in the chat-model list is normal and reported as such. Keyless providers (keyless=1, e.g. Kilo Gateway) are tested with GET /models and NO Authorization header — never reported as missing a key — and the note states keyless mode, whether the configured models appear in the list, and the privacy warning that keyless free models may record prompts. Generates nothing and spends no credits.",
     request: z.object({
       channel: z.enum(["chat", "image", "video", "voice"]),
       providerId: z.number().optional(),
@@ -14223,24 +14337,17 @@ const jinjieActions = {
           .limit(1);
         const r = rows[0];
         if (!r) return { ok: false, note: "这个供应商不存在了，刷新设置页再试。" };
-        cfg = {
-          baseUrl: normalizeExtBaseUrl(r.baseUrl),
-          apiKey: r.apiKey,
-          model: r.model.trim(),
-          models: parseExtModelsJson(r.modelsJson),
-          providerId: r.id,
-          providerName: r.name,
-        };
+        cfg = providerToExtConfig(r);
         who = `供应商「${r.name || "未命名"}」`;
       }
-      if (!cfg.baseUrl || !cfg.apiKey) {
+      if (!cfg.baseUrl || (!cfg.apiKey && !cfg.keyless)) {
         const missing = extMissingFields(cfg).filter((f) => f !== "模型名");
         return {
           ok: false,
           note: `${who}还没法测：缺${missing.join("、")}。先填好保存，再点测试。`,
         };
       }
-      if (isTencentTtsBaseUrl(cfg.baseUrl)) {
+      if (!cfg.keyless && isTencentTtsBaseUrl(cfg.baseUrl)) {
         /* 腾讯 TTS 没有 /models，测试连接只验凭据格式，不真
            合成、不耗免费资源包；真连通在第一次配音生成时验，
            错误码会原样写回节点。 */
@@ -14260,7 +14367,7 @@ const jinjieActions = {
           note: `凭据格式正确（SecretId:SecretKey）：${who}走 TC3 签名、没有模型列表接口，测试连接不真合成、不耗免费资源包；真连通在第一次配音生成时验，失败原因会原样写回节点。`,
         };
       }
-      if (isAmdCreativeBaseUrl(cfg.baseUrl)) {
+      if (!cfg.keyless && isAmdCreativeBaseUrl(cfg.baseUrl)) {
         /* 创意工场没有 /models：拿占位任务号查一次状态端点。
            Key 被拒会回 401/403；任务不存在（404 等）说明地址
            通、Key 没被拒。不创建任务、不扣积分。 */
@@ -14268,7 +14375,7 @@ const jinjieActions = {
         try {
           probe = await extFetch(
             `${cfg.baseUrl}/v2/query/video_generation/connection-test`,
-            cfg.apiKey,
+            cfg,
             { method: "GET" },
             30_000,
           );
@@ -14288,7 +14395,7 @@ const jinjieActions = {
       }
       let res: Response;
       try {
-        res = await extFetch(`${cfg.baseUrl}/models`, cfg.apiKey, { method: "GET" }, 30_000);
+        res = await extFetch(`${cfg.baseUrl}/models`, cfg, { method: "GET" }, 30_000);
       } catch (e) {
         return { ok: false, note: e instanceof Error ? e.message : String(e) };
       }
@@ -14321,7 +14428,7 @@ const jinjieActions = {
           );
           modelNote =
             reallyAbsent.length === 0
-              ? `；模型列表里有你填/勾的模型名，对得上${zhipuMedia.length > 0 ? `（智谱生图/生视频模型不在 /models 列表里，属正常：${zhipuMedia.join("、")}）` : ""}${modelScopeMedia.length > 0 ? `（魔搭生图模型不在 /models 对话模型列表里，属正常：${modelScopeMedia.join("、")}；生成走异步任务通道）` : ""}。`
+              ? `；模型列表里有你填/勾的模型名「${wanted.join("、")}」，对得上${zhipuMedia.length > 0 ? `（智谱生图/生视频模型不在 /models 列表里，属正常：${zhipuMedia.join("、")}）` : ""}${modelScopeMedia.length > 0 ? `（魔搭生图模型不在 /models 对话模型列表里，属正常：${modelScopeMedia.join("、")}；生成走异步任务通道）` : ""}。`
               : `；但模型列表里没看到「${reallyAbsent.join("」、「")}」（共 ${ids.length} 个模型），用这些名字生成时可能会报模型不存在，请核对。`;
         } else if (ids.length > 0) {
           modelNote = `；接口共返回 ${ids.length} 个模型。`;
@@ -14331,16 +14438,19 @@ const jinjieActions = {
       }
       return {
         ok: true,
-        note: `连通成功：接口有响应、Key 被接受${modelNote}`,
+        note: cfg.keyless
+          ? `连通成功（免Key，未带 Authorization）：${who}接口有响应${modelNote}免Key免费模型可能记录提示词，私密资料勿走此通道。`
+          : `连通成功：接口有响应、Key 被接受${modelNote}`,
       };
     },
   }),
 
   jjListApiModels: defineAction({
     description:
-      "Loads the model list of one external-model channel: GET {baseUrl}/models with the stored key and returns the model ids (deduped, sorted) so the settings page can offer them as a multi-select checklist (the checked ones are saved via jjSaveApiSettings' models field and appear one-by-one in the outside model dropdowns for quick switching) instead of making the user type a model name from memory. Generates nothing and never returns the key.",
+      "Loads the model list of one external-model channel (or one provider when providerId is given; keyless providers are queried with NO Authorization header and never reported as missing a key): GET {baseUrl}/models with the stored key and returns the model ids (deduped, sorted) so the settings page can offer them as a multi-select checklist (the checked ones are saved via jjSaveApiSettings' models field and appear one-by-one in the outside model dropdowns for quick switching) instead of making the user type a model name from memory. Generates nothing and never returns the key.",
     request: z.object({
       channel: z.enum(["chat", "image", "video", "voice"]),
+      providerId: z.number().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -14349,19 +14459,32 @@ const jinjieActions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const cfg = await extConfig(db, args.channel);
-      const label = EXT_CHANNEL_LABEL[args.channel];
-      if (!cfg.baseUrl || !cfg.apiKey) {
+      let cfg = await extConfig(db, args.channel);
+      let who = `${EXT_CHANNEL_LABEL[args.channel]}通道`;
+      if (args.providerId) {
+        const rows = await db
+          .select()
+          .from(schema.jjApiProviders)
+          .where(eq(schema.jjApiProviders.id, args.providerId))
+          .limit(1);
+        const r = rows[0];
+        if (!r)
+          return { ok: false, note: "这个供应商不存在了，刷新设置页再试。", models: [] };
+        cfg = providerToExtConfig(r);
+        who = `供应商「${r.name || "未命名"}」`;
+      }
+      const label = who;
+      if (!cfg.baseUrl || (!cfg.apiKey && !cfg.keyless)) {
         const missing = extMissingFields(cfg).filter((f) => f !== "模型名");
         return {
           ok: false,
-          note: `${label}通道还没法加载模型：缺${missing.join("、")}。先填好保存，再点加载模型。`,
+          note: `${label}还没法加载模型：缺${missing.join("、")}。先填好保存，再点加载模型。`,
           models: [],
         };
       }
       let res: Response;
       try {
-        res = await extFetch(`${cfg.baseUrl}/models`, cfg.apiKey, { method: "GET" }, 30_000);
+        res = await extFetch(`${cfg.baseUrl}/models`, cfg, { method: "GET" }, 30_000);
       } catch (e) {
         return {
           ok: false,
@@ -14396,7 +14519,7 @@ const jinjieActions = {
       }
       return {
         ok: true,
-        note: `已加载 ${ids.length} 个模型：在列表里勾选几个常用的（可多选），再点保存设置——勾中的会逐个出现在外面的模型下拉里，随时点一下就能切换；点模型名那一行仍是把它填进上面的输入框当单个默认模型。`,
+        note: `${cfg.keyless ? "免Key加载（未带 Authorization）：" : ""}已加载 ${ids.length} 个模型：在列表里勾选几个常用的（可多选），再点保存设置——勾中的会逐个出现在外面的模型下拉里，随时点一下就能切换；点模型名那一行仍是把它填进上面的输入框当单个默认模型。`,
         models: ids.slice(0, 2000),
       };
     },
@@ -14691,7 +14814,7 @@ const jinjieActions = {
 
   jjListProviders: defineAction({
     description:
-      "Lists the multi-provider configs of all four external channels (name, base URL, model, checked models, order, enabled, whether a key is stored and its last 4 chars — never the key itself). Requests try enabled providers in order and fail over on 429/5xx/timeout.",
+      "Lists the multi-provider configs of all four external channels (name, base URL, model, checked models, order, enabled, whether a key is stored and its last 4 chars — never the key itself — plus keyless (requests send NO Authorization header, never skipped for missing key) and fallbackOnly (tried only after the regular failover queue fails, e.g. Kilo Gateway)). Requests try enabled providers in order and fail over on 429/5xx/timeout.",
     request: z.object({}),
     response: z.object({
       providers: z.array(
@@ -14706,6 +14829,8 @@ const jinjieActions = {
           enabled: z.boolean(),
           note: z.string(),
           hasKey: z.boolean(),
+          keyless: z.boolean(),
+          fallbackOnly: z.boolean(),
           keyTail: z.string(),
         }),
       ),
@@ -14732,6 +14857,8 @@ const jinjieActions = {
           enabled: r.enabled === 1,
           note: r.note,
           hasKey: r.apiKey.length > 0,
+          keyless: r.keyless === 1,
+          fallbackOnly: r.fallbackOnly === 1,
           keyTail: r.apiKey.slice(-4),
         })),
       };
@@ -14740,7 +14867,7 @@ const jinjieActions = {
 
   jjSaveProvider: defineAction({
     description:
-      "Creates or updates one external-model provider config (channel, name, base URL, model, checked models, enabled). Omitting apiKey or passing empty keeps the stored key. The key is stored server-side only.",
+      "Creates or updates one external-model provider config (channel, name, base URL, model, checked models, enabled, keyless, fallbackOnly). Omitting apiKey or passing empty keeps the stored key; omitting keyless/fallbackOnly keeps the stored flags. Keyless providers need no key and requests to them never send an Authorization header; fallbackOnly providers are tried only after the regular queue fails. The key is stored server-side only.",
     request: z.object({
       id: z.number().optional(),
       channel: z.enum(["chat", "image", "video", "voice"]),
@@ -14750,6 +14877,10 @@ const jinjieActions = {
       models: z.array(z.string().max(200)).max(100).optional(),
       note: z.string().max(500).optional(),
       enabled: z.boolean().default(true),
+      /* 免Key/兜底标记：省略 = 不动已存标记（启停/填Key等
+         操作不冲掉）；给了才改。新建省略按 false。 */
+      keyless: z.boolean().optional(),
+      fallbackOnly: z.boolean().optional(),
       apiKey: z.string().max(500).optional(),
     }),
     response: z.object({ ok: z.literal(true), id: z.number() }),
@@ -14775,12 +14906,24 @@ const jinjieActions = {
           .where(eq(schema.jjApiProviders.id, args.id))
           .limit(1);
         if (!rows[0]) throw new Error("供应商不存在");
+        const effectiveKeyless =
+          args.keyless ?? (rows[0].keyless === 1);
         await db
           .update(schema.jjApiProviders)
           .set({
             ...values,
             ...(noteValue !== undefined ? { note: noteValue } : {}),
-            ...(args.apiKey?.trim() ? { apiKey: args.apiKey.trim() } : {}),
+            ...(args.keyless !== undefined
+              ? { keyless: args.keyless ? 1 : 0 }
+              : {}),
+            ...(args.fallbackOnly !== undefined
+              ? { fallbackOnly: args.fallbackOnly ? 1 : 0 }
+              : {}),
+            /* 免Key供应商绝不存入 Key：勾了免Key时传入的
+               apiKey 直接忽略（已存的也不动、请求永不带）。 */
+            ...(args.apiKey?.trim() && !effectiveKeyless
+              ? { apiKey: args.apiKey.trim() }
+              : {}),
           })
           .where(eq(schema.jjApiProviders.id, args.id));
         ctx.invalidateQueries();
@@ -14797,7 +14940,9 @@ const jinjieActions = {
         .values({
           ...values,
           note: noteValue ?? "",
-          apiKey: (args.apiKey ?? "").trim(),
+          keyless: args.keyless ? 1 : 0,
+          fallbackOnly: args.fallbackOnly ? 1 : 0,
+          apiKey: args.keyless ? "" : (args.apiKey ?? "").trim(),
           sortOrder,
           createdAt: new Date(),
         })

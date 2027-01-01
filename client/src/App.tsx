@@ -6807,7 +6807,7 @@ function PreflightPanel({
   });
   const freePlan = useMemo(() => {
     const imgs = (providersQ.data?.providers ?? []).filter(
-      (p) => p.channel === "image" && p.enabled && p.hasKey,
+      (p) => p.channel === "image" && p.enabled && (p.hasKey || p.keyless) && !p.fallbackOnly,
     );
     const isFree = (p: (typeof imgs)[number]) =>
       /免费|free/i.test(`${p.name} ${p.note.replace(/【额度耗尽[^】]*】/g, "")}`) ||
@@ -15187,6 +15187,8 @@ function ProvidersSection() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
+  const [keylessDraft, setKeylessDraft] = useState(false);
+  const [fallbackDraft, setFallbackDraft] = useState(false);
   const [testNotes, setTestNotes] = useState<Record<number, string>>({});
   const [testingId, setTestingId] = useState<number | null>(null);
   const [draft, setDraft] = useState<{
@@ -15196,6 +15198,8 @@ function ProvidersSection() {
     model: string;
     apiKey: string;
     enabled: boolean;
+    keyless: boolean;
+    fallbackOnly: boolean;
   } | null>(null);
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["jj-providers"] });
@@ -15233,6 +15237,8 @@ function ProvidersSection() {
         model: p.model,
         models: p.models,
         enabled: !p.enabled,
+        keyless: p.keyless,
+        fallbackOnly: p.fallbackOnly,
       }),
     onSuccess: invalidate,
   });
@@ -15279,7 +15285,7 @@ function ProvidersSection() {
         每条通道可存多个供应商，按下面的顺序请求；某个返回
         429/5xx 或超时，自动切下一个。上面的单通道表单是首选配置的历史入口，这里的顺序为准。预置供应商（如
         AMD 两家）Key
-        留空待你粘贴：点该行的「填 Key」填好保存即自动参与故障转移，没填时自动跳过、不挡后面的供应商；每行都有自己的「测试连接」。
+        留空待你粘贴：点该行的「填 Key」填好保存即自动参与故障转移，没填时自动跳过、不挡后面的供应商；每行都有自己的「测试连接」。免Key供应商（如 Kilo Gateway）不用填 Key、请求不带 Authorization，排在通道最后只作兜底：常规供应商全部失败后才试它。
       </p>
       {note ? <p className="mt-2 text-sm text-[var(--text)]">{note}</p> : null}
       <div className="mt-3 flex flex-col gap-3">
@@ -15304,9 +15310,23 @@ function ProvidersSection() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs text-[var(--dim)]">{i + 1}.</span>
                         <span className="font-medium">{p.name || "未命名"}</span>
+                        {p.keyless ? (
+                          <span className="rounded border border-amber-400/60 bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                            免Key
+                          </span>
+                        ) : null}
+                        {p.fallbackOnly ? (
+                          <span className="rounded border border-amber-400/60 bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                            兜底专用
+                          </span>
+                        ) : null}
                         <span className="order-last w-full min-w-0 truncate text-xs text-[var(--dim)] sm:order-none sm:w-auto sm:flex-1">
                           {p.model || "未填模型"} · {p.baseUrl}
-                          {p.hasKey ? ` · Key …${p.keyTail}` : " · 没填 Key（填好后自动参与）"}
+                          {p.keyless
+                            ? " · 免Key（不带 Authorization）"
+                            : p.hasKey
+                              ? ` · Key …${p.keyTail}`
+                              : " · 没填 Key（填好后自动参与）"}
                         </span>
                         <button
                           type="button"
@@ -15338,7 +15358,7 @@ function ProvidersSection() {
                         </button>
                         <button
                           type="button"
-                          aria-label={`${p.hasKey ? "更换" : "填写"}供应商 ${p.name} 的 API Key`}
+                          aria-label={p.keyless ? `编辑免Key供应商 ${p.name}` : `${p.hasKey ? "更换" : "填写"}供应商 ${p.name} 的 API Key`}
                           onClick={() => {
                             if (editingId === p.id) {
                               setEditingId(null);
@@ -15346,11 +15366,13 @@ function ProvidersSection() {
                               setEditingId(p.id);
                               setKeyDraft("");
                               setModelDraft(p.model);
+                              setKeylessDraft(p.keyless);
+                              setFallbackDraft(p.fallbackOnly);
                             }
                           }}
                           className="rounded border border-[var(--border)] px-2 py-0.5 text-xs"
                         >
-                          {p.hasKey ? "换 Key" : "填 Key"}
+                          {p.keyless ? "编辑" : p.hasKey ? "换 Key" : "填 Key"}
                         </button>
                         <button
                           type="button"
@@ -15370,6 +15392,14 @@ function ProvidersSection() {
                           删除
                         </button>
                       </div>
+                      {p.keyless ? (
+                        <p className="mt-2 rounded border border-amber-400/60 bg-amber-400/15 px-2.5 py-2 text-xs font-semibold leading-5 text-amber-100">
+                          ⚠ 免Key免费模型可能记录提示词，私密资料勿走此通道。
+                          {p.fallbackOnly
+                            ? "兜底专用：常规供应商全部失败后才试它，绝不提前。"
+                            : ""}
+                        </p>
+                      ) : null}
                       {p.models.length > 1 ? (
                         <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
                           模型清单（故障转移按此顺序试）：{p.models.join("、")}
@@ -15399,6 +15429,8 @@ function ProvidersSection() {
                                 model: modelDraft.trim() || p.model,
                                 models: p.models,
                                 enabled: p.enabled,
+                                keyless: keylessDraft,
+                                fallbackOnly: fallbackDraft,
                                 apiKey: keyDraft.trim() || undefined,
                               },
                               { onSuccess: () => setEditingId(null) },
@@ -15409,15 +15441,41 @@ function ProvidersSection() {
                             aria-label={`供应商 ${p.name} 的 API Key`}
                             {...FIELDS.jjSaveProvider.apiKey}
                             type="password"
+                            disabled={keylessDraft}
                             value={keyDraft}
                             onChange={(e) => setKeyDraft(e.target.value)}
                             placeholder={
-                              p.hasKey
-                                ? "粘贴新 Key 更换（留空保持已存 Key）"
-                                : "粘贴这家供应商的 API Key（只存服务端）"
+                              keylessDraft
+                                ? "免Key供应商不用填 Key（留空保存，请求不带 Authorization）"
+                                : p.hasKey
+                                  ? "粘贴新 Key 更换（留空保持已存 Key）"
+                                  : "粘贴这家供应商的 API Key（只存服务端）"
                             }
                             className={inputCls}
                           />
+                          <label className="flex items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              aria-label={`供应商 ${p.name} 是免Key供应商`}
+                              checked={keylessDraft}
+                              onChange={(e) => setKeylessDraft(e.target.checked)}
+                            />
+                            免Key供应商（不填 Key，请求不带 Authorization）
+                          </label>
+                          <label className="flex items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              aria-label={`供应商 ${p.name} 兜底专用`}
+                              checked={fallbackDraft}
+                              onChange={(e) => setFallbackDraft(e.target.checked)}
+                            />
+                            兜底专用（常规队列全部失败后才试，防泄露）
+                          </label>
+                          {keylessDraft ? (
+                            <p className="rounded border border-amber-400/60 bg-amber-400/15 px-2.5 py-2 text-xs font-semibold leading-5 text-amber-100">
+                              ⚠ 免Key免费模型可能记录提示词，私密资料勿走此通道。
+                            </p>
+                          ) : null}
                           {p.models.length > 1 ? (
                             <label className="text-xs text-[var(--dim)]">
                               默认模型（先试这个，失败再按清单顺序换）
@@ -15539,6 +15597,8 @@ function ProvidersSection() {
                     model: t.model,
                     apiKey: "",
                     enabled: !t.unverified,
+                    keyless: false,
+                    fallbackOnly: false,
                   })
                 }
                 className="rounded border border-[var(--border)] px-2 py-0.5 text-xs"
@@ -15562,6 +15622,8 @@ function ProvidersSection() {
               model: draft.model,
               models: draft.model.trim() ? [draft.model.trim()] : [],
               enabled: draft.enabled,
+              keyless: draft.keyless,
+              fallbackOnly: draft.fallbackOnly,
               apiKey: draft.apiKey || undefined,
             });
           }}
@@ -15612,9 +15674,10 @@ function ProvidersSection() {
             aria-label="供应商 API Key"
             {...FIELDS.jjSaveProvider.apiKey}
             type="password"
+            disabled={draft.keyless}
             value={draft.apiKey}
             onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-            placeholder="API Key（只存服务端）"
+            placeholder={draft.keyless ? "免Key供应商不用填 Key（留空保存）" : "API Key（只存服务端）"}
             className={inputCls}
           />
           <label className="flex items-center gap-2 text-sm">
@@ -15626,6 +15689,31 @@ function ProvidersSection() {
             />
             保存后启用（参与故障转移）
           </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              aria-label="该供应商是免Key供应商"
+              checked={draft.keyless}
+              onChange={(e) => setDraft({ ...draft, keyless: e.target.checked })}
+            />
+            免Key供应商（不填 Key，请求不带 Authorization）
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              aria-label="该供应商兜底专用"
+              checked={draft.fallbackOnly}
+              onChange={(e) =>
+                setDraft({ ...draft, fallbackOnly: e.target.checked })
+              }
+            />
+            兜底专用（常规队列全部失败后才试，防泄露）
+          </label>
+          {draft.keyless ? (
+            <p className="rounded border border-amber-400/60 bg-amber-400/15 px-2.5 py-2 text-xs font-semibold leading-5 text-amber-100">
+              ⚠ 免Key免费模型可能记录提示词，私密资料勿走此通道。
+            </p>
+          ) : null}
           <div className="flex gap-2">
             <button
               type="submit"
@@ -15657,6 +15745,8 @@ function ProvidersSection() {
               model: "",
               apiKey: "",
               enabled: true,
+              keyless: false,
+              fallbackOnly: false,
             })
           }
           className="mt-4 rounded border border-[var(--border)] px-4 py-1.5 text-sm"
