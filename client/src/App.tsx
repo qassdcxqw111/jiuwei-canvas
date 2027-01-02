@@ -52,8 +52,8 @@ const HelpPanel = lazy(async () => ({
 const BatchProgressBar = lazy(async () => ({
   default: (await import("./canvasPlus")).BatchProgressBar,
 }));
-/* 懒人模式工坊按需加载：首页只放轻量入口（jjLazyHome 一次请求），
-   点开才拉工坊代码，不拖首屏。 */
+/* 懒人模式工坊按需加载：首页只放轻量入口（不显示项目/托管计数，
+   2027-01-02 使用者要求），点开才拉工坊代码，不拖首屏。 */
 const LazyWorkshop = lazy(async () => ({
   default: (await import("./lazyWorkshop")).LazyWorkshop,
 }));
@@ -15767,14 +15767,6 @@ function PortalHome({
 }: {
   onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit" | "vbreak") => void;
 }) {
-  /* 懒人入口轻量汇总：只发一次 jjLazyHome（计数+最近项目名），
-     不拉技能正文、不初始化 3D、不轮询。 */
-  const lazyHome = useQuery({
-    queryKey: ["jj-lazy-home"],
-    queryFn: () => api.jjLazyHome({}),
-    staleTime: 60_000,
-  });
-
   const cards = [
     {
       view: "canvas" as const,
@@ -15849,15 +15841,6 @@ function PortalHome({
           <span className="mt-1 block text-sm leading-6 text-[var(--dim)]">
             AI 会主动问你：点进去选「AI 主动提问引导」，一步步问你定世界观、主角、档位；
             不想被问就一句话开剧。量产档直达，精品档走世界观→小说→预演门。只留出图审核和发布确认两个关，优先免费通道。
-          </span>
-          <span className="mt-2 block text-xs text-[var(--dim)]">
-            {lazyHome.data
-              ? `项目 ${lazyHome.data.projectCount} 个 · 托管 ${lazyHome.data.runCount} 条 · 待你审核 ${lazyHome.data.waitingReviewCount} 条${
-                  lazyHome.data.recentProjects[0]
-                    ? ` · 最近项目《${lazyHome.data.recentProjects[0].name}》`
-                    : ""
-                }`
-              : "点开开始一句话开剧"}
           </span>
         </button>
         <button

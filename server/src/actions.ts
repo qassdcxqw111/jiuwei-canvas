@@ -8263,7 +8263,7 @@ const lazyActions = {
       if (args.runId) {
         thinkRun = await markLazyThink(
           ctx, db, await getLazyRun(db, args.runId), "running",
-          "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在「我的托管」里看。",
+          "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在历史托管里看。",
         );
       }
       const markFailed = async (e: unknown) => {
@@ -8455,7 +8455,7 @@ const lazyActions = {
       const db = ctx.db<typeof schema>();
       const run = await getLazyRun(db, args.runId);
       const fallback: Record<LazyThinkState, string> = {
-        running: "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在「我的托管」里看。",
+        running: "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在历史托管里看。",
         done: "大纲/决策已生成并保存，可手动改高级设置，改完点一键托管。",
         failed: `大纲思考失败：${args.error || "未知错误"}。想法已保存，点「重新思考大纲」重试。`,
         waiting_paid: "大纲已生成并保存。成本含付费/未知价通道，勾选确认后点一键托管，未确认不会调用。",
@@ -8851,7 +8851,7 @@ const lazyActions = {
       /* 重复提交防护：已在跑/已完成/等发布确认时不重跑文本、
          不重复派后台任务（dedupeKey 带时间戳挡不住重复派）。 */
       if (run.status === "running") {
-        return { ok: true, status: run.status, stage: run.stage, message: "托管已在运行中，不重复启动；进度在下方详情实时更新。" };
+        return { ok: true, status: run.status, stage: run.stage, message: "托管已在运行中，不重复启动；进度在这个托管页面实时更新。" };
       }
       if (run.status === "completed" || run.status === "waiting_publish_review") {
         return { ok: true, status: run.status, stage: run.stage, message: run.message };
@@ -11118,7 +11118,7 @@ const lazyActions = {
       const db = ctx.db<typeof schema>();
       let run = await getLazyRun(db, args.runId);
       if (run.status === "running") {
-        return { ok: true, message: "托管已在运行中，不重复放行/派任务；进度在下方详情实时更新。" };
+        return { ok: true, message: "托管已在运行中，不重复放行/派任务；进度在这个托管页面实时更新。" };
       }
       if (args.overrideCompliance) {
         const state = parseJsonObject(run.stateJson);

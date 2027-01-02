@@ -638,9 +638,14 @@ export function LazyWorkshop({
       }
     } catch { /* 本地存储不可用时靠草稿 run 落库 */ }
   }, [storyDraft]);
-  /* 当前想法对应的草稿 run（提交即建）：思考/托管都复用同一条，
-     不重复建；刷新后从 runs 列表恢复。 */
+  /* 当前这次开工的草稿 run（2027-01-02 使用者要求：每次一键开工
+     都是一个新的托管页面，旧的进历史列表回看、不覆盖）。
+     只思考/访谈/付费确认停下时草稿待续，紧接着点「一键托管」
+     续的是同一次开工；一旦真正启动过（成功或失败），下一次
+     一键必建新托管。draftStoryRef 记草稿对应的想法原文，
+     改了想法再点一键也另建新的。 */
   const [draftRunId, setDraftRunId] = useState<number | null>(null);
+  const draftStoryRef = useRef("");
   const [thinkStep, setThinkStep] = useState(-1);
   const [decision, setDecision] = useState<DecisionValue | null>(formDraft?.decision ?? null);
   /* AI 原始决策快照：「恢复AI决策值」用，不随编辑变化。 */
@@ -675,6 +680,14 @@ export function LazyWorkshop({
   }, [storyDraft, adv, manualFields, decision]);
   const [takeoverProjectId, setTakeoverProjectId] = useState<number | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+  /* 页面：home=新建一键+历史列表，run=某个托管的独立页面。
+     每次一键开工打开新托管自己的页面；旧托管从历史列表点开。 */
+  const [page, setPage] = useState<"home" | "run">("home");
+  const openRunPage = useCallback((runId: number) => {
+    setSelectedRunId(runId);
+    setPage("run");
+    requestAnimationFrame(() => window.scrollTo({ top: 0 }));
+  }, []);
   const [autoOptimize, setAutoOptimize] = useState(true);
   const [showOptimizer, setShowOptimizer] = useState(false);
   const [interviewOpen, setInterviewOpen] = useState(false);
@@ -813,7 +826,8 @@ export function LazyWorkshop({
   const detail = useQuery({
     queryKey: ["jj-lazy-run", selectedRunId],
     queryFn: () => api.jjLazyGetRun({ runId: selectedRunId ?? 0 }),
-    enabled: selectedRunId != null,
+    /* 只在打开某个托管的独立页面时拉详情，新建/历史页不拉。 */
+    enabled: page === "run" && selectedRunId != null,
     /* 闪退修复：原 3 秒全量轮询（整项目节点+边）+ 整页重渲染，
        安卓 WebView 渲染进程被系统回收后反复重载。改 8 秒、
        页面不可见时不轮询；进度条晚几秒刷新，换页面不崩。 */
@@ -824,13 +838,11 @@ export function LazyWorkshop({
         ? 8000
         : false,
   });
-  useEffect(() => {
-    if (selectedRunId == null && runs.data?.runs[0]) {
-      setSelectedRunId(runs.data.runs[0].id);
-    }
-  }, [runs.data, selectedRunId]);
-  /* 刷新恢复：最近一条带思考状态的草稿 run 就是上次提交的想法，
-     恢复 draftRunId（托管复用不重复建）并回填输入框。只恢复一次。 */
+  /* 不自动打开旧托管：进来先是新建一键页面，旧托管在历史列表里
+     点开（2027-01-02）。也省掉首屏拉整条托管详情的重请求。 */
+  /* 刷新恢复：最近一条带思考状态的草稿 run 就是上次未启动的开工，
+     恢复为待续草稿并回填输入框，点「一键托管」续同一次开工；
+     启动过的不恢复，下一次一键必建新托管。只恢复一次。 */
   const restoredDraftRef = useRef(false);
   useEffect(() => {
     if (restoredDraftRef.current || !runs.data) return;
@@ -840,7 +852,7 @@ export function LazyWorkshop({
     );
     if (draft) {
       setDraftRunId(draft.id);
-      setSelectedRunId(draft.id);
+      draftStoryRef.current = draft.story;
       setStoryDraft((prev) => prev || draft.story);
     }
   }, [runs.data]);
@@ -878,15 +890,16 @@ export function LazyWorkshop({
     return true;
   };
 
-  /* 想法提交即落库（2027-01-01 修复静默消失）：先建/复用草稿
-     run 保存想法原文+高级设置，再思考/估价/托管；任何一步失败
-     或刷新，想法与状态都在「我的托管」里，可重试不重复建。 */
-  const resolveDraftId = (idea: string): number | null => {
-    if (draftRunId == null) return null;
-    const existing = runs.data?.runs.find((r) => r.id === draftRunId);
-    /* 同一想法复用草稿；换了新想法另建，旧草稿/大纲不被冲掉。 */
-    return existing && existing.story === idea ? draftRunId : null;
-  };
+  /* 想法提交即落库（2027-01-01 修复静默消失）：先建草稿 run 保存
+     想法原文+高级设置，再思考/估价/托管；任何一步失败或刷新，
+     想法与状态都在历史托管里。
+     2027-01-02：每次一键开工新建独立托管。forceNew（表单点
+     「一句话生成/只思考」/访谈完成）一律另建，绝不覆盖旧托管；
+     只有同一次开工待续时（只思考/访谈/付费确认后紧接着点
+     「一键托管」，且想法没改）才续那条未启动的草稿。启动过
+     的草稿会被清掉，下一次一键必是新托管。 */
+  const resolveDraftId = (idea: string): number | null =>
+    draftRunId != null && draftStoryRef.current === idea ? draftRunId : null;
   const saveToRun = async (
     runId: number, advIn: AdvValue, decisionIn: DecisionValue | null, story: string,
   ) => {
@@ -929,9 +942,9 @@ export function LazyWorkshop({
   };
   const ensureDraft = async (
     idea: string, advIn: AdvValue, decisionIn: DecisionValue | null,
-    opts?: { runId?: number; thinkState?: "running" | "done" | "waiting_paid"; message?: string },
+    opts?: { runId?: number; forceNew?: boolean; thinkState?: "running" | "done" | "waiting_paid"; message?: string },
   ): Promise<number> => {
-    const reuseId = opts?.runId ?? resolveDraftId(idea);
+    const reuseId = opts?.runId ?? (opts?.forceNew ? null : resolveDraftId(idea));
     if (reuseId != null) {
       await saveToRun(reuseId, advIn, decisionIn, idea);
       if (opts?.thinkState) {
@@ -940,19 +953,32 @@ export function LazyWorkshop({
         });
       }
       setDraftRunId(reuseId);
-      setSelectedRunId(reuseId);
+      draftStoryRef.current = idea;
       invalidate();
       return reuseId;
     }
     const created = await api.jjLazyCreateRun({
       ...buildConfig(advIn, decisionIn, idea),
-      initialMessage: opts?.message ?? "想法已保存，正在处理…刷新页面也不会丢，回来在「我的托管」里看。",
+      initialMessage: opts?.message ?? "想法已保存，正在处理…刷新页面也不会丢，回来在历史托管里看。",
       ...(opts?.thinkState ? { thinkState: opts.thinkState } : {}),
     });
     setDraftRunId(created.runId);
-    setSelectedRunId(created.runId);
+    draftStoryRef.current = idea;
     invalidate();
     return created.runId;
+  };
+  /* 一次开工真正启动后收尾：清待续草稿+接管选择+付费确认，
+     下一次一键必建新托管、新项目；并打开这个托管自己的页面。 */
+  const finishStart = (runId: number, ok: boolean) => {
+    setDraftRunId(null);
+    draftStoryRef.current = "";
+    setTakeoverProjectId(null);
+    setPaidConfirmed(false);
+    if (ok) {
+      setStoryDraft("");
+      setDecision(null);
+    }
+    openRunPage(runId);
   };
 
   /* 访谈完成：答案落决策卡+托管草稿+精品层记录，再按档位引导
@@ -975,9 +1001,10 @@ export function LazyWorkshop({
     setStoryDraft(story);
     void runAction("访谈决策落库", async () => {
       const runId = await ensureDraft(story, nextAdv, decision, {
+        forceNew: true,
         thinkState: "done",
         message: tier === "premium"
-          ? "访谈决策已保存。下一步在下方托管详情「精品流水线」生成世界观卡并冻结，我会一步步问你确认。"
+          ? "访谈决策已保存。下一步在这个托管页面的「精品流水线」生成世界观卡并冻结，我会一步步问你确认。"
           : "访谈决策已保存。点「一键托管」按已定决策开工。",
       });
       const detailOut = await api.jjLazyGetRun({ runId });
@@ -987,8 +1014,9 @@ export function LazyWorkshop({
         dataJson: JSON.stringify({ answers, tier }),
       });
       await api.jjCineSetTier({ projectId, runId, tier, episode: 0 });
+      if (tier === "premium") openRunPage(runId);
       return tier === "premium"
-        ? "访谈答完了，决策已落卡。往下看托管详情「精品流水线」：先生成世界观卡，我问你冻结不冻结，再分章小说。"
+        ? "访谈答完了，决策已落卡，已打开这个新托管的页面。在「精品流水线」先生成世界观卡，我问你冻结不冻结，再分章小说。"
         : "访谈答完了，决策已落卡。点「一键托管」开工，后续生成按你定的走。";
     });
   };
@@ -1008,7 +1036,7 @@ export function LazyWorkshop({
           message: "想法已保存。成本预估含付费或未知价通道：勾选「我确认付费/未知价通道」再点一键托管，未确认不会调用。",
           error: "",
         });
-        return "想法已保存到「我的托管」。成本预估含付费或未知价通道：请先勾选「我确认付费/未知价通道」再开始，未确认不会调用。";
+        return "想法已保存为一个新托管（在历史托管里）。成本预估含付费或未知价通道：请先勾选「我确认付费/未知价通道」再点一键托管续这次开工，未确认不会调用。";
       }
       const started = await api.jjLazyStartRun({
         runId,
@@ -1016,12 +1044,8 @@ export function LazyWorkshop({
         overrideCompliance: false,
         forceText: false,
       });
-      if (started.ok) {
-        setDraftRunId(null);
-        setStoryDraft("");
-        setDecision(null);
-      }
-      return started.message;
+      finishStart(runId, started.ok);
+      return `${started.message} 已打开这个托管的页面；旧托管都在历史列表里，不会被覆盖。`;
     });
   };
 
@@ -1059,8 +1083,11 @@ export function LazyWorkshop({
         /* 第一步先落库：想法原文+高级设置进草稿 run，状态=思考中。 */
         runId = await ensureDraft(idea0, advIn, null, {
           runId: opts?.runId,
+          /* 表单点一句话生成/只思考每次都新建托管；只有历史页
+             「重新思考大纲」带 runId 时才续那条旧托管。 */
+          forceNew: opts?.runId == null,
           thinkState: "running",
-          message: "想法已保存，AI 正在思考大纲…刷新页面也不会丢，回来在「我的托管」里看。",
+          message: "想法已保存为一个新托管，AI 正在思考大纲…刷新页面也不会丢，回来在历史托管里看。",
         });
         let idea = idea0;
         let optimizeInfo: { original: string; optimized: string; changes: string[] } | null = null;
@@ -1085,7 +1112,7 @@ export function LazyWorkshop({
             await new Promise((res) => window.setTimeout(res, 1500));
           }
         }
-        if (!r) throw new Error("AI 思考超时，想法已保存到「我的托管」，稍后点重新思考即可。");
+        if (!r) throw new Error("AI 思考超时，想法已保存到历史托管，稍后点重新思考即可。");
         const d = r.decision;
         const aiDecision: DecisionValue = {
           ...d,
@@ -1135,11 +1162,11 @@ export function LazyWorkshop({
         if (!autoStart) {
           await api.jjLazySetThinkState({
             runId, state: "done",
-            message: `大纲/决策已生成并保存：《${finalAdv.title}》。可手动改高级设置，改完点一键托管（用这条已保存的想法，不重复建）。`,
+            message: `大纲/决策已生成并保存：《${finalAdv.title}》。可手动改高级设置，改完点一键托管续这次开工。`,
             error: "",
           });
           setAdvancedOpen(true);
-          return `AI 已思考完，大纲已保存到「我的托管」。决策卡和高级设置都可手动改，改完点「一键托管」。${kept}${r.sourceNote}`;
+          return `AI 已思考完，大纲已保存为一个新托管（历史托管里可回看）。决策卡和高级设置都可手动改，改完点「一键托管」续这次开工。${kept}${r.sourceNote}`;
         }
         const finalConfig = buildConfig(finalAdv, finalDecision, idea0);
         const est = await api.jjLazyEstimate(finalConfig);
@@ -1149,7 +1176,7 @@ export function LazyWorkshop({
             message: "大纲已生成并保存。成本预估含付费/未知价通道，勾选确认后点一键托管，未确认不会调用。",
             error: "",
           });
-          return `AI 已思考完，大纲已保存到「我的托管」。成本预估含付费/未知价通道，先勾选确认再点「一键托管」，未确认不会调用。${kept}${r.sourceNote}`;
+          return `AI 已思考完，大纲已保存为一个新托管。成本预估含付费/未知价通道，先勾选确认再点「一键托管」续这次开工，未确认不会调用。${kept}${r.sourceNote}`;
         }
         const started = await api.jjLazyStartRun({
           runId,
@@ -1157,23 +1184,19 @@ export function LazyWorkshop({
           overrideCompliance: false,
           forceText: false,
         });
-        if (started.ok) {
-          setDraftRunId(null);
-          setStoryDraft("");
-          setDecision(null);
-        }
-        return `AI 已决策《${finalConfig.title}》并自动开始托管。${kept}${started.message}`;
+        finishStart(runId, started.ok);
+        return `AI 已决策《${finalConfig.title}》并自动开始托管，已打开这个新托管的页面；旧托管在历史列表里，不会被覆盖。${kept}${started.message}`;
       } catch (e) {
         setThinkStep(-1);
         const msg = errText(e);
         if (runId != null) {
           await api.jjLazySetThinkState({
             runId, state: "failed",
-            message: `大纲思考失败：${msg}。想法已保存到「我的托管」，点「重新思考大纲」重试。`,
+            message: `大纲思考失败：${msg}。想法已保存到历史托管，点「重新思考大纲」重试。`,
             error: msg,
           }).catch(() => undefined);
           invalidate();
-          throw new Error(`想法已保存到「我的托管」，但大纲思考失败：${msg}。在下方托管详情点「重新思考大纲」重试，想法不会丢。`);
+          throw new Error(`想法已保存到历史托管，但大纲思考失败：${msg}。在历史列表打开这个托管，点「重新思考大纲」重试，想法不会丢。`);
         }
         throw new Error(`想法保存失败：${msg}。输入框里的想法还在，检查网络后重试。`);
       } finally {
@@ -1187,6 +1210,7 @@ export function LazyWorkshop({
     setStoryDraft(run.story);
     setAdv(runAdv);
     setSelectedRunId(run.id);
+    setPage("home");
     thinkAndGenerate(false, {
       runId: run.id,
       idea: run.story,
@@ -1230,7 +1254,7 @@ export function LazyWorkshop({
           </button>
           <h1 className="text-2xl font-black sm:text-3xl">懒人模式 · 一键漫剧</h1>
           <span className="text-sm text-[var(--dim)]">
-            一句话开剧，只审图和确认发布，其余托管
+            一句话开剧，只审图和确认发布，其余托管；每次一键都是一个新托管页面，旧的在历史里回看
           </span>
         </div>
         {onOpenVideoBreakdown ? (
@@ -1255,6 +1279,26 @@ export function LazyWorkshop({
           </p>
         ) : null}
 
+        {page === "run" ? (
+          <nav aria-label="托管页面导航" className="mt-4 flex flex-wrap gap-2">
+            <button type="button" aria-label="新建一键托管" className={`${btn} border-[var(--accent)] font-bold`}
+              onClick={() => { setPage("home"); requestAnimationFrame(() => window.scrollTo({ top: 0 })); }}>
+              ＋ 新建一键托管
+            </button>
+            <button type="button" aria-label="查看历史托管列表" className={btn}
+              onClick={() => {
+                setPage("home");
+                requestAnimationFrame(() =>
+                  document.getElementById("lazy-history")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+                );
+              }}>
+              历史托管
+            </button>
+            <span className="self-center text-sm text-[var(--dim)]">这是这个托管自己的页面，进度和审核都在这里；新建不会覆盖它。</span>
+          </nav>
+        ) : null}
+        {page === "home" ? (
+          <>
         <section aria-label="一句话开剧" className={`${cardCls} mt-5`}>
           <h2 className="text-lg font-bold">1. 只说一个想法，AI 自己思考生成</h2>
           <p className="mt-1 text-sm text-[var(--dim)]">
@@ -1623,12 +1667,15 @@ export function LazyWorkshop({
           </div>
         </section>
 
-        <section aria-label="我的托管" className={`${cardCls} mt-5`}>
-          <h2 className="text-lg font-bold">2. 我的托管</h2>
+        <section id="lazy-history" aria-label="历史托管" className={`${cardCls} mt-5 scroll-mt-4`}>
+          <h2 className="text-lg font-bold">2. 历史托管</h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            每次一键开工都是一个新的托管页面，旧托管不会被覆盖，全留在这里。点任意一条打开它自己的页面回看进度、审图和继续托管。
+          </p>
           {runs.isLoading ? <p className="mt-2 text-sm text-[var(--dim)]">加载中…</p> : null}
           {runs.data && runs.data.runs.length === 0 ? (
             <p className="mt-2 text-sm text-[var(--dim)]">
-              还没有托管记录。上面写一句话点「一键托管」，或接管已有画布项目查看进度。
+              还没有托管记录。上面写一句话点「一键托管」，开工后会出现在这里。
             </p>
           ) : null}
           <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1636,9 +1683,8 @@ export function LazyWorkshop({
               <button
                 key={r.id}
                 type="button"
-                aria-label={`查看托管${r.title || r.projectName}`}
-                aria-pressed={selectedRunId === r.id}
-                onClick={() => setSelectedRunId(r.id)}
+                aria-label={`打开历史托管页面：${r.title || r.projectName}`}
+                onClick={() => openRunPage(r.id)}
                 className={`rounded-[var(--radius)] border px-3 py-2 text-left ${selectedRunId === r.id ? "border-[var(--accent)]" : "border-[var(--border)]"}`}
               >
                 <span className="block font-semibold">{r.title || r.projectName}</span>
@@ -1646,6 +1692,12 @@ export function LazyWorkshop({
                   第 {r.currentEpisode}/{r.totalEpisodes} 集 · {STATUS_LABEL[r.status] ?? r.status} ·{" "}
                   {STAGE_LABEL[r.stage] ?? r.stage} · {r.progress}%
                   {thinkStateOf(r) ? ` · ${THINK_LABEL[thinkStateOf(r)]}` : ""}
+                  {(() => {
+                    const d = new Date(r.createdAt);
+                    return Number.isNaN(d.getTime())
+                      ? ""
+                      : ` · ${d.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 开工`;
+                  })()}
                 </span>
                 {r.story ? (
                   <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">想法：{r.story}</span>
@@ -1655,7 +1707,14 @@ export function LazyWorkshop({
           </div>
         </section>
 
-        {detail.data ? (
+        <SingleTools
+          projectId={runs.data?.runs.find((r) => r.id === selectedRunId)?.projectId ?? null}
+          projects={projects.data?.projects ?? []}
+          setNotice={setNotice}
+          onOpenCanvas={onOpenCanvas}
+        />
+          </>
+        ) : detail.data ? (
           <RunDetail
             run={detail.data.run}
             nodes={detail.data.nodes}
@@ -1667,16 +1726,13 @@ export function LazyWorkshop({
             skills={skills.data?.skills ?? []}
             onRetryThink={retryThink}
           />
-        ) : selectedRunId != null ? (
-          <p className="mt-5 text-sm text-[var(--dim)]">托管详情加载中…</p>
-        ) : null}
-
-        <SingleTools
-          projectId={detail.data?.run.projectId ?? null}
-          projects={projects.data?.projects ?? []}
-          setNotice={setNotice}
-          onOpenCanvas={onOpenCanvas}
-        />
+        ) : detail.isError ? (
+          <p role="alert" className="mt-5 text-sm text-red-300">
+            这个托管页面加载失败：{errText(detail.error)}。点上面「历史托管」换一条，或稍后重试。
+          </p>
+        ) : (
+          <p className="mt-5 text-sm text-[var(--dim)]">托管页面加载中…</p>
+        )}
       </div>
     </div>
   );
