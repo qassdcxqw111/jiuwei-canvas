@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2027-01-02 Parallel 免Key搜索兜底
+
+搜索通道加 Parallel 免Key兜底，Keenable 仍排第一：
+
+- Keenable 正常返回（含合法空结果）不切；Keenable 失败/限速（429/5xx/超时）时自动切 Parallel MCP 免Key匿名档（主端点 mcp.parallel.ai、备端点 search.parallel.ai，web_search/web_fetch）。永不带 Authorization、不存 Key、不用填 Key，只查公开资料。
+- 搜索节点（搜索/抓正文两模式）、对话查资料、学习中心、选题池等所有走搜索通道的地方自动受益；走了兜底结果里明示「Keenable 失败，已切 Parallel 免Key兜底」，返回值另带 source/fallbackUsed 标记。两边都失败时报错同时写明两边原因，不假装成功、不绕限速。
+- 「测试连接」改为 Keenable 与 Parallel 兜底各真测一次、分别报告通/不通与档位；搜索设置页加只读兜底说明。无新表无迁移，存量供应商/Key/顺序与项目数据不动。
+
 ## 2027-01-02 分工模式套现有免费通道
 
 学「主 Agent 喊外部模型打下手」的分工模式，套在现有免费通道上：主流程不换主脑、只做决策汇总，把四类子任务派给已配置的免费对话通道执行，不新增通道、不用再填 Key。

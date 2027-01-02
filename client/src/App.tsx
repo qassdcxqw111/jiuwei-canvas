@@ -149,7 +149,7 @@ const MODEL_LABEL: Record<Kind, string> = {
   video: "Muse Video",
   audio: "参考素材（不生成）",
   stage3d: "导演台（不生成）",
-  search: "Keenable 搜索通道",
+  search: "搜索通道（Keenable + Parallel 兜底）",
 };
 
 /* 使用说明：「使用说明」按键（项目列表页与新建项目页在右上角按键组
@@ -207,7 +207,7 @@ const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
   },
   {
     heading: "怎么联网搜索（搜索通道）",
-    body: "九尾有第五条「搜索」通道，真调用 Keenable 联网搜索。画布左上角点「+ 搜索」新建搜索节点：提示词框写查询词、点 ↑，标题/链接/摘要/发布时间就落进节点正文，连到文本或脚本节点即可作参考；节点里切到「抓正文」、填网址（一行一个）点 ↑，抓回整页 Markdown 正文。Key 在首页「外部模型」的「搜索（Keenable）」里粘贴保存（只存服务端、只回显末 4 位）；没填 Key 时走免 Key 限速档，照样能搜、只是限速。对话里直接说「帮我查一下…」，九尾会先真搜再带来源链接回答。",
+    body: "九尾有第五条「搜索」通道，Keenable 排第一真调用联网搜索；Keenable 失败/限速时自动切 Parallel 免Key兜底（免Key匿名档，只查公开资料，结果里会明示「Keenable 失败，已切 Parallel 免Key兜底」）。画布左上角点「+ 搜索」新建搜索节点：提示词框写查询词、点 ↑，标题/链接/摘要/发布时间就落进节点正文，连到文本或脚本节点即可作参考；节点里切到「抓正文」、填网址（一行一个）点 ↑，抓回整页 Markdown 正文。Key 在首页「外部模型」的「搜索（Keenable）」里粘贴保存（只存服务端、只回显末 4 位）；没填 Key 时走免 Key 限速档，照样能搜、只是限速。对话里直接说「帮我查一下…」，九尾会先真搜再带来源链接回答。",
   },
   {
     heading: "怎么生成配音",
@@ -16638,6 +16638,13 @@ function SearchChannelForm() {
         控制台复制你的 Key 粘进来保存，就走每月免费 10
         万次额度。Key 只存服务端、只回显末 4 位，别把 Key 发在聊天里。
       </p>
+      <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+        兜底：Parallel 免Key兜底排在 Keenable 后面，Keenable
+        失败/限速时才自动切（免Key匿名档，不用填 Key、这里也不显示
+        Key）；走了兜底结果里会明示「Keenable 失败，已切 Parallel
+        免Key兜底」。只查公开资料，私密内容别走搜索通道。点「测试连接」会把
+        Keenable 与 Parallel 兜底各真测一次、分别报告。
+      </p>
       {settings.isPending ? (
         <p className="mt-3 text-sm text-[var(--dim)]">加载中…</p>
       ) : settings.isError || !info ? (
@@ -16725,7 +16732,10 @@ function SearchChannelForm() {
             </p>
           ) : null}
           {testNote ? (
-            <p role="status" className="text-sm leading-6 text-[var(--dim)]">
+            <p
+              role="status"
+              className="whitespace-pre-line text-sm leading-6 text-[var(--dim)]"
+            >
               {testNote}
             </p>
           ) : null}
@@ -17793,7 +17803,7 @@ function ApiSettingsPage({ onBack, onOpenLearn }: { onBack: () => void; onOpenLe
           <div className="min-w-0">
             <h1 className="text-2xl font-bold">外部模型</h1>
             <p className="mt-1 max-w-2xl text-sm leading-6 text-[var(--dim)]">
-              接 OpenAI 兼容接口：对话、生图、生视频、配音四条通道各填各的接口地址、API Key；另有第五条「搜索」通道（Keenable，真联网搜索）在下面单独填
+              接 OpenAI 兼容接口：对话、生图、生视频、配音四条通道各填各的接口地址、API Key；另有第五条「搜索」通道（Keenable 排第一、失败切 Parallel 免Key兜底，真联网搜索）在下面单独填
               和模型名——地址和 Key 保存后点「加载模型」，把接口返回的模型列表拉回来，在列表里勾选几个常用的（可多选）再保存，勾中的会逐个出现在对话与节点的模型下拉里，在外面点一下就能切换，不用手打、也不用回设置页。对话、生图、生视频、配音填好就能用（生视频、配音走异步通道；生视频地址填硅基流动时自动走它官方的 /video/submit 接口）。一把 Key 接多条通道时，在已保存的那条下面勾选目标通道一键复制地址和 Key，不用逐条粘贴。Key
               只存在空间服务端、只用来发你自己的请求，建议用一把额度受限的
               Key，别把 Key 发在聊天里。

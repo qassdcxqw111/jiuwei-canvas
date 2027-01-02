@@ -1695,9 +1695,26 @@ async function extHttpErrorText(res: Response): Promise<string> {
      原样摘出给测试连接报额度，没有就不编。
    - 错误响应 {error, message, type, code, fix, request_id}，
      401/403/429/余额不足一律如实显示，不冒充成功。
+
+   Parallel 免Key兜底（2027-01-02 罗锋更正拍板：九尾+牛马都接）：
+   Keenable 恒排第一、正常返回（含合法空结果）不切；Keenable 抛错
+   （429 限速/5xx/超时/连不上等）才自动切 Parallel MCP 免Key匿名档。
+   官方端点主 https://mcp.parallel.ai/mcp、备
+   https://search.parallel.ai/mcp（legacy），工具 web_search /
+   web_fetch，fast 模式。带 Key/登录会计费，所以永不带任何
+   Authorization 头、不存 Key、不加 Key 输入框；只查公开资料。
+   走了兜底必须明示「Keenable 失败，已切 Parallel 免Key兜底」，
+   两边都失败时报错同时写明两边错误，单次兜底每端点至多试一次，
+   不换 session/IP 绕限速。协议形状按 parallel_search 技能
+   （2027-01-02 实测）与官方文档核实，见 DATA-PLAN.md。
    ------------------------------------------------------------------ */
 const KEENABLE_DEFAULT_BASE = "https://api.keenable.ai";
 const KEENABLE_APP_TITLE = "jiuwei-canvas";
+const PARALLEL_MCP_ENDPOINTS = [
+  "https://mcp.parallel.ai/mcp",
+  "https://search.parallel.ai/mcp",
+] as const;
+const PARALLEL_FALLBACK_LABEL = "Keenable 失败，已切 Parallel 免Key兜底";
 
 interface SearchConfig {
   baseUrl: string;
@@ -1794,10 +1811,29 @@ interface KeenableFetchItem {
 
 interface KeenableResult<T> {
   items: T[];
-  /* true = 没填 Key、走免 Key 公共端点（限速档） */
+  /* true = 没填 Key、走免 Key 公共端点（限速档）；Parallel 兜底恒 true */
   keyless: boolean;
   /* Keyed 响应里若带 usage/balance，摘成一行人话；没有就空串 */
   usageNote: string;
+  /* 实际来源：keenable = Keenable 正常返回；parallel-fallback =
+     Keenable 失败后切的 Parallel 免Key兜底 */
+  source: "keenable" | "parallel-fallback";
+  fallbackUsed: boolean;
+  /* 走了兜底时 Keenable 那边的失败摘要；没走兜底为空串 */
+  keenableError: string;
+  /* 走了兜底时实际答复的 Parallel 端点；没走兜底为空串 */
+  parallelEndpoint: string;
+}
+
+/* 结果来源一行人话：格式化文本、节点状态、对话引用、学习/选题
+   说明统一用它，保证兜底标注不漏、口径一致。 */
+function searchSourceLabel(r: {
+  keyless: boolean;
+  fallbackUsed: boolean;
+}): string {
+  return r.fallbackUsed
+    ? `${PARALLEL_FALLBACK_LABEL}（免Key匿名档）`
+    : `Keenable ${r.keyless ? "免 Key 限速档" : "已填 Key"}`;
 }
 
 function keenableUsageNote(data: Record<string, unknown>): string {
@@ -1887,7 +1923,7 @@ async function keenablePost(
   return { data, keyless };
 }
 
-async function keenableSearch(
+async function keenableSearchDirect(
   cfg: SearchConfig,
   query: string,
   maxResults: number,
@@ -1917,10 +1953,18 @@ async function keenableSearch(
             : "",
     });
   }
-  return { items, keyless, usageNote: keenableUsageNote(data) };
+  return {
+    items,
+    keyless,
+    usageNote: keenableUsageNote(data),
+    source: "keenable" as const,
+    fallbackUsed: false,
+    keenableError: "",
+    parallelEndpoint: "",
+  };
 }
 
-async function keenableFetch(
+async function keenableFetchDirect(
   cfg: SearchConfig,
   urls: string[],
 ): Promise<KeenableResult<KeenableFetchItem>> {
@@ -1942,7 +1986,318 @@ async function keenableFetch(
       status: typeof o["status"] === "string" ? o["status"] : "",
     });
   }
-  return { items, keyless, usageNote: keenableUsageNote(data) };
+  return {
+    items,
+    keyless,
+    usageNote: keenableUsageNote(data),
+    source: "keenable" as const,
+    fallbackUsed: false,
+    keenableError: "",
+    parallelEndpoint: "",
+  };
+}
+
+
+/* ------------------------------------------------------------------
+   Parallel MCP 免Key兜底调用层：POST JSON-RPC 2.0 tools/call，
+   headers 只带 Content-Type / Accept / MCP-Protocol-Version，
+   绝不带 Authorization（带 Key/登录会计费）。先试主端点、失败
+   试备端点，每端点至多一次；响应可能是 SSE（event:/data:）或
+   纯 JSON，结果在 result.structuredContent.results[]，没有
+   structuredContent 时回落解析 result.content[].text 里的 JSON。
+   ------------------------------------------------------------------ */
+function parallelSessionId(): string {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `jj-${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`
+  );
+}
+
+/* 主端点 SSE 的 data 载荷里正文可能带裸换行（实测 example.com
+   抓取如此），逐行取 data 会截断、JSON.parse 也拒收字符串内的
+   裸控制字符。这里取首个 data: 之后整段，解析失败时把字符串
+   内的裸换行/回车/制表转义后重试一次；仍失败如实抛错。 */
+function parseParallelPayload(text: string): Record<string, unknown> {
+  let body = text.trim();
+  const dataAt = body.indexOf("data:");
+  if (body.startsWith("event:") && dataAt >= 0)
+    body = body.slice(dataAt + "data:".length).trim();
+  const tryParse = (s: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(s);
+      return parsed && typeof parsed === "object"
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(body);
+  if (direct) return direct;
+  let repaired = "";
+  let inString = false;
+  let escaped = false;
+  for (const ch of body) {
+    if (inString) {
+      if (escaped) {
+        repaired += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        repaired += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        repaired += ch;
+        inString = false;
+      } else if (ch === "\n") repaired += "\\n";
+      else if (ch === "\r") repaired += "\\r";
+      else if (ch === "\t") repaired += "\\t";
+      else repaired += ch;
+    } else {
+      repaired += ch;
+      if (ch === '"') inString = true;
+    }
+  }
+  const fixed = tryParse(repaired);
+  if (fixed) return fixed;
+  throw new Error("Parallel 返回的不是可解析的 JSON/SSE 响应");
+}
+
+async function parallelMcpCall(
+  tool: "web_search" | "web_fetch",
+  args: Record<string, unknown>,
+): Promise<{ data: Record<string, unknown>; endpoint: string }> {
+  const errors: string[] = [];
+  for (const endpoint of PARALLEL_MCP_ENDPOINTS) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 60_000);
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": "2025-03-26",
+          /* 绝不带 Authorization：免Key匿名档，带 Key 会计费 */
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: tool, arguments: args },
+        }),
+      });
+      const text = await res.text().catch(() => "");
+      if (res.status === 429)
+        throw new Error(
+          `${endpoint} HTTP 429（Parallel 免Key匿名限速，停手等一会儿，不换 session/IP 绕限速）`,
+        );
+      if (!res.ok)
+        throw new Error(
+          `${endpoint} HTTP ${res.status}${text.trim() ? `：${text.trim().slice(0, 300)}` : ""}`,
+        );
+      const payload = parseParallelPayload(text);
+      const rpcError = payload["error"];
+      if (rpcError && typeof rpcError === "object") {
+        const msg = (rpcError as Record<string, unknown>)["message"];
+        throw new Error(
+          `${endpoint} JSON-RPC 错误${typeof msg === "string" && msg ? `：${msg.slice(0, 300)}` : ""}`,
+        );
+      }
+      const result =
+        payload["result"] && typeof payload["result"] === "object"
+          ? (payload["result"] as Record<string, unknown>)
+          : {};
+      const contentText = Array.isArray(result["content"])
+        ? result["content"]
+            .map((c) =>
+              c && typeof c === "object" &&
+              typeof (c as Record<string, unknown>)["text"] === "string"
+                ? ((c as Record<string, unknown>)["text"] as string)
+                : "",
+            )
+            .join("")
+        : "";
+      if (result["isError"] === true)
+        throw new Error(
+          `${endpoint} 工具错误${contentText.trim() ? `：${contentText.trim().slice(0, 300)}` : ""}`,
+        );
+      const structured = result["structuredContent"];
+      if (structured && typeof structured === "object")
+        return { data: structured as Record<string, unknown>, endpoint };
+      if (contentText.trim())
+        return { data: parseParallelPayload(contentText), endpoint };
+      throw new Error(`${endpoint} 返回里没有 structuredContent 结果`);
+    } catch (e) {
+      errors.push(
+        e instanceof Error && e.name === "AbortError"
+          ? `${endpoint} 60 秒内没有响应（超时）`
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error(`Parallel 两端点都失败：${errors.join("；")}`);
+}
+
+function parallelExcerpts(o: Record<string, unknown>): string {
+  const raw = o["excerpts"];
+  if (!Array.isArray(raw)) return "";
+  return raw
+    .filter((x): x is string => typeof x === "string")
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+async function parallelSearch(
+  query: string,
+  maxResults: number,
+  objective?: string,
+  keenableError = "",
+): Promise<KeenableResult<KeenableSearchItem>> {
+  const goal = (objective?.trim() || query).slice(0, 500);
+  const { data, endpoint } = await parallelMcpCall("web_search", {
+    objective: goal,
+    search_queries: [query.slice(0, 200)],
+    session_id: parallelSessionId(),
+  });
+  const raw = Array.isArray(data["results"]) ? data["results"] : [];
+  const items: KeenableSearchItem[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    const url = typeof o["url"] === "string" ? o["url"] : "";
+    if (!url) continue;
+    items.push({
+      title: typeof o["title"] === "string" && o["title"] ? o["title"] : url,
+      url,
+      snippet: parallelExcerpts(o),
+      publishedAt:
+        typeof o["publish_date"] === "string" ? o["publish_date"] : "",
+    });
+    if (items.length >= maxResults) break;
+  }
+  return {
+    items,
+    keyless: true,
+    usageNote: "",
+    source: "parallel-fallback",
+    fallbackUsed: true,
+    keenableError,
+    parallelEndpoint: endpoint,
+  };
+}
+
+async function parallelFetch(
+  urls: string[],
+  objective?: string,
+  keenableError = "",
+): Promise<KeenableResult<KeenableFetchItem>> {
+  const { data, endpoint } = await parallelMcpCall("web_fetch", {
+    urls: urls.slice(0, 20),
+    ...(objective?.trim()
+      ? { objective: objective.trim().slice(0, 200) }
+      : {}),
+    full_content: true,
+    session_id: parallelSessionId(),
+  });
+  const raw = Array.isArray(data["results"]) ? data["results"] : [];
+  const items: KeenableFetchItem[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    const full =
+      typeof o["full_content"] === "string" ? o["full_content"] : "";
+    const content = full.trim() ? full : parallelExcerpts(o);
+    items.push({
+      url: typeof o["url"] === "string" ? o["url"] : "",
+      title: typeof o["title"] === "string" ? o["title"] : "",
+      content,
+      description: "",
+      truncated: false,
+      totalChars: content.length,
+      status: content.trim() ? "ok" : "",
+    });
+  }
+  /* Parallel 把抓不到的页放 errors[]：逐条补成空正文条目并写明
+     原因，不假装抓到了，也不整批失败（Keenable 同口径）。 */
+  const errs = Array.isArray(data["errors"]) ? data["errors"] : [];
+  for (const e of errs) {
+    if (!e || typeof e !== "object") continue;
+    const o = e as Record<string, unknown>;
+    const url = typeof o["url"] === "string" ? o["url"] : "";
+    if (!url || items.some((it) => it.url === url)) continue;
+    const msg =
+      typeof o["error"] === "string"
+        ? o["error"]
+        : typeof o["message"] === "string"
+          ? o["message"]
+          : "Parallel 没抓到这一页";
+    items.push({
+      url,
+      title: "",
+      content: "",
+      description: "",
+      truncated: false,
+      totalChars: 0,
+      status: msg.slice(0, 300),
+    });
+  }
+  return {
+    items,
+    keyless: true,
+    usageNote: "",
+    source: "parallel-fallback",
+    fallbackUsed: true,
+    keenableError,
+    parallelEndpoint: endpoint,
+  };
+}
+
+/* 搜索通道共享入口（所有调用方走这里）：Keenable 排第一，正常
+   返回（含合法空结果）原样返回不切；Keenable 抛错才切 Parallel
+   免Key兜底；两边都失败时报错同时写明两边错误。 */
+async function keenableSearch(
+  cfg: SearchConfig,
+  query: string,
+  maxResults: number,
+  objective?: string,
+): Promise<KeenableResult<KeenableSearchItem>> {
+  try {
+    return await keenableSearchDirect(cfg, query, maxResults, objective);
+  } catch (e) {
+    const keenableError = e instanceof Error ? e.message : String(e);
+    try {
+      return await parallelSearch(query, maxResults, objective, keenableError);
+    } catch (pe) {
+      throw new Error(
+        `搜索两边都失败。Keenable：${keenableError}。Parallel 免Key兜底：${pe instanceof Error ? pe.message : String(pe)}`,
+      );
+    }
+  }
+}
+
+async function keenableFetch(
+  cfg: SearchConfig,
+  urls: string[],
+  objective?: string,
+): Promise<KeenableResult<KeenableFetchItem>> {
+  try {
+    return await keenableFetchDirect(cfg, urls);
+  } catch (e) {
+    const keenableError = e instanceof Error ? e.message : String(e);
+    try {
+      return await parallelFetch(urls, objective, keenableError);
+    } catch (pe) {
+      throw new Error(
+        `抓正文两边都失败。Keenable：${keenableError}。Parallel 免Key兜底：${pe instanceof Error ? pe.message : String(pe)}`,
+      );
+    }
+  }
 }
 
 /* 搜索结果落节点正文 / 进对话上下文的统一文本形状：编号、标题、
@@ -1950,9 +2305,9 @@ async function keenableFetch(
 function formatSearchResults(
   query: string,
   items: KeenableSearchItem[],
-  keyless: boolean,
+  meta: { keyless: boolean; fallbackUsed: boolean },
 ): string {
-  const head = `【联网搜索】${query}（Keenable ${keyless ? "免 Key 限速档" : "已填 Key"}，共 ${items.length} 条）`;
+  const head = `【联网搜索】${query}（${searchSourceLabel(meta)}，共 ${items.length} 条）`;
   if (items.length === 0)
     return `${head}\n没有搜到结果，换个查询词再试。`;
   const lines = items.map((it, i) => {
@@ -1965,9 +2320,9 @@ function formatSearchResults(
 
 function formatFetchResults(
   items: KeenableFetchItem[],
-  keyless: boolean,
+  meta: { keyless: boolean; fallbackUsed: boolean },
 ): string {
-  const head = `【抓取正文】Keenable ${keyless ? "免 Key 限速档" : "已填 Key"}，共 ${items.length} 页`;
+  const head = `【抓取正文】${searchSourceLabel(meta)}，共 ${items.length} 页`;
   if (items.length === 0) return `${head}\n没有抓到内容。`;
   const lines = items.map((it) => {
     const body = it.content.trim();
@@ -8132,7 +8487,7 @@ const lazyActions = {
 
   jjLearnStart: defineAction({
     description:
-      "学习中心：粘贴 GitHub/教程链接或输入主题，真调用 Keenable 搜索与网页抓取（没 Key 走免 Key 档并明示）读取公开资料，提炼方法要点（带来源）、许可证与安全审计、能用在哪、技能草稿与升级方案。只读学习，绝不运行仓库代码、不下载执行二进制；抓取失败如实报错。",
+      "学习中心：粘贴 GitHub/教程链接或输入主题，真调用九尾搜索通道（Keenable 排第一、失败切 Parallel 免Key兜底并明示）搜索与网页抓取读取公开资料，提炼方法要点（带来源）、许可证与安全审计、能用在哪、技能草稿与升级方案。只读学习，绝不运行仓库代码、不下载执行二进制；抓取失败如实报错。",
     request: z.object({ input: z.string().trim().min(1).max(500) }),
     response: z.object({
       id: z.number(),
@@ -8185,19 +8540,19 @@ const lazyActions = {
           throw new Error(`抓取失败：没能读到这个链接的正文（${item?.status || "无返回"}）。换个链接或输入主题试试。`);
         sources = [{ title: item.title || args.input, url: item.url || args.input }];
         corpus += item.content.slice(0, 14000);
-        note = `已真抓取链接正文（Keenable${r.keyless ? "免 Key 限速档" : "已填 Key"}，${item.totalChars} 字${item.truncated ? "，已截断" : ""}）。只读学习，未运行任何代码。`;
+        note = `已真抓取链接正文（${searchSourceLabel(r)}，${item.totalChars} 字${item.truncated ? "，已截断" : ""}）。只读学习，未运行任何代码。`;
       } else {
         const r = await keenableSearch(cfg, args.input, 6);
         if (r.items.length === 0)
           throw new Error("搜索没查到可用资料，换个说法再试。没有假装学到。");
         sources = r.items.map((i) => ({ title: i.title, url: i.url }));
-        corpus += formatSearchResults(args.input, r.items, r.keyless);
+        corpus += formatSearchResults(args.input, r.items, r);
         try {
           const f = await keenableFetch(cfg, r.items.slice(0, 2).map((i) => i.url));
           for (const item of f.items)
             if (item.content.trim()) corpus += `\n\n【${item.title}】${item.url}\n${item.content.slice(0, 6000)}`;
         } catch { /* 摘要已够提炼 */ }
-        note = `已真搜索并抓取公开资料（Keenable${r.keyless ? "免 Key 限速档" : "已填 Key"}，${sources.length} 个来源）。只读学习，未运行任何代码。`;
+        note = `已真搜索并抓取公开资料（${searchSourceLabel(r)}，${sources.length} 个来源）。只读学习，未运行任何代码。`;
       }
       const out = await inferenceComplete(ctx,
         `根据下面真抓取的公开资料做学习提炼，不要编造资料里没有的出处。产出：title（简短标题）、points（学到了什么，方法要点 5-10 条）、license（type 许可证类型${ghLicense ? `，GitHub 元数据为 ${ghLicense}` : "，资料没写就写未声明"}；commercial 是否可商用；copyable 是否可复制代码；safety 安全审计：是否含脚本/危险操作/二进制，只读学习不运行）、usage（能用在九尾哪个功能/漫剧哪个环节，3-6 条）、skillDraft（沉淀技能草稿：name/category/description/content，注明来源与许可证、个人使用口径）、upgradePlan（升级方案清单 3-6 条）。\n\n资料：\n${corpus.slice(0, 16000)}`,
@@ -8752,9 +9107,9 @@ const lazyActions = {
           const cfg = await loadSearchConfig(db);
           const r = await keenableSearch(cfg, `${args.idea} AI漫剧 方法 开源`, 5);
           sources = r.items.slice(0, 5).map((i) => ({ title: i.title, url: i.url }));
-          sourceBlock = formatSearchResults(args.idea, r.items, r.keyless);
+          sourceBlock = formatSearchResults(args.idea, r.items, r);
           sourceNote = sources.length
-            ? `已自动查公开资料补方法（Keenable${r.keyless ? "免 Key 限速档" : ""}），来源见决策卡。`
+            ? `已自动查公开资料补方法（${searchSourceLabel(r)}），来源见决策卡。`
             : "自动查公开资料没查到可用来源，按技能库方法生成。";
         } catch (e) {
           sourceNote = `自动查公开资料失败（${e instanceof Error ? e.message : String(e)}），按技能库方法生成，不编造出处。`;
@@ -10442,7 +10797,7 @@ const lazyActions = {
   }),
 
   jjTopicPoolList: defineAction({
-    description: "选题库列表：Keenable 榜单/热点进池的题材条目，带热度、改编难度与来源链接，按热度排序。只借题材类型不借具体作品。",
+    description: "选题库列表：搜索通道（Keenable 排第一、失败切 Parallel 免Key兜底）榜单/热点进池的题材条目，带热度、改编难度与来源链接，按热度排序。只借题材类型不借具体作品。",
     request: z.object({}),
     response: z.object({ topics: z.array(z.object({ id: z.number(), title: z.string(), genre: z.string(), source: z.string(), sourceUrl: z.string(), heat: z.number(), difficulty: z.string(), difficultyNote: z.string(), hook: z.string(), picked: z.boolean() })) }),
     async handler(ctx) {
@@ -10453,7 +10808,7 @@ const lazyActions = {
   }),
 
   jjTopicPoolRefresh: defineAction({
-    description: "用 Keenable 搜索通道真搜短剧/漫剧榜单与热点题材进选题池：标注热度（按榜单排名与来源）与改编难度（军事/未成年/真人IP等高难度并注明合规风险），去重入库。搜索失败如实报错，不编造榜单。",
+    description: "用九尾搜索通道（Keenable 排第一、失败切 Parallel 免Key兜底并在回执明示）真搜短剧/漫剧榜单与热点题材进选题池：标注热度（按榜单排名与来源）与改编难度（军事/未成年/真人IP等高难度并注明合规风险），去重入库。搜索失败如实报错，不编造榜单。",
     request: z.object({ query: z.string().trim().max(80).default("") }),
     response: z.object({ ok: z.boolean(), message: z.string(), added: z.number(), total: z.number() }),
     async handler(ctx, args) {
@@ -10467,7 +10822,7 @@ const lazyActions = {
       let added = 0; const notes: string[] = [];
       for (const q of queries) {
         const r = await keenableSearch(cfg, q, 8);
-        notes.push(r.keyless ? "免Key限速档" : "已填Key");
+        notes.push(searchSourceLabel(r));
         for (const [i, item] of r.items.entries()) {
           const key = item.url || item.title;
           if (!key || seen.has(key)) continue;
@@ -10488,7 +10843,7 @@ const lazyActions = {
         }
       }
       const total = (await db.select().from(schema.jjTopicPool)).length;
-      return { ok: true, added, total, message: `选题池已刷新（Keenable ${notes[0] ?? ""}）：新增 ${added} 条，池里共 ${total} 条。只借题材类型，不借具体作品。` };
+      return { ok: true, added, total, message: `选题池已刷新（${[...new Set(notes)].join("；")}）：新增 ${added} 条，池里共 ${total} 条。只借题材类型，不借具体作品。` };
     },
   }),
 
@@ -12872,7 +13227,7 @@ const jinjieActions = {
   }),
 
   jjCreateNode: defineAction({
-    description: "Creates a text, image, video, audio, search or 3D director's-desk (stage3d) node on a project's canvas (audio nodes are reference-only, never generated; a stage3d node is born with a completely blank desk scene in its content; a search node runs the Keenable search channel via jjRunSearchNode — prompt holds the query, or URLs in fetch mode — and its results land in content so downstream text/script nodes can reference them).",
+    description: "Creates a text, image, video, audio, search or 3D director's-desk (stage3d) node on a project's canvas (audio nodes are reference-only, never generated; a stage3d node is born with a completely blank desk scene in its content; a search node runs the 九尾 search channel (Keenable first, Parallel keyless fallback on Keenable error) via jjRunSearchNode — prompt holds the query, or URLs in fetch mode — and its results land in content so downstream text/script nodes can reference them).",
     request: z.object({
       projectId: z.number(),
       kind: z.enum(["text", "image", "video", "audio", "stage3d", "search"]),
@@ -15348,7 +15703,7 @@ const jinjieActions = {
 
   jjChatSend: defineAction({
     description:
-      "Sends a message in one of the two chat surfaces and stores both sides of the exchange in that surface's own record: scope=canvas (default) is the in-canvas chat panel, scope=portal is the portal homepage 九尾Agent — histories, context and the auto-video options-sheet return path are all scoped, never shared. model=canvas (default): the artifact's built-in Muse （画布 Muse) answers in-call via inference. model=own: an assistant placeholder is stored as pending and the deployer's own assistant writes the reply back through jjSaveChatReply. model=external: the reply comes from the user's own OpenAI-compatible endpoint (jj_api_settings chat channel, configured on the portal's 外部模型 page) via POST /chat/completions — the optional extModel names the specific model picked in the chat dropdown from the channel's checked quick-switch list (falling back to the channel's stored single model name when omitted), with the same system prompt and skill injection as the canvas path; an unconfigured channel or a provider error lands as an honest failure reply naming the real cause. Optional extProviderId pins exactly one chat provider (single attempt with extModel, never fails over; a fallbackOnly keyless provider such as Kilo Gateway is reached directly when pinned, otherwise it is tried only after the regular failover queue fails, with no Authorization header); the response extProviderId/extProviderName/extModelUsed/extKeyless identify the provider that actually answered. Special route: a production instruction to make a full video from a topic/script （全自动长视频， segment count computed as ceil(total seconds / 10), 60s default) spawns the auto-video pipeline task instead — it builds everything in a NEW 九尾 project and reports progress through jjUpdateChatProgress and the final report through jjSaveChatReply. There is no UI entry for this; the chat instruction is the only trigger. Ask-first rule and pipeline flow: a rough one-liner topic first gets an options sheet （风格/时间段/地点场景/时长， marked 【全自动长视频·待选】) and the user's selection routes back into the pipeline; the pipeline runs this node chain: full-length script master node (「{title}完整剧本」), per-segment script nodes, one asset-prompt text node per segment, one image node per asset prompt (all assets first), one complete storyboard-prompt node wired from ALL asset nodes, split into per-segment storyboard nodes, each pulling a video node wired to the assets it needs; nodes are auto-named from their content （九尾 has no canvas groups, so nodes are laid out in flow order instead); character voice descriptions written into segment 1's video prompts anchor every later segment verbatim, and segments with lines also get an audio node dubbed through jjGenerateAudio (the external voice channel; the same voice_id per character across all segments); the automation ends when every segment video is generated. There is deliberately NO merge/edit route in 九尾： the pipeline ends with segment nodes unstitched on the new project's canvas. Web search （九尾搜索通道）: when the user explicitly asks to look something up, search for the latest, or fetch a page's full text, the canvas/external paths first call the Keenable search channel for real (keyed endpoint when a key is stored in 外部模型 settings, otherwise the keyless rate-limited public endpoint, stated in the reply) and answer with source links; a search failure is reported honestly instead of answering from memory. The own-Muse path is instructed to call jjSearch/jjFetchUrls itself. Skill library （九尾空间， internal-only): enabled jj_skills act as standing instructions for the 九尾Agent — when skillIds is omitted all enabled skills apply, when provided only the listed (still-enabled) ones do; their content is injected into the reply path (system prompt for canvas, task brief for own / auto-video), capped in total length with truncation honestly reported, and the response's usedSkills plus a note line on the stored reply name the skills that actually took effect this turn.",
+      "Sends a message in one of the two chat surfaces and stores both sides of the exchange in that surface's own record: scope=canvas (default) is the in-canvas chat panel, scope=portal is the portal homepage 九尾Agent — histories, context and the auto-video options-sheet return path are all scoped, never shared. model=canvas (default): the artifact's built-in Muse （画布 Muse) answers in-call via inference. model=own: an assistant placeholder is stored as pending and the deployer's own assistant writes the reply back through jjSaveChatReply. model=external: the reply comes from the user's own OpenAI-compatible endpoint (jj_api_settings chat channel, configured on the portal's 外部模型 page) via POST /chat/completions — the optional extModel names the specific model picked in the chat dropdown from the channel's checked quick-switch list (falling back to the channel's stored single model name when omitted), with the same system prompt and skill injection as the canvas path; an unconfigured channel or a provider error lands as an honest failure reply naming the real cause. Optional extProviderId pins exactly one chat provider (single attempt with extModel, never fails over; a fallbackOnly keyless provider such as Kilo Gateway is reached directly when pinned, otherwise it is tried only after the regular failover queue fails, with no Authorization header); the response extProviderId/extProviderName/extModelUsed/extKeyless identify the provider that actually answered. Special route: a production instruction to make a full video from a topic/script （全自动长视频， segment count computed as ceil(total seconds / 10), 60s default) spawns the auto-video pipeline task instead — it builds everything in a NEW 九尾 project and reports progress through jjUpdateChatProgress and the final report through jjSaveChatReply. There is no UI entry for this; the chat instruction is the only trigger. Ask-first rule and pipeline flow: a rough one-liner topic first gets an options sheet （风格/时间段/地点场景/时长， marked 【全自动长视频·待选】) and the user's selection routes back into the pipeline; the pipeline runs this node chain: full-length script master node (「{title}完整剧本」), per-segment script nodes, one asset-prompt text node per segment, one image node per asset prompt (all assets first), one complete storyboard-prompt node wired from ALL asset nodes, split into per-segment storyboard nodes, each pulling a video node wired to the assets it needs; nodes are auto-named from their content （九尾 has no canvas groups, so nodes are laid out in flow order instead); character voice descriptions written into segment 1's video prompts anchor every later segment verbatim, and segments with lines also get an audio node dubbed through jjGenerateAudio (the external voice channel; the same voice_id per character across all segments); the automation ends when every segment video is generated. There is deliberately NO merge/edit route in 九尾： the pipeline ends with segment nodes unstitched on the new project's canvas. Web search （九尾搜索通道）: when the user explicitly asks to look something up, search for the latest, or fetch a page's full text, the canvas/external paths first call the 九尾 search channel for real (Keenable first — keyed endpoint when a key is stored in 外部模型 settings, otherwise the keyless rate-limited public endpoint; on Keenable error it falls back to Parallel MCP keyless anonymous search, labelled 「Keenable 失败，已切 Parallel 免Key兜底」 in the reply sources) and answer with source links; a search failure on both sides is reported honestly instead of answering from memory. The own-Muse path is instructed to call jjSearch/jjFetchUrls itself. Skill library （九尾空间， internal-only): enabled jj_skills act as standing instructions for the 九尾Agent — when skillIds is omitted all enabled skills apply, when provided only the listed (still-enabled) ones do; their content is injected into the reply path (system prompt for canvas, task brief for own / auto-video), capped in total length with truncation honestly reported, and the response's usedSkills plus a note line on the stored reply name the skills that actually took effect this turn.",
     request: z.object({
       text: z.string().max(2000),
       model: z.enum(["canvas", "own", "external"]).default("canvas"),
@@ -15775,7 +16130,7 @@ const jinjieActions = {
                 `对话记录里列出的附带文件已经存进这个空间的对话附件里，用户在对话气泡里能看到、能打开；但这条对话通道里你打不开文件本体，就按文件名、类型和用户聊，不要假装已经看过或听过文件内容。`,
               ]
             : []),
-          `联网搜索（九尾搜索通道，真调用 Keenable）：用户要求查资料、搜最新消息或抓网页原文时，先调用本空间的 jjSearch 动作真搜（必要时再用 jjFetchUrls 抓原文正文），再带来源链接回答，不许凭记忆编造最新信息。jjSearch 返回 keyless=true 时说明走的是免 Key 限速档；搜索失败就如实说失败原因。`,
+          `联网搜索（九尾搜索通道，真调用 Keenable）：用户要求查资料、搜最新消息或抓网页原文时，先调用本空间的 jjSearch 动作真搜（必要时再用 jjFetchUrls 抓原文正文），再带来源链接回答，不许凭记忆编造最新信息。jjSearch 返回 fallbackUsed=true（source=parallel-fallback）时必须明示「Keenable 失败，已切 Parallel 免Key兜底」；keyless=true 且没走兜底时说明走的是 Keenable 免 Key 限速档；搜索失败就如实说失败原因（两边都失败时报错会同时写明 Keenable 与 Parallel 两边错误）。`,
           `请以你平时的身份和语气回复（用简体中文）。回复写好后，只调用本空间的 jjSaveChatReply 动作回填：messageId=${pending.id}，text 填你的回复全文。`,
           `这是一次纯对话：不要因为这条消息去修改画布或生成内容，也不要假装已经动手做了。`,
           `题材例外：如果用户这条消息是在给一个视频题材 / 剧情点子——哪怕只有一句大概（例如「一个女孩在雨里等车」），没问问题、也不是闲聊——不要当普通闲聊接话，也不要动手做任何东西：只回一张选项单让用户先选。选项单写法：一句话复述题材，然后逐项列出 风格（4–6 个贴合题材的）、时间段（4–6 个）、地点场景（4–6 个）、时长（30 秒 / 60 秒 / 90 秒 / 120 秒四档），每项编号，并说明回序号或直接说想法都行；选项单最后一行必须一字不差写上「【全自动长视频·待选】」——系统凭这行标记把用户的下一条选择消息送进全自动长视频流水线、合并原题材重新派工。用户若在选项单之后改口取消或问问题，就按普通对话回，不要再提选项单。`,
@@ -15805,6 +16160,7 @@ const jinjieActions = {
          普通创作闲聊不触发（parseChatSearchIntent 只认明确措辞）。 */
       let searchBlock = "";
       let searchSourcesNote = "";
+      let searchSourcesHeader = "搜索来源（Keenable）";
       const searchIntent = args.searchEnabled ? parseChatSearchIntent(args.text) : null;
       if (searchIntent) {
         try {
@@ -15812,24 +16168,26 @@ const jinjieActions = {
           if (searchIntent.mode === "fetch") {
             const r = await keenableFetch(searchCfg, searchIntent.urls);
             searchBlock = [
-              `用户要求抓取网页原文，以下是刚通过九尾搜索通道（Keenable ${r.keyless ? "免 Key 限速档" : "已填 Key"}）真抓到的正文。回答只能依据这些正文，引用时带上原文链接；正文里没有的不要编。`,
-              formatFetchResults(r.items, r.keyless).slice(0, 24000),
+              `用户要求抓取网页原文，以下是刚通过九尾搜索通道（${searchSourceLabel(r)}）真抓到的正文。${r.fallbackUsed ? "回复里必须明示：Keenable 失败，已切 Parallel 免Key兜底。" : ""}回答只能依据这些正文，引用时带上原文链接；正文里没有的不要编。`,
+              formatFetchResults(r.items, r).slice(0, 24000),
             ].join("\n\n");
+            searchSourcesHeader = `搜索来源（${searchSourceLabel(r)}）`;
             searchSourcesNote = r.items
               .map((it, i) => `[${i + 1}] ${it.title || it.url} ${it.url}`)
               .join("\n");
           } else {
             const r = await keenableSearch(searchCfg, searchIntent.query, 8);
             searchBlock = [
-              `用户要求查资料，以下是刚通过九尾搜索通道（Keenable ${r.keyless ? "免 Key 限速档" : "已填 Key"}）真搜到的结果。回答必须依据这些结果并带来源链接（用 [编号] 标注并附链接），结果里没有的不要编造；结果不足就明说没查到确切信息。${r.keyless ? "回复里顺带说明一句：这次走的是免 Key 限速档。" : ""}`,
-              formatSearchResults(searchIntent.query, r.items, r.keyless),
+              `用户要求查资料，以下是刚通过九尾搜索通道（${searchSourceLabel(r)}）真搜到的结果。回答必须依据这些结果并带来源链接（用 [编号] 标注并附链接），结果里没有的不要编造；结果不足就明说没查到确切信息。${r.fallbackUsed ? "回复里必须明示：Keenable 失败，已切 Parallel 免Key兜底。" : r.keyless ? "回复里顺带说明一句：这次走的是免 Key 限速档。" : ""}`,
+              formatSearchResults(searchIntent.query, r.items, r),
             ].join("\n\n");
+            searchSourcesHeader = `搜索来源（${searchSourceLabel(r)}）`;
             searchSourcesNote = r.items
               .map((it, i) => `[${i + 1}] ${it.title} ${it.url}`)
               .join("\n");
           }
         } catch (e) {
-          searchBlock = `用户要求查资料，但九尾搜索通道（Keenable）这次调用失败了：${e instanceof Error ? e.message : String(e)}。回复时必须如实告诉用户搜索失败及原因，不要凭记忆编造最新信息冒充查到的结果。`;
+          searchBlock = `用户要求查资料，但九尾搜索通道这次调用失败了（Keenable 与 Parallel 免Key兜底都试过）：${e instanceof Error ? e.message : String(e)}。回复时必须如实告诉用户搜索失败及原因，不要凭记忆编造最新信息冒充查到的结果。`;
         }
       }
       /* 系统提示两条应用内回复路径共用（画布 Muse 与外部模型），
@@ -15965,7 +16323,7 @@ const jinjieActions = {
          在对话里直接核对本轮生效的技能。 */
       const replyWithSources =
         searchSourcesNote && !reply.startsWith("刚才回复失败了")
-          ? `${reply}\n\n搜索来源（Keenable）：\n${searchSourcesNote}`
+          ? `${reply}\n\n${searchSourcesHeader}：\n${searchSourcesNote}`
           : reply;
       const storedReply =
         skillNote && !reply.startsWith("刚才回复失败了")
@@ -18279,7 +18637,7 @@ const jinjieActions = {
 
   jjGetSearchSettings: defineAction({
     description:
-      "Reads the search channel （第五条通道， Keenable) settings: base URL in full, but the API key only as hasKey + its last 4 characters — the full key never leaves the server. keyless=true means no key is stored yet and searches run on Keenable's keyless public endpoint (rate-limited tier).",
+      "Reads the search channel （第五条通道， Keenable 排第一 + Parallel 免Key兜底） settings: Keenable base URL in full, but the API key only as hasKey + its last 4 characters — the full key never leaves the server. keyless=true means no Keenable key is stored yet and searches run on Keenable's keyless public endpoint (rate-limited tier). Parallel fallback has no key and no settings (anonymous, never sends Authorization).",
     request: z.object({}),
     response: z.object({
       baseUrl: z.string(),
@@ -18301,7 +18659,7 @@ const jinjieActions = {
 
   jjSaveSearchSettings: defineAction({
     description:
-      "Saves the search channel (Keenable) settings: base URL and, when apiKey is a non-empty string, the user's own Keenable API key (stored server-side only, never returned in full or logged). Omitting apiKey or passing an empty string keeps the stored key; clearKey=true removes it so searches fall back to the keyless public endpoint. Existing providers, projects, nodes, skills and chats are untouched.",
+      "Saves the search channel (Keenable) settings: base URL and, when apiKey is a non-empty string, the user's own Keenable API key (stored server-side only, never returned in full or logged). Omitting apiKey or passing an empty string keeps the stored key; clearKey=true removes it so Keenable searches use the keyless public endpoint (Parallel keyless fallback still only runs when Keenable errors). Existing providers, projects, nodes, skills and chats are untouched.",
     request: z.object({
       baseUrl: z.string().trim().max(300).optional(),
       apiKey: z.string().max(500).optional(),
@@ -18364,38 +18722,79 @@ const jinjieActions = {
 
   jjTestSearchConnection: defineAction({
     description:
-      "Tests the Keenable search channel for real: sends one small live search query (max_results=1) through the stored key when present, or the keyless public endpoint when no key is stored, and reports honestly whether it answered, which tier ran, and any usage/balance fields Keenable returned. Errors (401/403/429/insufficient balance) surface verbatim — never reported as success. Costs one search request.",
+      "Tests both search tiers for real, independently: one small live Keenable query (max_results=1, stored key when present, otherwise the keyless public endpoint) and one small live Parallel keyless-fallback query (anonymous tier, NO Authorization header ever, primary MCP endpoint then legacy). Reports each side separately (ok/tier/message, Parallel labelled 免Key匿名档); one side failing never masks the other, and the stored Keenable key is untouched. Costs one search request on each side.",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
       keyless: z.boolean(),
       message: z.string(),
+      keenable: z.object({
+        ok: z.boolean(),
+        keyless: z.boolean(),
+        message: z.string(),
+      }),
+      parallel: z.object({
+        ok: z.boolean(),
+        keyless: z.boolean(),
+        endpoint: z.string(),
+        message: z.string(),
+      }),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const cfg = await loadSearchConfig(db);
+      let keenable: { ok: boolean; keyless: boolean; message: string };
       try {
-        const r = await keenableSearch(cfg, "Keenable", 1);
-        return {
+        const r = await keenableSearchDirect(cfg, "Keenable", 1);
+        keenable = {
           ok: true,
           keyless: r.keyless,
           message: r.keyless
-            ? `连接正常：免 Key 限速档真实搜到 ${r.items.length} 条。填上 Key 后走每月免费额度、限速更高。`
-            : `连接正常：已填 Key 真实搜到 ${r.items.length} 条${r.usageNote ? `，${r.usageNote}` : "（Keenable 本次响应没带 usage/余额字段，额度去 Keenable 控制台看）"}。`,
+            ? `Keenable（免 Key 限速档）：连接正常，真实搜到 ${r.items.length} 条。填上 Key 后走每月免费额度、限速更高。`
+            : `Keenable（已填 Key）：连接正常，真实搜到 ${r.items.length} 条${r.usageNote ? `，${r.usageNote}` : "（Keenable 本次响应没带 usage/余额字段，额度去 Keenable 控制台看）"}。`,
         };
       } catch (e) {
-        return {
+        keenable = {
           ok: false,
           keyless: !cfg.apiKey,
-          message: `测试失败：${e instanceof Error ? e.message : String(e)}`,
+          message: `Keenable（${cfg.apiKey ? "已填 Key" : "免 Key 限速档"}）：测试失败：${e instanceof Error ? e.message : String(e)}`,
         };
       }
+      let parallel: {
+        ok: boolean;
+        keyless: boolean;
+        endpoint: string;
+        message: string;
+      };
+      try {
+        const r = await parallelSearch("Parallel Search MCP", 1);
+        parallel = {
+          ok: true,
+          keyless: true,
+          endpoint: r.parallelEndpoint,
+          message: `Parallel 免Key兜底（免Key匿名档，${r.parallelEndpoint}）：连接正常，真实搜到 ${r.items.length} 条。排在 Keenable 后面，Keenable 失败/限速时才切，只查公开资料。`,
+        };
+      } catch (e) {
+        parallel = {
+          ok: false,
+          keyless: true,
+          endpoint: "",
+          message: `Parallel 免Key兜底（免Key匿名档）：测试失败：${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
+      return {
+        ok: keenable.ok && parallel.ok,
+        keyless: keenable.keyless,
+        message: `${keenable.message}\n${parallel.message}`,
+        keenable,
+        parallel,
+      };
     },
   }),
 
   jjSearch: defineAction({
     description:
-      "Runs a real web search through the Keenable search channel (keyed endpoint when the user stored a key in 外部模型 settings, otherwise the keyless public endpoint, rate-limited) and returns structured results (title/url/snippet/publishedAt) plus a ready-to-cite formatted text. Use this when the user asks to look something up; cite the returned source URLs in the answer. Errors surface honestly.",
+      "Runs a real web search through the 九尾 search channel: Keenable first (keyed endpoint when the user stored a key in 外部模型 settings, otherwise the keyless public endpoint, rate-limited); only when Keenable errors (429/5xx/timeout) does it fall back to Parallel MCP keyless anonymous search (NO Authorization header ever, public info only), labelled 「Keenable 失败，已切 Parallel 免Key兜底」 in the text with source=parallel-fallback/fallbackUsed=true/keenableError in the response. Returns structured results (title/url/snippet/publishedAt) plus a ready-to-cite formatted text. Use this when the user asks to look something up; cite the returned source URLs in the answer. If both sides fail the error names both. Errors surface honestly.",
     request: z.object({
       query: z.string().trim().min(1).max(500),
       maxResults: z.number().int().min(1).max(20).default(8),
@@ -18404,6 +18803,10 @@ const jinjieActions = {
     response: z.object({
       keyless: z.boolean(),
       usageNote: z.string(),
+      source: z.enum(["keenable", "parallel-fallback"]),
+      fallbackUsed: z.boolean(),
+      keenableError: z.string(),
+      parallelEndpoint: z.string(),
       results: z.array(
         z.object({
           title: z.string(),
@@ -18426,21 +18829,29 @@ const jinjieActions = {
       return {
         keyless: r.keyless,
         usageNote: r.usageNote,
+        source: r.source,
+        fallbackUsed: r.fallbackUsed,
+        keenableError: r.keenableError,
+        parallelEndpoint: r.parallelEndpoint,
         results: r.items,
-        text: formatSearchResults(args.query, r.items, r.keyless),
+        text: formatSearchResults(args.query, r.items, r),
       };
     },
   }),
 
   jjFetchUrls: defineAction({
     description:
-      "Fetches full page text as Markdown through the Keenable search channel (keyed endpoint when a key is stored, otherwise the keyless public endpoint) for up to 5 URLs, returning per-page title/url/content plus formatted text. Use after jjSearch when snippets are not enough. Errors surface honestly.",
+      "Fetches full page text as Markdown through the 九尾 search channel for up to 5 URLs: Keenable first (keyed endpoint when a key is stored, otherwise the keyless public endpoint); only when Keenable errors does it fall back to Parallel MCP web_fetch keyless anonymous (NO Authorization header ever, public pages only), labelled 「Keenable 失败，已切 Parallel 免Key兜底」 in the text with source=parallel-fallback/fallbackUsed=true/keenableError in the response. Returns per-page title/url/content plus formatted text. Use after jjSearch when snippets are not enough. If both sides fail the error names both. Errors surface honestly.",
     request: z.object({
       urls: z.array(z.string().trim().min(1).max(2000)).min(1).max(5),
     }),
     response: z.object({
       keyless: z.boolean(),
       usageNote: z.string(),
+      source: z.enum(["keenable", "parallel-fallback"]),
+      fallbackUsed: z.boolean(),
+      keenableError: z.string(),
+      parallelEndpoint: z.string(),
       pages: z.array(
         z.object({
           url: z.string(),
@@ -18460,6 +18871,10 @@ const jinjieActions = {
       return {
         keyless: r.keyless,
         usageNote: r.usageNote,
+        source: r.source,
+        fallbackUsed: r.fallbackUsed,
+        keenableError: r.keenableError,
+        parallelEndpoint: r.parallelEndpoint,
         pages: r.items.map((it) => ({
           url: it.url,
           title: it.title,
@@ -18468,20 +18883,24 @@ const jinjieActions = {
           totalChars: it.totalChars,
           status: it.status,
         })),
-        text: formatFetchResults(r.items, r.keyless),
+        text: formatFetchResults(r.items, r),
       };
     },
   }),
 
   jjRunSearchNode: defineAction({
     description:
-      "Runs a search node (kind=search) through the Keenable search channel: in search mode the node's prompt is the query and results (title/link/snippet/published date) are written into the node's content; in fetch mode (settings searchMode=fetch) the prompt holds one URL per line and each page's Markdown lands in content. Downstream text/script nodes connected to it receive the content as reference. Node status/statusNote report running, done (with tier: keyed or keyless rate-limited) and honest failure reasons.",
+      "Runs a search node (kind=search) through the 九尾 search channel (Keenable first; on Keenable error it falls back to Parallel MCP keyless anonymous search/fetch, labelled 「Keenable 失败，已切 Parallel 免Key兜底」 in node content and statusNote, with source/fallbackUsed/keenableError in the response): in search mode the node's prompt is the query and results (title/link/snippet/published date) are written into the node's content; in fetch mode (settings searchMode=fetch) the prompt holds one URL per line and each page's Markdown lands in content. Downstream text/script nodes connected to it receive the content as reference. Node status/statusNote report running, done (with actual source/tier) and honest failure reasons naming both sides when both fail.",
     request: z.object({ nodeId: z.number() }),
     response: z.object({
       ok: z.boolean(),
       note: z.string(),
       keyless: z.boolean(),
       count: z.number(),
+      source: z.enum(["keenable", "parallel-fallback", ""]),
+      fallbackUsed: z.boolean(),
+      keenableError: z.string(),
+      parallelEndpoint: z.string(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -18520,6 +18939,7 @@ const jinjieActions = {
         let content: string;
         let count: number;
         let keyless: boolean;
+        let meta: KeenableResult<KeenableSearchItem | KeenableFetchItem>;
         if (mode === "fetch") {
           const urls = input
             .split(/[\n,，\s]+/)
@@ -18531,16 +18951,18 @@ const jinjieActions = {
               "没找到有效网址：抓正文模式要在提示词框里填 http:// 或 https:// 开头的网址（一行一个）",
             );
           const r = await keenableFetch(cfg, urls);
-          content = formatFetchResults(r.items, r.keyless).slice(0, 120_000);
+          content = formatFetchResults(r.items, r).slice(0, 120_000);
           count = r.items.length;
           keyless = r.keyless;
+          meta = r;
         } else {
           const r = await keenableSearch(cfg, input.slice(0, 500), maxResults);
-          content = formatSearchResults(input, r.items, r.keyless);
+          content = formatSearchResults(input, r.items, r);
           count = r.items.length;
           keyless = r.keyless;
+          meta = r;
         }
-        const note = `${mode === "fetch" ? "抓正文" : "搜索"}完成：${count} ${mode === "fetch" ? "页" : "条结果"}（Keenable ${keyless ? "免 Key 限速档" : "已填 Key"}）。连到文本/脚本节点即可作参考。`;
+        const note = `${mode === "fetch" ? "抓正文" : "搜索"}完成：${count} ${mode === "fetch" ? "页" : "条结果"}（${searchSourceLabel(meta)}）。连到文本/脚本节点即可作参考。`;
         await db
           .update(schema.jjNodes)
           .set({
@@ -18551,7 +18973,16 @@ const jinjieActions = {
           })
           .where(eq(schema.jjNodes.id, node.id));
         ctx.invalidateQueries();
-        return { ok: true, note, keyless, count };
+        return {
+          ok: true,
+          note,
+          keyless,
+          count,
+          source: meta.source,
+          fallbackUsed: meta.fallbackUsed,
+          keenableError: meta.keenableError,
+          parallelEndpoint: meta.parallelEndpoint,
+        };
       } catch (e) {
         const note = `${mode === "fetch" ? "抓正文" : "搜索"}失败：${e instanceof Error ? e.message : String(e)}`;
         await db
@@ -18559,7 +18990,16 @@ const jinjieActions = {
           .set({ status: "error", statusNote: note })
           .where(eq(schema.jjNodes.id, node.id));
         ctx.invalidateQueries();
-        return { ok: false, note, keyless: false, count: 0 };
+        return {
+          ok: false,
+          note,
+          keyless: false,
+          count: 0,
+          source: "" as const,
+          fallbackUsed: false,
+          keenableError: "",
+          parallelEndpoint: "",
+        };
       }
     },
   }),
@@ -21168,7 +21608,7 @@ async function vbFetchPublicPage(db: DB, url: string): Promise<VbFetched> {
         desc = (item.description || "").trim().slice(0, 4000);
         excerpt = item.content.trim().length >= 40 ? item.content.trim().slice(0, 6000) : "";
         notes.push(
-          `已用九尾搜索通道（Keenable${r.keyless ? "免 Key 限速档" : "已填 Key"}）抓到公开页正文`,
+          `已用九尾搜索通道（${searchSourceLabel(r)}）抓到公开页正文`,
         );
       } else {
         notes.push("搜索通道抓取也没拿到正文");

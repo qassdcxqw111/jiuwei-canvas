@@ -2232,7 +2232,7 @@ function TopicPoolPanel({ mode, onPick }: { mode: "manhua" | "short"; onPick: (i
             </li>
           ))}
         </ul>
-      ) : <p className="mt-1 text-sm text-[var(--dim)]">池子还空着，点刷新用 Keenable 搜短剧/漫剧榜单热点进池。</p>}
+      ) : <p className="mt-1 text-sm text-[var(--dim)]">池子还空着，点刷新用搜索通道（Keenable 排第一、失败切 Parallel 免Key兜底）搜短剧/漫剧榜单热点进池。</p>}
     </div>
   );
 }
