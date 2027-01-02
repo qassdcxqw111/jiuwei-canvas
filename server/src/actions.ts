@@ -20321,6 +20321,1178 @@ return JSON.stringify(out);
 } catch { return "{}"; }
 }
 
+/* ============ 视频链接拆解模仿（2027-01-02） ============
+   用户原话：「再做一个把视频链接丢上去，你自己一对一自己拆写，
+   模仿修改」。粘贴抖音/B站/快手等视频链接（或整段分享文案，
+   自动提取 URL；也可手动补标题/文案/字幕兜底）→ 只用公开方式
+   解析标题/文案/章节，拿不到如实标注「未拿到」+ 证据等级
+   （A=公开页面直接拿到标题文案；B=仅链接/平台/ID 元信息；
+   C=仅用户手填文本），绝不编造原视频内容/台词/播放数据 →
+   AI 拆解（钩子/节奏/分镜段落/台词功能/画风/卡点/结尾留钩，
+   台词只概括功能不抄原文）→ 一对一模仿改写成原创（段落数/
+   时长占比/钩子位置逐段对应，换题材换人物换场景、台词全原创，
+   全员成年、去军事化、默认 3D 国漫可选 24 种画风、不生成
+   封面）→ 一键落画布节点 / 存懒人草稿。记录存 jj_kit_records
+   kind=video_breakdown（无新表无迁移），存量项目/节点/连线/
+   技能/通道配置一律不动；分镜图节点只建不生成，出图审核关
+   不变。AI 通道：已配置的免费对话供应商优先（沿用现有顺序与
+   故障转移口径、免Key兜底不参与防泄露），失败自动切九尾内置
+   推理；不新增需要用户填 Key 的通道，付费/未知价对话供应商
+   不调用。 */
+const vbParsedSchema = z.object({
+  url: z.string().max(2000),
+  platform: z.string().max(40),
+  videoId: z.string().max(120),
+  shareText: z.string().max(2000),
+  fetchedTitle: z.string().max(500),
+  fetchedDesc: z.string().max(4000),
+  fetchedExcerpt: z.string().max(8000),
+  chapters: z.array(z.string().max(200)).max(40),
+  durationSec: z.number().nullable(),
+  manualTitle: z.string().max(200),
+  manualText: z.string().max(20000),
+  evidenceLevel: z.enum(["A", "B", "C"]),
+  evidenceNote: z.string().max(1000),
+  missing: z.array(z.string().max(60)).max(12),
+  parseNote: z.string().max(2000),
+  sourceTitle: z.string().max(500),
+});
+const vbBreakdownSchema = z.object({
+  hook: z.string().min(1).max(800),
+  rhythm: z.string().min(1).max(1200),
+  styleGuess: z.string().min(1).max(600),
+  dialogueFunction: z.string().min(1).max(800),
+  turningPoints: z.array(z.string().max(300)).min(1).max(10),
+  endingHook: z.string().min(1).max(800),
+  confidenceNote: z.string().max(800),
+});
+const vbRewriteSchema = z.object({
+  newTitle: z.string().min(1).max(80),
+  newHook: z.string().min(1).max(800),
+  genre: z.string().min(1).max(120),
+  characters: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(40),
+        role: z.string().max(200),
+        look: z.string().max(500),
+        traits: z.string().max(300),
+      }),
+    )
+    .min(1)
+    .max(6),
+  complianceNote: z.string().max(800),
+});
+const vbSegmentSchema = z.object({
+  timeRange: z.string().max(60),
+  durationShare: z.number().min(0).max(100),
+  originalBeat: z.string().min(1).max(800),
+  originalShot: z.string().max(500),
+  originalDialogueFunction: z.string().max(500),
+  hookPoint: z.string().max(500),
+  rewriteScene: z.string().max(300),
+  rewriteVisual: z.string().min(1).max(1000),
+  rewriteDialogue: z.string().max(600),
+  rewriteDurationSec: z.number().min(1).max(120),
+  cardPoint: z.string().max(500),
+});
+const vbDataSchema = z.object({
+  parsed: vbParsedSchema,
+  breakdown: vbBreakdownSchema,
+  rewrite: vbRewriteSchema,
+  segments: z.array(vbSegmentSchema).min(1).max(16),
+  style: z.string().max(40),
+  targetGenre: z.string().max(120),
+  durationSec: z.number(),
+  channelUsed: z.string().max(300),
+  canvasProjectId: z.number().nullable(),
+  lazyRunId: z.number().nullable(),
+  lazyProjectId: z.number().nullable(),
+  note: z.string().max(2000),
+});
+type VbParsed = z.infer<typeof vbParsedSchema>;
+type VbData = z.infer<typeof vbDataSchema>;
+const vbAiSchema = z.object({
+  breakdown: vbBreakdownSchema,
+  rewrite: vbRewriteSchema,
+  segments: z.array(vbSegmentSchema).min(3).max(12),
+});
+const vbRecordSchema = z.object({
+  id: z.number(),
+  title: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  data: vbDataSchema,
+});
+
+function vbExtractUrls(input: string): string[] {
+  const found: string[] = [];
+  const push = (raw: string) => {
+    let u = raw.trim().replace(/[，。；、）)」】"'’”]+$/g, "");
+    u = u.replace(/[.,;:!?]+$/g, "");
+    if (!/^https?:\/\//i.test(u)) u = `https://${u}`;
+    try {
+      const parsed = new URL(u);
+      if (!/^https?:$/.test(parsed.protocol)) return;
+      const href = parsed.href;
+      if (!found.includes(href)) found.push(href);
+    } catch {
+      /* 不是合法网址就跳过，不猜 */
+    }
+  };
+  for (const m of input.matchAll(/https?:\/\/[^\s<>"'，。；、）)」】]+/gi))
+    push(m[0]);
+  if (found.length === 0) {
+    for (const m of input.matchAll(
+      /(?:v\.douyin\.com|www\.iesdouyin\.com|b23\.tv|www\.bilibili\.com|m\.bilibili\.com|v\.kuaishou\.com|www\.kuaishou\.com|xhslink\.com|www\.xiaohongshu\.com)\/[^\s<>"'，。；、）)」】]+/gi,
+    ))
+      push(m[0]);
+  }
+  return found.slice(0, 3);
+}
+
+function vbPlatformOf(url: string): string {
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return "未知平台";
+  }
+  if (host.includes("douyin")) return "抖音";
+  if (host.includes("bilibili") || host === "b23.tv") return "B站";
+  if (host.includes("kuaishou")) return "快手";
+  if (host.includes("xiaohongshu") || host.includes("xhslink")) return "小红书";
+  if (host.includes("youtube") || host === "youtu.be") return "YouTube";
+  if (host.includes("weibo")) return "微博";
+  return host.replace(/^www\./, "");
+}
+
+function vbVideoIdOf(url: string): string {
+  const bv = url.match(/\b(BV[0-9A-Za-z]{6,})\b/);
+  if (bv?.[1]) return bv[1];
+  const av = url.match(/\/av(\d+)/i);
+  if (av?.[1]) return `av${av[1]}`;
+  const patterns = [
+    /\/video\/(\d{6,})/,
+    /\/short-video\/([\w-]+)/,
+    /\/explore\/([\w-]+)/,
+    /[?&]v=([\w-]+)/,
+    /youtu\.be\/([\w-]+)/,
+    /\/status\/(\d+)/,
+  ];
+  for (const re of patterns) {
+    const m = url.match(re);
+    if (m?.[1]) return m[1].slice(0, 80);
+  }
+  try {
+    const u = new URL(url);
+    const seg = u.pathname.split("/").filter(Boolean).pop() ?? "";
+    return seg.slice(0, 80);
+  } catch {
+    return "";
+  }
+}
+
+function vbShareTextOf(input: string, urls: string[]): string {
+  let text = input;
+  for (const u of urls) text = text.split(u).join(" ");
+  text = text
+    .replace(/https?:\/\/[^\s，。；、）)」】]+/gi, " ")
+    .replace(
+      /(复制打开抖音|复制此链接|打开抖音|打开快手|打开哔哩哔哩|看看[^，。；\n]{0,30}的作品|长按复制[^，。；\n]*|复制链接[^，。；\n]*|看看这个作品|看看[^，。；\n]{0,20}的作品)/g,
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .replace(/^[，。；、,.\s]+|[，。；、,.\s]+$/g, "")
+    .trim();
+  return /[\u4e00-\u9fffA-Za-z0-9]/.test(text) ? text.slice(0, 2000) : "";
+}
+
+function vbDecodeEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h: string) =>
+      String.fromCharCode(parseInt(h, 16)),
+    )
+    .trim();
+}
+
+function vbMetaContent(html: string, key: string): string {
+  const esc = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const patterns = [
+    new RegExp(
+      `<meta[^>]+(?:property|name)=["']${esc}["'][^>]+content=["']([^"']*)["']`,
+      "i",
+    ),
+    new RegExp(
+      `<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${esc}["']`,
+      "i",
+    ),
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m?.[1]?.trim()) return vbDecodeEntities(m[1]);
+  }
+  return "";
+}
+
+function vbChaptersOf(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(
+    /(?:^|\n)\s*((?:\d{1,2}:)?\d{1,2}:\d{2})\s+([^\n]{2,60})/g,
+  )) {
+    const line = `${m[1]} ${m[2]?.trim() ?? ""}`.trim();
+    if (line && !out.includes(line)) out.push(line.slice(0, 200));
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+/* 平台通用站名不是视频标题：抖音登录墙/脚本页只回站名，
+   不能算证据 A，必须降级如实标注未拿到。 */
+function vbIsGenericTitle(title: string): boolean {
+  const t = title.trim();
+  return (
+    !t ||
+    /^抖音[-—·]/.test(t) ||
+    /^快手([-—·]|$)/.test(t) ||
+    /^小红书([-—·]|$)/.test(t) ||
+    /^哔哩哔哩/.test(t) ||
+    /^bilibili$/i.test(t) ||
+    /^youtube$/i.test(t) ||
+    /记录美好生活|记录世界记录你/.test(t)
+  );
+}
+
+interface VbFetched {
+  title: string;
+  desc: string;
+  excerpt: string;
+  chapters: string[];
+  durationSec: number | null;
+  note: string;
+}
+
+/* 公开页面解析：先直连抓公开 HTML 的 og/meta（12 秒超时），
+   拿不到标题再走已有 Keenable 搜索通道抓正文。只读公开页，
+   不登录、不绕验证码、不调平台私有接口；失败如实记录原因。 */
+async function vbFetchPublicPage(db: DB, url: string): Promise<VbFetched> {
+  const notes: string[] = [];
+  let title = "";
+  let desc = "";
+  let excerpt = "";
+  let durationSec: number | null = null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12_000);
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+      },
+    });
+    if (!res.ok) {
+      notes.push(`直连公开页返回 HTTP ${res.status}`);
+    } else {
+      const html = (await res.text()).slice(0, 900_000);
+      title =
+        vbMetaContent(html, "og:title") ||
+        vbMetaContent(html, "twitter:title") ||
+        vbDecodeEntities(html.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] ?? "");
+      desc =
+        vbMetaContent(html, "og:description") ||
+        vbMetaContent(html, "description") ||
+        vbMetaContent(html, "twitter:description");
+      const durRaw =
+        vbMetaContent(html, "og:video:duration") ||
+        vbMetaContent(html, "video:duration");
+      const durNum = Number(durRaw);
+      if (Number.isFinite(durNum) && durNum >= 5 && durNum <= 7200)
+        durationSec = Math.round(durNum);
+      if (durationSec == null) {
+        const m = html.match(/"duration"\s*:\s*(\d{1,6})/);
+        const n = Number(m?.[1] ?? 0);
+        if (n >= 5 && n <= 7200) durationSec = n;
+      }
+      if (vbIsGenericTitle(title)) title = "";
+      excerpt = vbDecodeEntities(
+        html
+          .replace(/<script[\s\S]*?<\/script>/gi, " ")
+          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<[^>]+>/g, " ")
+          .replace(/\s+/g, " "),
+      ).slice(0, 4000);
+      if (title) notes.push("已直连公开页面拿到标题/文案（og/meta）");
+      else notes.push("直连公开页没拿到标题（多半是登录墙或脚本渲染）");
+    }
+  } catch (e) {
+    notes.push(
+      `直连公开页失败：${e instanceof Error && e.name === "AbortError" ? "12 秒超时" : e instanceof Error ? e.message : String(e)}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!title && !desc) {
+    try {
+      const cfg = await loadSearchConfig(db);
+      const r = await keenableFetch(cfg, [url]);
+      const item = r.items[0];
+      if (item && (!vbIsGenericTitle(item.title) || item.description.trim() || item.content.trim().length >= 40)) {
+        title = vbIsGenericTitle(item.title) ? "" : item.title.trim().slice(0, 500);
+        desc = (item.description || "").trim().slice(0, 4000);
+        excerpt = item.content.trim().length >= 40 ? item.content.trim().slice(0, 6000) : "";
+        notes.push(
+          `已用九尾搜索通道（Keenable${r.keyless ? "免 Key 限速档" : "已填 Key"}）抓到公开页正文`,
+        );
+      } else {
+        notes.push("搜索通道抓取也没拿到正文");
+      }
+    } catch (e) {
+      notes.push(
+        `搜索通道抓取失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+  const chapters = vbChaptersOf(`${desc}\n${excerpt}`);
+  return {
+    title: title.slice(0, 500),
+    desc: desc.slice(0, 4000),
+    excerpt: excerpt.slice(0, 8000),
+    chapters,
+    durationSec,
+    note: notes.join("；"),
+  };
+}
+
+async function vbParseLink(
+  db: DB,
+  input: string,
+  manualTitle: string,
+  manualText: string,
+): Promise<VbParsed> {
+  const urls = vbExtractUrls(input);
+  const url = urls[0] ?? "";
+  const shareText = vbShareTextOf(input, urls);
+  if (!url && !manualTitle.trim() && !manualText.trim() && !shareText) {
+    throw new Error(
+      "没找到视频链接，也没有手填文案。请把抖音/B站/快手的分享文案整段粘贴进来（会自动提取链接），或者在下方手动填标题/文案/字幕再拆。",
+    );
+  }
+  const platform = url ? vbPlatformOf(url) : "手动文案";
+  const videoId = url ? vbVideoIdOf(url) : "";
+  let fetched: VbFetched = {
+    title: "",
+    desc: "",
+    excerpt: "",
+    chapters: [],
+    durationSec: null,
+    note: url ? "" : "没有链接，未抓公开页",
+  };
+  if (url) fetched = await vbFetchPublicPage(db, url);
+  const manualChapters = vbChaptersOf(manualText);
+  const chapters = [...new Set([...fetched.chapters, ...manualChapters])].slice(0, 30);
+  const hasFetched = !!(fetched.title || fetched.desc);
+  const hasManual = !!(manualTitle.trim() || manualText.trim());
+  const evidenceLevel: "A" | "B" | "C" = hasFetched
+    ? "A"
+    : hasManual
+      ? "C"
+      : "B";
+  const evidenceNote =
+    evidenceLevel === "A"
+      ? "证据等级 A：公开页面直接拿到标题/文案，拆解以公开文案为准；画面与台词细节未拿到，不编造。"
+      : evidenceLevel === "C"
+        ? "证据等级 C：公开页没拿到标题文案，拆解只依据你手填的标题/文案/字幕；没写到的内容一律标未拿到。"
+        : "证据等级 B：只拿到链接、平台与视频 ID 等元信息（分享文案未核实），公开页标题文案未拿到；拆解只能按题材与结构模板推测并明确标注，想拆准请在下方手动补标题/文案/字幕。";
+  const missing: string[] = [];
+  if (!fetched.title && !manualTitle.trim()) missing.push("标题未拿到");
+  if (!fetched.desc && !manualText.trim()) missing.push("文案/简介未拿到");
+  if (chapters.length === 0) missing.push("章节未拿到");
+  if (fetched.durationSec == null) missing.push("原视频时长未拿到");
+  missing.push("画面细节未拿到（不看原片不编造）");
+  missing.push("原台词未拿到（只概括功能，不抄原文）");
+  if (!/播放量|点赞数/.test(fetched.desc)) missing.push("播放/点赞数据未拿到（不编造）");
+  const sourceTitle =
+    manualTitle.trim() ||
+    fetched.title ||
+    (shareText && shareText.length <= 80 ? shareText : "") ||
+    `${platform}视频（标题未拿到）`;
+  const parseNote = [
+    url ? `已从粘贴内容提取链接（${platform}${videoId ? ` · ID ${videoId}` : ""}）` : "没有提取到链接，按手填文案拆",
+    fetched.note,
+    evidenceLevel === "B"
+      ? "下一步：换一条能公开打开的链接，或在下方手动粘贴标题/文案/字幕，证据等级会升到 C，拆得更准。"
+      : "可以开始拆解；拆解结果可编辑，改写稿与原视频逐段对应但题材人物台词全原创。",
+  ]
+    .filter(Boolean)
+    .join("。");
+  return {
+    url,
+    platform,
+    videoId,
+    shareText,
+    fetchedTitle: fetched.title,
+    fetchedDesc: fetched.desc,
+    fetchedExcerpt: hasFetched ? fetched.excerpt : "",
+    chapters,
+    durationSec: fetched.durationSec,
+    manualTitle: manualTitle.trim(),
+    manualText: manualText.trim(),
+    evidenceLevel,
+    evidenceNote,
+    missing,
+    parseNote,
+    sourceTitle: sourceTitle.slice(0, 500),
+  };
+}
+
+function vbAiPrompt(
+  parsed: VbParsed,
+  style: string,
+  targetGenre: string,
+  durationSec: number,
+  skillBlock: string,
+): string {
+  const styleDef = styleByName(style);
+  const segTarget = Math.max(5, Math.min(8, Math.round(durationSec / 15)));
+  return [
+    "你是九尾的视频拆解与原创改写导演。任务：拆解一条参考视频的结构，再一对一模仿改写成原创版本。",
+    `证据等级：${parsed.evidenceLevel}。${parsed.evidenceNote}`,
+    `平台：${parsed.platform}${parsed.videoId ? `；视频ID：${parsed.videoId}` : ""}${parsed.url ? `；链接：${parsed.url}` : ""}`,
+    parsed.fetchedTitle ? `公开页标题：${parsed.fetchedTitle}` : "公开页标题：未拿到",
+    parsed.fetchedDesc ? `公开页文案/简介：${parsed.fetchedDesc}` : "公开页文案：未拿到",
+    parsed.shareText ? `用户粘贴的分享文案（未核实，只作线索）：${parsed.shareText}` : "",
+    parsed.manualTitle ? `用户手填标题：${parsed.manualTitle}` : "",
+    parsed.manualText
+      ? `用户手填文案/字幕（只概括台词功能，绝不抄原文台词进改写）：\n${parsed.manualText.slice(0, 12000)}`
+      : "",
+    parsed.chapters.length ? `章节线索：${parsed.chapters.join("；")}` : "章节：未拿到",
+    parsed.durationSec ? `原视频时长约 ${parsed.durationSec} 秒（公开页元信息）` : "原视频时长：未拿到",
+    parsed.fetchedExcerpt && parsed.evidenceLevel === "A"
+      ? `公开页正文摘录（只作结构线索）：${parsed.fetchedExcerpt.slice(0, 1500)}`
+      : "",
+    `未拿到清单：${parsed.missing.join("、")}。这些一律不要编造；拆解里涉及未知处写「未拿到/无法判断」，证据 B/C 时分镜段落是按题材与通用结构推测，必须在 confidenceNote 里明说推测口径。`,
+    skillBlock ? `可参考的拆解方法技能（只学方法，与下面铁律冲突时以铁律为准）：\n${skillBlock.slice(0, 2000)}` : "",
+    `改写要求：目标时长约 ${durationSec} 秒；画风「${style}」${styleDef ? `（锚点：${styleDef.anchor}；负面：${styleDef.negative}）` : ""}；${targetGenre ? `换成题材：${targetGenre}` : "换一个与原视频不同的题材（不要同题材换皮）"}。`,
+    `产出 segments 共 ${segTarget} 段左右（5-8 段），每字段精简：拆解字段各≤120字、画面≤140字、台词≤60字、人物外观≤100字，不要长篇：每段同时写原段拆解（originalBeat 段落功能/节奏、originalShot 景别运镜推测或未拿到、originalDialogueFunction 台词功能只概括不抄原文、hookPoint 本段钩子/卡点位置、timeRange 与 durationShare 时长占比）与改写段（rewriteScene 新场景、rewriteVisual 新画面可直接出图、rewriteDialogue 全原创台词口语化、rewriteDurationSec 本段秒数、cardPoint 本段卡点/转折）。段落顺序、钩子位置、时长占比与原结构一一对应；各段 rewriteDurationSec 合计贴近 ${durationSec} 秒，durationShare 合计约 100。`,
+    "breakdown 写：hook 开头钩子、rhythm 节奏结构、styleGuess 原画风判断（拿不到就写未拿到并给推测口径）、dialogueFunction 台词功能总述、turningPoints 卡点/转折点清单、endingHook 结尾留钩、confidenceNote 证据与推测说明。",
+    "rewrite 写：newTitle 新标题、newHook 新开头钩子（前3秒）、genre 新题材、characters 人物设定要点（名字/角色/外观锁/性格，全部成年并写明成年年龄感）、complianceNote 合规自查。",
+    "原创与合规铁律：换题材、换人物、换场景、台词全部原创重写；不抄原文台词、不复刻具体 IP/角色/品牌/原标题句式；全员成年；去军事化（无军装军衔军事符号武器崇拜）；避未成年、血腥特写、擦边、拜金、迷信；冲突靠证据/手艺/守护/误会澄清解决；不生成封面相关内容；画面提示词写无文字无字幕无水印。",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/* 免费对话通道优先：只试已配置的免费供应商（现有顺序），
+   免Key兜底（Kilo）不参与防提示词泄露，付费/未知价不调用；
+   全部失败由调用方切内置推理。单次超时受总预算约束。 */
+async function vbTryFreeChat(
+  db: DB,
+  prompt: string,
+): Promise<{ out: z.infer<typeof vbAiSchema>; channelUsed: string } | { error: string }> {
+  const providers = await extProviders(db, "chat");
+  const free = providers
+    .filter(
+      (c) =>
+        !c.fallbackOnly &&
+        c.model &&
+        isFreeExtProvider(c) &&
+        !isQuotaExhaustedNote(c.providerNote),
+    )
+    .slice(0, 2);
+  if (free.length === 0)
+    return { error: "没有可用的免费对话通道（未配置或额度耗尽）" };
+  const failures: string[] = [];
+  const deadline = Date.now() + 45_000;
+  for (const cfg of free) {
+    const remain = deadline - Date.now();
+    if (remain < 8_000) break;
+    const label = `${cfg.providerName || "免费通道"} · ${cfg.model}`;
+    try {
+      const res = await extFetch(
+        `${cfg.baseUrl}/chat/completions`,
+        cfg,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: cfg.model,
+            temperature: 0.7,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "你是九尾的视频拆解与原创改写导演。只输出一个 JSON 对象，不要解释、不要代码围栏。字段：breakdown{hook,rhythm,styleGuess,dialogueFunction,turningPoints[],endingHook,confidenceNote}、rewrite{newTitle,newHook,genre,characters[{name,role,look,traits}],complianceNote}、segments[{timeRange,durationShare,originalBeat,originalShot,originalDialogueFunction,hookPoint,rewriteScene,rewriteVisual,rewriteDialogue,rewriteDurationSec,cardPoint}]。所有字符串用中文。",
+              },
+              { role: "user", content: prompt },
+            ],
+          }),
+        },
+        Math.min(35_000, remain),
+      );
+      if (!res.ok) throw new Error(await extHttpErrorText(res));
+      const data = (await res.json()) as {
+        choices?: { message?: { content?: unknown } }[];
+      };
+      const content = data.choices?.[0]?.message?.content;
+      const text =
+        typeof content === "string"
+          ? content
+          : Array.isArray(content)
+            ? content
+                .map((p) =>
+                  p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string"
+                    ? ((p as { text: string }).text as string)
+                    : "",
+                )
+                .join("")
+            : "";
+      if (!text.trim()) throw new Error("回复正文为空");
+      const jsonText = text
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      const start = jsonText.indexOf("{");
+      const end = jsonText.lastIndexOf("}");
+      if (start < 0 || end <= start) throw new Error("回复不是 JSON");
+      const out = vbAiSchema.parse(JSON.parse(jsonText.slice(start, end + 1)));
+      return { out, channelUsed: `免费对话通道 ${label}` };
+    } catch (e) {
+      failures.push(`${label}：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { error: failures.join("；").slice(0, 600) || "免费通道超时" };
+}
+
+async function vbGetRecordRow(db: DB, id: number): Promise<KitRecordRow> {
+  const rows = await db
+    .select()
+    .from(schema.jjKitRecords)
+    .where(
+      and(
+        eq(schema.jjKitRecords.id, id),
+        eq(schema.jjKitRecords.kind, "video_breakdown"),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("拆解记录不存在（可能已删除）");
+  return row;
+}
+
+function vbRecordOut(row: KitRecordRow): z.infer<typeof vbRecordSchema> {
+  const parsed = vbDataSchema.safeParse(kitData(row));
+  if (!parsed.success)
+    throw new Error(
+      `拆解记录数据损坏，无法回读（${parsed.error.issues.map((i) => i.path.join(".")).slice(0, 5).join("、")}）`,
+    );
+  return {
+    id: row.id,
+    title: row.title,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    data: parsed.data,
+  };
+}
+
+function vbBreakdownText(data: VbData): string {
+  const p = data.parsed;
+  const b = data.breakdown;
+  return [
+    `【视频链接拆解】${p.sourceTitle}`,
+    p.url ? `来源：${p.platform} ${p.url}` : `来源：${p.platform}（手填文案）`,
+    p.evidenceNote,
+    `未拿到：${p.missing.join("、")}`,
+    "",
+    `开头钩子：${b.hook}`,
+    `节奏结构：${b.rhythm}`,
+    `画风判断：${b.styleGuess}`,
+    `台词功能：${b.dialogueFunction}`,
+    `卡点/转折：${b.turningPoints.join("；")}`,
+    `结尾留钩：${b.endingHook}`,
+    b.confidenceNote ? `证据说明：${b.confidenceNote}` : "",
+    "",
+    "逐段对应（原结构 → 原创改写）：",
+    ...data.segments.map(
+      (s, i) =>
+        `第${i + 1}段 ${s.timeRange}（占比约${s.durationShare}%）：原段功能「${s.originalBeat}」→ 改写「${s.rewriteScene}：${s.rewriteVisual}」台词「${s.rewriteDialogue}」约${s.rewriteDurationSec}秒，卡点「${s.cardPoint}」`,
+    ),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function vbRewriteText(data: VbData): string {
+  const r = data.rewrite;
+  return [
+    `《${r.newTitle}》原创改写稿（画风：${data.style}，题材：${r.genre}）`,
+    `新钩子：${r.newHook}`,
+    "",
+    "人物设定：",
+    ...r.characters.map(
+      (c) => `- ${c.name}（${c.role}）：${c.look}；${c.traits}`,
+    ),
+    "",
+    "分段脚本：",
+    ...data.segments.map(
+      (s, i) =>
+        `第${i + 1}段（约${s.rewriteDurationSec}秒）场景：${s.rewriteScene}\n画面：${s.rewriteVisual}\n台词：${s.rewriteDialogue || "（无台词，靠画面与音效）"}\n卡点：${s.cardPoint}`,
+    ),
+    "",
+    `合规自查：${r.complianceNote}`,
+    "铁律：全员成年、去军事化、台词全原创、不复刻原 IP/角色/品牌、不生成封面；出图先经用户审核再批量/定版。",
+  ].join("\n");
+}
+
+const videoBreakdownActions = {
+  jjVideoBreakdownParse: defineAction({
+    description:
+      "视频链接拆解模仿·解析：从粘贴的分享文案自动提取抖音/B站/快手等视频链接，只用公开方式解析标题/文案/章节/时长，拿不到如实标注未拿到与证据等级 A/B/C，绝不编造原视频内容与数据；也可手动补标题/文案/字幕兜底。",
+    request: z.object({
+      input: z.string().trim().max(4000).default(""),
+      manualTitle: z.string().trim().max(200).default(""),
+      manualText: z.string().trim().max(20000).default(""),
+    }),
+    response: z.object({ parsed: vbParsedSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const parsed = await vbParseLink(
+        db,
+        args.input,
+        args.manualTitle,
+        args.manualText,
+      );
+      return { parsed };
+    },
+  }),
+
+  jjVideoBreakdownAnalyze: defineAction({
+    description:
+      "视频链接拆解模仿·拆解改写：解析链接证据后用已配置的免费对话通道优先拆解（钩子/节奏/分镜段落/台词功能/画风/卡点/结尾留钩，台词只概括功能不抄原文），失败自动切九尾内置推理；逐段一对一对应原结构改写成原创（换题材换人物换场景、台词全原创、全员成年、去军事化、默认3D国漫可选24种画风、不生成封面），结果落库可编辑回看。",
+    request: z.object({
+      input: z.string().trim().max(4000).default(""),
+      manualTitle: z.string().trim().max(200).default(""),
+      manualText: z.string().trim().max(20000).default(""),
+      style: z.enum(LAZY_STYLES).default("3D国漫"),
+      targetGenre: z.string().trim().max(120).default(""),
+      durationSec: z.number().int().min(15).max(300).default(90),
+    }),
+    response: z.object({ record: vbRecordSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const parsed = await vbParseLink(
+        db,
+        args.input,
+        args.manualTitle,
+        args.manualText,
+      );
+      const skillRows = await db
+        .select()
+        .from(schema.jjSkills)
+        .where(eq(schema.jjSkills.enabled, 1));
+      const picked = autoPickSkills(
+        skillRows,
+        "逆向拆解 参考视频 分镜 复刻镜头",
+        { max: 1 },
+      );
+      const skillBlock = buildJjSkillBlock(picked.skills).block;
+      const prompt = vbAiPrompt(
+        parsed,
+        args.style,
+        args.targetGenre,
+        args.durationSec,
+        skillBlock,
+      );
+      let out: z.infer<typeof vbAiSchema>;
+      let channelUsed = "";
+      const free = await vbTryFreeChat(db, prompt);
+      if ("out" in free) {
+        out = free.out;
+        channelUsed = free.channelUsed;
+      } else {
+        out = await inferenceComplete(ctx, prompt, {
+          system:
+            "你是九尾的视频拆解与原创改写导演。只输出结构化成品：拆解只依据给定证据，未知处明说未拿到；改写逐段对应原结构但题材人物场景台词全原创，全员成年、去军事化。",
+          schema: vbAiSchema,
+          timeout_secs: 65,
+        });
+        channelUsed = `九尾内置推理（免费对话通道不可用：${free.error}）`.slice(0, 280);
+      }
+      const rewriteHay = `${out.rewrite.newTitle}\n${out.rewrite.newHook}\n${out.segments.map((s) => `${s.rewriteVisual} ${s.rewriteDialogue}`).join("\n")}`;
+      const redHits = [
+        "军装", "军衔", "司令", "军令", "未成年", "小学生", "初中生", "高中生",
+        "血腥", "擦边", "裸露",
+      ].filter((w) => rewriteHay.includes(w));
+      const note = [
+        `证据等级 ${parsed.evidenceLevel}；通道：${channelUsed}`,
+        picked.skills.length
+          ? `参考技能：${picked.skills.map((s) => s.name).join("、")}`
+          : "",
+        redHits.length
+          ? `合规自查提醒：改写稿检出「${redHits.join("、")}」，请编辑改掉再落画布/生成。`
+          : "合规自查未检出军事/未成年/血腥/擦边词。",
+      ]
+        .filter(Boolean)
+        .join("。");
+      const data: VbData = {
+        parsed,
+        breakdown: out.breakdown,
+        rewrite: out.rewrite,
+        segments: out.segments,
+        style: args.style,
+        targetGenre: args.targetGenre,
+        durationSec: args.durationSec,
+        channelUsed,
+        canvasProjectId: null,
+        lazyRunId: null,
+        lazyProjectId: null,
+        note,
+      };
+      data.note = data.note.slice(0, 1900);
+      vbDataSchema.parse(data);
+      const id = await kitInsertRecord(
+        db,
+        "video_breakdown",
+        out.rewrite.newTitle.slice(0, 160),
+        null,
+        data as unknown as Record<string, unknown>,
+      );
+      if (!id) throw new Error("拆解记录保存失败");
+      ctx.invalidateQueries();
+      return { record: vbRecordOut(await vbGetRecordRow(db, id)) };
+    },
+  }),
+
+  jjVideoBreakdownList: defineAction({
+    description:
+      "视频链接拆解模仿·历史列表：回链接平台、证据等级、新标题与时间，不拉全文；点开走 jjVideoBreakdownGet。",
+    request: z.object({}),
+    response: z.object({
+      records: z.array(
+        z.object({
+          id: z.number(),
+          title: z.string(),
+          sourceTitle: z.string(),
+          platform: z.string(),
+          url: z.string(),
+          evidenceLevel: z.string(),
+          canvasProjectId: z.number().nullable(),
+          lazyRunId: z.number().nullable(),
+          createdAt: z.string(),
+          updatedAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await kitRecords(db, "video_breakdown");
+      return {
+        records: rows.slice(0, 100).map((r) => {
+          const d = vbDataSchema.safeParse(kitData(r));
+          return {
+            id: r.id,
+            title: r.title,
+            sourceTitle: d.success ? d.data.parsed.sourceTitle : r.title,
+            platform: d.success ? d.data.parsed.platform : "",
+            url: d.success ? d.data.parsed.url : "",
+            evidenceLevel: d.success ? d.data.parsed.evidenceLevel : "",
+            canvasProjectId: d.success ? d.data.canvasProjectId : null,
+            lazyRunId: d.success ? d.data.lazyRunId : null,
+            createdAt: r.createdAt.toISOString(),
+            updatedAt: r.updatedAt.toISOString(),
+          };
+        }),
+      };
+    },
+  }),
+
+  jjVideoBreakdownGet: defineAction({
+    description: "视频链接拆解模仿·回看一条记录全文：解析证据、拆解、改写与逐段对应。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ record: vbRecordSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      return { record: vbRecordOut(await vbGetRecordRow(db, args.id)) };
+    },
+  }),
+
+  jjVideoBreakdownSave: defineAction({
+    description:
+      "视频链接拆解模仿·保存编辑：拆解、改写与逐段内容可编辑后落库，刷新不丢；不改解析证据与来源链接。",
+    request: z.object({
+      id: z.number(),
+      style: z.enum(LAZY_STYLES),
+      breakdown: vbBreakdownSchema,
+      rewrite: vbRewriteSchema,
+      segments: z.array(vbSegmentSchema).min(1).max(16),
+    }),
+    response: z.object({ record: vbRecordSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const row = await vbGetRecordRow(db, args.id);
+      const prev = vbRecordOut(row).data;
+      const data: VbData = {
+        ...prev,
+        style: args.style,
+        breakdown: args.breakdown,
+        rewrite: args.rewrite,
+        segments: args.segments,
+      };
+      await kitUpdateRecord(
+        db,
+        args.id,
+        data as unknown as Record<string, unknown>,
+        args.rewrite.newTitle.slice(0, 160),
+      );
+      ctx.invalidateQueries();
+      return { record: vbRecordOut(await vbGetRecordRow(db, args.id)) };
+    },
+  }),
+
+  jjVideoBreakdownDelete: defineAction({
+    description: "视频链接拆解模仿·删除一条拆解记录（已落画布的节点与懒人草稿不受影响）。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await vbGetRecordRow(db, args.id);
+      await db
+        .delete(schema.jjKitRecords)
+        .where(eq(schema.jjKitRecords.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjVideoBreakdownToCanvas: defineAction({
+    description:
+      "视频链接拆解模仿·落到画布：把拆解总览、原创改写脚本、人物设定与逐段分镜脚本/分镜图节点连线展开落到新项目（或指定现有项目右侧，不覆盖存量节点）；分镜图只建节点不自动生成，生成后仍先审图，参考门禁角色≤2+场景1+道具1不变。",
+    request: z.object({
+      id: z.number(),
+      projectId: z.number().nullable().default(null),
+    }),
+    response: z.object({
+      projectId: z.number(),
+      projectName: z.string(),
+      nodeCount: z.number(),
+      edgeCount: z.number(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const row = await vbGetRecordRow(db, args.id);
+      const data = vbRecordOut(row).data;
+      let projectId = args.projectId ?? 0;
+      let projectName = "";
+      if (projectId > 0) {
+        const p = await kitProject(db, projectId);
+        projectName = p.name;
+      } else {
+        projectName = `《${data.rewrite.newTitle}》视频拆解模仿`.slice(0, 60);
+        const inserted = await db
+          .insert(schema.jjProjects)
+          .values({ name: projectName })
+          .returning({ id: schema.jjProjects.id });
+        projectId = inserted[0]?.id ?? 0;
+        if (!projectId) throw new Error("画布项目创建失败");
+      }
+      const place = await kitPlace(db, projectId);
+      const baseX = place.x;
+      const baseY = 80;
+      let z = place.z;
+      let nodeCount = 0;
+      let edgeCount = 0;
+      const createNode = async (v: {
+        kind: "text" | "image";
+        title: string;
+        prompt: string;
+        content: string;
+        x: number;
+        y: number;
+        settings: Record<string, string>;
+        timelineOrder: number;
+      }): Promise<number> => {
+        const [ins] = await db
+          .insert(schema.jjNodes)
+          .values({
+            projectId,
+            kind: v.kind,
+            x: v.x,
+            y: v.y,
+            w: v.kind === "image" ? 380 : 360,
+            h: v.kind === "image" ? 300 : 260,
+            z: z++,
+            title: v.title.slice(0, 160),
+            prompt: v.prompt,
+            content: v.content,
+            status: v.kind === "text" && v.content.trim() ? "done" : "idle",
+            settingsJson: JSON.stringify(v.settings),
+            timelineOrder: v.timelineOrder,
+            tagsJson: JSON.stringify(["视频拆解模仿"]),
+          })
+          .returning({ id: schema.jjNodes.id });
+        if (!ins) throw new Error("落画布建节点失败");
+        nodeCount++;
+        return ins.id;
+      };
+      const link = async (from: number, to: number) => {
+        await lazyEnsureEdge(db, projectId, from, to);
+        edgeCount++;
+      };
+      const styleDef = styleByName(data.style);
+      const anchor = effectiveStyleAnchor(data.style, "");
+      const negative = styleDef?.negative ?? "";
+      const breakdownId = await createNode({
+        kind: "text",
+        title: `拆解总览·${data.parsed.sourceTitle}`.slice(0, 80),
+        prompt: data.parsed.url || data.parsed.sourceTitle,
+        content: vbBreakdownText(data),
+        x: baseX,
+        y: baseY,
+        settings: {
+          vbreakId: String(args.id),
+          vbreakRole: "breakdown",
+          evidenceLevel: data.parsed.evidenceLevel,
+        },
+        timelineOrder: 1,
+      });
+      const charactersId = await createNode({
+        kind: "text",
+        title: `人物设定·${data.rewrite.newTitle}`.slice(0, 80),
+        prompt: data.rewrite.characters.map((c) => c.name).join("、"),
+        content: data.rewrite.characters
+          .map((c) => `${c.name}（${c.role}，全员成年）：${c.look}；${c.traits}`)
+          .join("\n"),
+        x: baseX,
+        y: baseY + 320,
+        settings: { vbreakId: String(args.id), vbreakRole: "characters" },
+        timelineOrder: 2,
+      });
+      const scriptId = await createNode({
+        kind: "text",
+        title: `原创改写脚本·${data.rewrite.newTitle}`.slice(0, 80),
+        prompt: data.rewrite.newHook,
+        content: vbRewriteText(data),
+        x: baseX + 460,
+        y: baseY,
+        settings: {
+          vbreakId: String(args.id),
+          vbreakRole: "script",
+          styleName: data.style,
+        },
+        timelineOrder: 3,
+      });
+      await link(breakdownId, scriptId);
+      await link(charactersId, scriptId);
+      const lookText = data.rewrite.characters
+        .slice(0, 2)
+        .map((c) => `${c.name}：${c.look}`)
+        .join("；");
+      for (let i = 0; i < data.segments.length; i++) {
+        const s = data.segments[i] as z.infer<typeof vbSegmentSchema>;
+        const segText = [
+          `第${i + 1}段（约${s.rewriteDurationSec}秒，原结构占比约${s.durationShare}%）`,
+          `场景：${s.rewriteScene}`,
+          `画面：${s.rewriteVisual}`,
+          `台词：${s.rewriteDialogue || "（无台词）"}`,
+          `卡点：${s.cardPoint}`,
+          `对应原段功能：${s.originalBeat}；台词功能：${s.originalDialogueFunction}`,
+        ].join("\n");
+        const segId = await createNode({
+          kind: "text",
+          title: `第${i + 1}段分镜脚本·${s.rewriteScene}`.slice(0, 80),
+          prompt: segText,
+          content: segText,
+          x: baseX + 920,
+          y: baseY + i * 340,
+          settings: {
+            vbreakId: String(args.id),
+            vbreakRole: "segment-script",
+            segment: String(i + 1),
+            durationSec: String(s.rewriteDurationSec),
+          },
+          timelineOrder: 10 + i * 2,
+        });
+        await link(scriptId, segId);
+        const imgId = await createNode({
+          kind: "image",
+          title: `第${i + 1}段分镜图·${s.rewriteScene}`.slice(0, 80),
+          prompt: `${anchor}。${s.rewriteVisual}。场景：${s.rewriteScene}。人物（最多2人入镜）：${lookText}。全员成年，无文字、无字幕、无水印、无logo。避免：${negative}、文字、水印、畸形手指、脸部漂移。参考上限：角色≤2+场景1+道具1。`,
+          content: "",
+          x: baseX + 1400,
+          y: baseY + i * 340,
+          settings: {
+            aspect: "9:16",
+            model: "Muse 图片",
+            styleName: data.style,
+            reviewStatus: "pending",
+            vbreakId: String(args.id),
+            vbreakRole: "shot-image",
+            segment: String(i + 1),
+            durationSec: String(s.rewriteDurationSec),
+            dialogue: s.rewriteDialogue.slice(0, 500),
+            cardPoint: s.cardPoint.slice(0, 300),
+          },
+          timelineOrder: 11 + i * 2,
+        });
+        await link(segId, imgId);
+      }
+      const updated: VbData = { ...data, canvasProjectId: projectId };
+      await kitUpdateRecord(
+        db,
+        args.id,
+        updated as unknown as Record<string, unknown>,
+      );
+      ctx.invalidateQueries();
+      return {
+        projectId,
+        projectName,
+        nodeCount,
+        edgeCount,
+        message: `已落到画布项目《${projectName}》：${nodeCount} 个节点、${edgeCount} 条连线全景展开（拆解→脚本→逐段分镜脚本→分镜图）。分镜图未自动生成，你点生成后先审图再批量/定版；存量节点未动。`,
+      };
+    },
+  }),
+
+  jjVideoBreakdownToLazy: defineAction({
+    description:
+      "视频链接拆解模仿·存为懒人草稿：把原创改写稿存入懒人模式草稿托管（新项目，默认3D国漫或所选画风、免费优先、不自动生成、不生成封面），去懒人模式点一键托管即可继续，出图审核与发布确认两关不变。",
+    request: z.object({ id: z.number() }),
+    response: z.object({
+      runId: z.number(),
+      projectId: z.number(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const row = await vbGetRecordRow(db, args.id);
+      const data = vbRecordOut(row).data;
+      const totalDur = Math.round(
+        data.segments.reduce((sum, s) => sum + s.rewriteDurationSec, 0),
+      );
+      const durationSec = Math.max(30, Math.min(300, totalDur || data.durationSec));
+      const story = [
+        `【视频链接拆解模仿改写稿】《${data.rewrite.newTitle}》`,
+        `证据等级 ${data.parsed.evidenceLevel}（${data.parsed.platform}${data.parsed.url ? ` ${data.parsed.url}` : ""}）；只借原视频结构一对一对应，题材人物场景台词已全原创，不要改回原视频内容。`,
+        vbRewriteText(data),
+        "托管要求：按上面分段脚本逐段生成大纲/剧本/资产/分镜，段落数与钩子位置保持对应；全员成年、去军事化；不生成封面；出图先经用户审核再批量/定版；绝不自动发布。",
+      ]
+        .join("\n\n")
+        .slice(0, 20000);
+      const config = syncLazyDecision(
+        lazyConfigIn.parse({
+          story,
+          title: data.rewrite.newTitle.slice(0, 60),
+          style: coerceLazyStyle(data.style),
+          episodes: 1,
+          durationSec,
+          aspect: "9:16",
+          channelMode: "free-first",
+          paidConfirmed: false,
+          decisionJson: JSON.stringify({
+            title: data.rewrite.newTitle,
+            genre: data.targetGenre || data.rewrite.genre,
+            logline: data.rewrite.newHook,
+            outline: data.segments
+              .map((s, i) => `第${i + 1}段：${s.rewriteScene}，${s.cardPoint}`)
+              .join("；"),
+            source: "video_breakdown",
+            evidenceLevel: data.parsed.evidenceLevel,
+          }),
+        }),
+      );
+      const insertedProject = await db
+        .insert(schema.jjProjects)
+        .values({ name: data.rewrite.newTitle.slice(0, 60) || "视频拆解模仿" })
+        .returning({ id: schema.jjProjects.id });
+      const projectId = insertedProject[0]?.id ?? 0;
+      if (!projectId) throw new Error("懒人草稿项目创建失败");
+      const skills = await db
+        .select()
+        .from(schema.jjSkills)
+        .where(eq(schema.jjSkills.enabled, 1));
+      const fallback = skills.find((s) => s.name === "AI漫剧生产");
+      const skillIds = fallback ? [fallback.id] : [];
+      const estimate = await lazyEstimate(db, config);
+      const compliance = lazyCompliance(config, story);
+      const insertedRun = await db
+        .insert(schema.jjLazyRuns)
+        .values({
+          projectId,
+          title: config.title || data.rewrite.newTitle,
+          story,
+          configJson: JSON.stringify({ ...config, projectId, skillIds }),
+          status: "draft",
+          stage: "outline",
+          progress: 0,
+          message:
+            "视频链接拆解模仿改写稿已存为懒人草稿。点「一键托管」按分段脚本继续生成，出图先审、发布先确认。",
+          currentEpisode: 1,
+          totalEpisodes: 1,
+          skillIdsJson: JSON.stringify(skillIds),
+          costJson: JSON.stringify(estimate),
+          complianceJson: JSON.stringify(compliance),
+          publishJson: "{}",
+          stateJson: JSON.stringify({
+            source: "video_breakdown",
+            breakdownId: args.id,
+            evidenceLevel: data.parsed.evidenceLevel,
+          }),
+        })
+        .returning({ id: schema.jjLazyRuns.id });
+      const runId = insertedRun[0]?.id ?? 0;
+      if (!runId) throw new Error("懒人草稿托管记录创建失败");
+      const run = await getLazyRun(db, runId);
+      await lazyUpsertNode(db, run, "story-input", {
+        kind: "text",
+        title: "懒人故事输入",
+        prompt: story,
+        content: story,
+        x: 60,
+        y: 80,
+        settings: lazyNodeSettings(run, "story"),
+        tags: ["懒人模式", "视频拆解模仿"],
+      });
+      await lazyUpsertNode(db, run, "vbreak-rewrite", {
+        kind: "text",
+        title: `原创改写脚本·${data.rewrite.newTitle}`.slice(0, 80),
+        prompt: data.rewrite.newHook,
+        content: vbRewriteText(data),
+        x: 520,
+        y: 80,
+        settings: lazyNodeSettings(run, "vbreak-rewrite"),
+        tags: ["懒人模式", "视频拆解模仿"],
+      });
+      const updated: VbData = {
+        ...data,
+        lazyRunId: runId,
+        lazyProjectId: projectId,
+      };
+      await kitUpdateRecord(
+        db,
+        args.id,
+        updated as unknown as Record<string, unknown>,
+      );
+      ctx.invalidateQueries();
+      return {
+        runId,
+        projectId,
+        message: `已存为懒人草稿《${data.rewrite.newTitle}》（1 集 × 约 ${durationSec} 秒，画风 ${data.style}，免费优先）。去懒人模式点一键托管继续；未自动生成、未生成封面，出图先审。`,
+      };
+    },
+  }),
+};
+
+
 const cineActions = {
 jjCineHome: defineAction({
 description: "精品流水线面板轻量首屏（按需加载）：双档状态、门禁、未回收伏笔计数、记录轻量索引（不含正文）、节点轻量清单与批量汇总；记录全文走 jjCineRecords 按区展开再拉。",
@@ -21122,6 +22294,7 @@ export const Actions = {
   ...jinjieActions,
   ...lazyActions,
   ...kitActions,
+  ...videoBreakdownActions,
   ...cineActions,
   ...directorActions,
 } satisfies ActionsModule;

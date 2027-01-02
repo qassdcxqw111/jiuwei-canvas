@@ -71,6 +71,10 @@ const LearnCenter = lazy(async () => ({
 const PromptOptimizerPanel = lazy(async () => ({
   default: (await import("./promptOptimizer")).PromptOptimizerPanel,
 }));
+/* 视频链接拆解模仿按需加载：首页只放显眼入口，不预拉历史数据。 */
+const VideoBreakdown = lazy(async () => ({
+  default: (await import("./videoBreakdown")).VideoBreakdown,
+}));
 import { ZoomableImage } from "./ZoomableImage";
 /* 画布专业版（2027-01-02）：浮动工具条/拉伸手柄/参考线/速建菜单/
    连线工具条（canvasPro）；节点库抽屉按需加载（nodeLibrary）。 */
@@ -146,6 +150,10 @@ const MODEL_LABEL: Record<Kind, string> = {
    的话写，一看就懂。2026-11-24 起新建项目页不再展示更新公告，公告
    的版本历史数据已随之移除。 */
 const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
+  {
+    heading: "视频链接拆解模仿：丢链接一对一拆写（2027-01-02）",
+    body: "首页、懒人模式、画布底部工具栏都有「视频链接拆解模仿」入口。把抖音/B站/快手等视频的分享文案整段粘贴进去，会自动提取链接并只用公开方式解析标题/文案/章节；拿不到的如实标「未拿到」和证据等级（A=公开页拿到标题文案，B=仅链接/平台/ID，C=仅手填文本），绝不编造原视频内容、台词和播放数据。公开页拿不到时可在下方手动补标题/文案/字幕兜底。AI 先拆开头钩子、节奏结构、分镜段落、台词功能（只概括功能不抄原文）、画风、卡点和结尾留钩，再逐段一对一对应原结构改写成原创：换题材、换人物、换场景、台词全原创，全员成年、去军事化、默认 3D 国漫（24 种画风可选）、不生成封面。拆解与改写都可编辑、可一键复制；一键「落到画布」生成脚本+分镜节点连线展开（只建节点不自动出图，生成后先审图），一键「存为懒人草稿」去懒人模式继续一键生成。历史记录可回看、删除、再次落画布，刷新不丢。AI 通道用已配置的免费对话通道优先、自动切换，失败切内置推理，不用再填 Key。",
+  },
   {
     heading: "画布专业版：工具条、拉伸、节点库、队列（2027-01-02）",
     body: "选中单个或多个节点，选中框上方浮出工具条：复制、运行、运行下游、锁定位置、改色标记、折叠/展开、置顶、分组、对齐分布、存为模板、删除。选中节点四角四边有拉伸手柄，拖动改宽高并自动保存；双击标题原地改名（Enter 确认、Esc 取消、失焦保存），双击图片/视频打开预览审核，双击文本直接编辑正文。拖节点时粉色智能参考线自动吸附其它节点的边与中心（按住 Alt 暂时关闭）。双击空白速建菜单可搜索、带最近使用与常用预设（剧本/四视图/分镜/配音等，默认 3D 国漫）；拖线落空只列可接的类型，选中建节点并自动连线。左下角「节点库」抽屉按分类搜索节点、点选或拖到画布建节点，模板区一键插入漫剧单集/角色四视图+分镜/短剧口播/产品图流水线骨架（不自动生成、不花额度），多选可存为「我的模板」跨项目复用（模板只存骨架不带图片视频）。连线双击编辑标签，选中连线浮出小工具条可改虚线/颜色/粗细/流动/箭头/反向/删除，默认连线照旧明显、全景展开。队列面板新增插队（优先运行）、中断当前运行（取消全部排队并停后续调度，已发出的请求无法撤回会如实标注）、只重跑变化（只重跑内容或上游变了的节点及下游，未变化复用结果标注已跳过，含付费先确认，不绕过出图审核）、任务耗时与历史重跑。快捷键全套按 ? 或 F1 查看（Ctrl+K 命令面板、Ctrl+D 复制、Ctrl+A 全选、Ctrl+Z/Y 撤销重做、Ctrl+S 保存、Ctrl+Enter 运行选中、Shift+Enter 运行全部、空格拖画布、L 锁定、Ctrl+L 一键整理、0 缩放 100%；1/2/3 沿用切画布/时间线/资产库）。手机上长按节点出菜单，工具条与节点库都是大触控抽屉式。",
@@ -7543,11 +7551,14 @@ function Canvas({
   projectId,
   rotated = false,
   onOpenProject,
+  onOpenVideoBreakdown,
   focusNodeId = null,
 }: {
   projectId: number;
   /* 资产库跨项目定位：切到资产所属项目并聚焦该节点。 */
   onOpenProject?: (projectId: number, nodeId: number) => void;
+  /* 视频链接拆解模仿入口（画布工具栏）：带当前项目可落回本画布。 */
+  onOpenVideoBreakdown?: (projectId: number) => void;
   focusNodeId?: number | null;
   /* 手机横屏（根 App 的旋转状态）：为真时指针坐标要先换算
      （见 boardXY / boardDelta），横屏里拖画布才是横屏方向。 */
@@ -11346,6 +11357,16 @@ function Canvas({
         >
           节点库
         </button>
+        {onOpenVideoBreakdown ? (
+          <button
+            type="button"
+            aria-label="视频链接拆解模仿：粘贴视频链接一对一拆写改写，可落回当前画布"
+            onClick={() => onOpenVideoBreakdown(projectId)}
+            className="rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-bold text-[var(--accent)] shadow"
+          >
+            视频拆解模仿
+          </button>
+        ) : null}
         <button
           type="button"
           aria-label="打开分镜表：按连线顺序列表并可导出"
@@ -15744,7 +15765,7 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
 function PortalHome({
   onEnter,
 }: {
-  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit") => void;
+  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit" | "vbreak") => void;
 }) {
   /* 懒人入口轻量汇总：只发一次 jjLazyHome（计数+最近项目名），
      不拉技能正文、不初始化 3D、不轮询。 */
@@ -15837,6 +15858,20 @@ function PortalHome({
                     : ""
                 }`
               : "点开开始一句话开剧"}
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-label="进入视频链接拆解模仿：粘贴视频链接一对一拆写改写"
+          onClick={() => onEnter("vbreak")}
+          className="mb-4 w-full rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-5 py-4 text-left transition-colors hover:border-[var(--accent)]"
+        >
+          <span className="block text-lg font-black text-[var(--accent)] sm:text-xl">
+            视频链接拆解模仿 · 丢链接一对一拆写
+          </span>
+          <span className="mt-1 block text-sm leading-6 text-[var(--dim)]">
+            抖音/B站/快手链接或整段分享文案丢进来，九尾自己解析拆结构、逐段模仿改写成原创，
+            一键落画布或存懒人草稿。拿不到的如实标证据等级，不编造；默认 3D 国漫，不生成封面。
           </span>
         </button>
         <nav aria-label="精品流水线阶段" className="mb-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-sm">
@@ -17993,6 +18028,7 @@ export function JinjieApp({
   onExit,
   onOpenLazy,
   onOpenLearn,
+  onOpenVideoBreakdown,
   rotated = false,
   rotateControl,
   initialProjectId = null,
@@ -18000,6 +18036,7 @@ export function JinjieApp({
   onExit?: () => void;
   onOpenLazy?: (story: string) => void;
   onOpenLearn?: () => void;
+  onOpenVideoBreakdown?: (projectId: number) => void;
   /* 懒人模式「在原画布打开精修」直达指定项目。 */
   initialProjectId?: number | null;
   /* 手机横屏（根 App 的旋转状态）：传给画布做指针坐标换算。 */
@@ -18046,6 +18083,7 @@ export function JinjieApp({
                 setFocusNode({ projectId: pid, nodeId });
                 setCurrentProjectId(pid);
               }}
+              onOpenVideoBreakdown={onOpenVideoBreakdown}
             />
             {/* 品牌条去掉后，画布内回项目列表的唯一出口：悬浮在画布
                 右上角的一组按键（项目名 + 项目列表 + 返回首页 +
@@ -18127,9 +18165,12 @@ class ViewErrorBoundary extends Component<
 
 export function App() {
   const [view, setView] = useState<
-    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit"
+    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit" | "vbreak"
   >("home");
   const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
+  /* 视频拆解从哪进来回哪去；从画布进来带当前项目可落回本画布。 */
+  const [vbreakProjectId, setVbreakProjectId] = useState<number | null>(null);
+  const [vbreakReturn, setVbreakReturn] = useState<"home" | "lazy" | "canvas">("home");
   const wrap = (label: string, node: ReactNode) => (
     <ViewErrorBoundary key={view} label={label} onHome={() => setView("home")}>
       {node}
@@ -18150,6 +18191,11 @@ export function App() {
             setCanvasProjectId(projectId);
             setView("canvas");
           }}
+          onOpenVideoBreakdown={() => {
+            setVbreakProjectId(null);
+            setVbreakReturn("lazy");
+            setView("vbreak");
+          }}
         />
       </Suspense>,
     );
@@ -18164,11 +18210,37 @@ export function App() {
           setView("lazy");
         }}
         onOpenLearn={() => setView("learn")}
+        onOpenVideoBreakdown={(projectId) => {
+          setVbreakProjectId(projectId);
+          setVbreakReturn("canvas");
+          setView("vbreak");
+        }}
         onExit={() => {
           setCanvasProjectId(null);
           setView("home");
         }}
       />,
+    );
+  }
+  if (view === "vbreak") {
+    return wrap("视频链接拆解模仿",
+      <Suspense
+        fallback={
+          <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">
+            视频链接拆解模仿加载中…
+          </div>
+        }
+      >
+        <VideoBreakdown
+          initialProjectId={vbreakProjectId}
+          onBack={() => setView(vbreakReturn)}
+          onOpenCanvas={(projectId) => {
+            setCanvasProjectId(projectId);
+            setView("canvas");
+          }}
+          onOpenLazy={() => setView("lazy")}
+        />
+      </Suspense>,
     );
   }
   if (view === "learn") {
@@ -18233,5 +18305,15 @@ export function App() {
   if (view === "api") {
     return wrap("外部模型", <ApiSettingsPage onBack={() => setView("home")} onOpenLearn={() => setView("learn")} />);
   }
-  return wrap("首页", <PortalHome onEnter={setView} />);
+  return wrap("首页", (
+    <PortalHome
+      onEnter={(v) => {
+        if (v === "vbreak") {
+          setVbreakProjectId(null);
+          setVbreakReturn("home");
+        }
+        setView(v);
+      }}
+    />
+  ));
 }

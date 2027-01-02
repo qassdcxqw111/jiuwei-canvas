@@ -589,9 +589,11 @@ function LazyDecisionEditor({
 export function LazyWorkshop({
   onBack,
   onOpenCanvas,
+  onOpenVideoBreakdown,
 }: {
   onBack: () => void;
   onOpenCanvas: (projectId: number) => void;
+  onOpenVideoBreakdown?: () => void;
 }) {
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState("");
@@ -1231,6 +1233,22 @@ export function LazyWorkshop({
             一句话开剧，只审图和确认发布，其余托管
           </span>
         </div>
+        {onOpenVideoBreakdown ? (
+          <button
+            type="button"
+            aria-label="视频链接拆解模仿：粘贴视频链接一对一拆写，改写稿可存为懒人草稿"
+            onClick={onOpenVideoBreakdown}
+            className="mt-4 w-full rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-5 py-4 text-left"
+          >
+            <span className="block text-lg font-black text-[var(--accent)]">
+              视频链接拆解模仿 · 丢链接一对一拆写
+            </span>
+            <span className="mt-1 block text-sm leading-6 text-[var(--dim)]">
+              抖音/B站/快手链接丢进来拆结构、逐段改写成原创，改写稿一键存为懒人草稿回来继续一键生成。
+              拿不到的如实标证据等级，不编造；默认 3D 国漫，不生成封面。
+            </span>
+          </button>
+        ) : null}
         {notice ? (
           <p role="status" className="mt-4 rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm leading-6">
             {notice}
