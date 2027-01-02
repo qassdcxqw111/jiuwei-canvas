@@ -72,6 +72,26 @@ const PromptOptimizerPanel = lazy(async () => ({
   default: (await import("./promptOptimizer")).PromptOptimizerPanel,
 }));
 import { ZoomableImage } from "./ZoomableImage";
+/* 画布专业版（2027-01-02）：浮动工具条/拉伸手柄/参考线/速建菜单/
+   连线工具条（canvasPro）；节点库抽屉按需加载（nodeLibrary）。 */
+import {
+  EdgeToolbar,
+  HelperLines,
+  NODE_PRESETS,
+  QuickCreateMenu,
+  ResizeHandles,
+  SelectionToolbar,
+  computeSnap,
+  connectableKinds,
+  fuzzyMatch,
+  parseEdgeStyle,
+  type HelperLine,
+  type NodePreset,
+  type ResizeDir,
+} from "./canvasPro";
+const NodeLibraryDrawer = lazy(async () => ({
+  default: (await import("./nodeLibrary")).NodeLibraryDrawer,
+}));
 import { saveMediaFile } from "./mediaDownload";
 /* 对话体验优化（2026-12-31）：Markdown 渲染、技能菜单折叠、
    快捷功能芯片与 localStorage 偏好，见 chatUi.tsx 头注释。 */
@@ -127,6 +147,10 @@ const MODEL_LABEL: Record<Kind, string> = {
    的版本历史数据已随之移除。 */
 const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
   {
+    heading: "画布专业版：工具条、拉伸、节点库、队列（2027-01-02）",
+    body: "选中单个或多个节点，选中框上方浮出工具条：复制、运行、运行下游、锁定位置、改色标记、折叠/展开、置顶、分组、对齐分布、存为模板、删除。选中节点四角四边有拉伸手柄，拖动改宽高并自动保存；双击标题原地改名（Enter 确认、Esc 取消、失焦保存），双击图片/视频打开预览审核，双击文本直接编辑正文。拖节点时粉色智能参考线自动吸附其它节点的边与中心（按住 Alt 暂时关闭）。双击空白速建菜单可搜索、带最近使用与常用预设（剧本/四视图/分镜/配音等，默认 3D 国漫）；拖线落空只列可接的类型，选中建节点并自动连线。左下角「节点库」抽屉按分类搜索节点、点选或拖到画布建节点，模板区一键插入漫剧单集/角色四视图+分镜/短剧口播/产品图流水线骨架（不自动生成、不花额度），多选可存为「我的模板」跨项目复用（模板只存骨架不带图片视频）。连线双击编辑标签，选中连线浮出小工具条可改虚线/颜色/粗细/流动/箭头/反向/删除，默认连线照旧明显、全景展开。队列面板新增插队（优先运行）、中断当前运行（取消全部排队并停后续调度，已发出的请求无法撤回会如实标注）、只重跑变化（只重跑内容或上游变了的节点及下游，未变化复用结果标注已跳过，含付费先确认，不绕过出图审核）、任务耗时与历史重跑。快捷键全套按 ? 或 F1 查看（Ctrl+K 命令面板、Ctrl+D 复制、Ctrl+A 全选、Ctrl+Z/Y 撤销重做、Ctrl+S 保存、Ctrl+Enter 运行选中、Shift+Enter 运行全部、空格拖画布、L 锁定、Ctrl+L 一键整理、0 缩放 100%；1/2/3 沿用切画布/时间线/资产库）。手机上长按节点出菜单，工具条与节点库都是大触控抽屉式。",
+  },
+  {
     heading: "怎么新建项目",
     body: "进入空间先看到的是你的项目列表，点右上角的「新建项目」就来到这一页：在「新建项目」框里给项目填个名字（不填也行），点「创建」，就进入这个项目的画布了。以前建过的项目，在项目列表里点项目名就能打开。",
   },
@@ -144,7 +168,7 @@ const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
   },
   {
     heading: "怎么连线",
-    body: "每个节点左右两侧中间各有一个小圆点。按住圆点往外拉，拉到另一个节点上松手，就连上了，作用和 @ 一样：被连过来的节点是参考。把线拉到画布空白处松手，会弹出菜单，可以直接在那儿新建一个节点并自动连好。一对节点之间只留一根线，方向按先连的那根算：已经连过的两个节点再连（包括反着连）不会多出一根，也不会掉头。连线永远从节点的右侧圆点出、左侧圆点进，拖动节点也不会换边。想删连线：点一下那条线，它会变红、点击处出现白色圆圈剪刀，点剪刀就删；也可以直接双击那条线删除。连线默认全部展开、亮色带箭头，缩放再小也看得见；底部「连线·全部」按钮可切只看选中节点链路或隐藏。自动连线缺失时点底部「补连线」，按资产出场关系和流水线链幂等补齐，只补线不改内容不生成。新建节点的列表只在双击画布空白处时出现，双击连线不会弹。",
+    body: "每个节点左右两侧中间各有一个小圆点。按住圆点往外拉，拉到另一个节点上松手，就连上了，作用和 @ 一样：被连过来的节点是参考。把线拉到画布空白处松手，会弹出菜单，可以直接在那儿新建一个节点并自动连好。一对节点之间只留一根线，方向按先连的那根算：已经连过的两个节点再连（包括反着连）不会多出一根，也不会掉头。连线永远从节点的右侧圆点出、左侧圆点进，拖动节点也不会换边。想删连线：点一下那条线，它会变红、点击处出现白色圆圈剪刀，点剪刀就删；双击连线是编辑标签（删除走剪刀、选中工具条或 Delete 键）。连线默认全部展开、亮色带箭头，缩放再小也看得见；底部「连线·全部」按钮可切只看选中节点链路或隐藏。自动连线缺失时点底部「补连线」，按资产出场关系和流水线链幂等补齐，只补线不改内容不生成。新建节点的列表只在双击画布空白处时出现，双击连线不会弹。",
   },
   {
     heading: "怎么点生成",
@@ -3010,6 +3034,8 @@ function NodeCard({
   onDeleteDeskExport,
   uploading,
   genPending,
+  viewK = 1,
+  onResizeStart,
 }: {
   node: NodeT;
   others: NodeT[];
@@ -3049,6 +3075,9 @@ function NodeCard({
   onDeleteDeskExport?: (kind: "video" | "screenshot", index?: number) => void;
   uploading: boolean;
   genPending: boolean;
+  /* 画布专业版：缩放（拉伸手柄恒定大小）与拉伸起点回调。 */
+  viewK?: number;
+  onResizeStart?: (dir: ResizeDir, e: React.PointerEvent) => void;
 }) {
   const settings = parseSettings(node);
   /* 外部通道在模型下拉里逐个列出勾选清单里的模型名（见
@@ -4007,10 +4036,25 @@ function NodeCard({
         }`}
       >
         {/* title bar: drag handle */}
-        <div className="flex h-8 cursor-grab items-center gap-2 border-b border-[var(--border)] px-3 active:cursor-grabbing">
+        <div
+          className="flex h-8 cursor-grab items-center gap-2 border-b border-[var(--border)] px-3 active:cursor-grabbing"
+          style={node.color ? { background: `${node.color}2e` } : undefined}
+        >
           <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] leading-4 text-[var(--dim)]">
             {KIND_LABEL[node.kind]}
           </span>
+          {node.color ? (
+            <span
+              aria-hidden="true"
+              className="size-2.5 shrink-0 rounded-full"
+              style={{ background: node.color }}
+            />
+          ) : null}
+          {node.locked ? (
+            <span aria-label="位置已锁定" title="位置已锁定（工具条或按 L 解锁）" className="shrink-0 text-[11px]">
+              🔒
+            </span>
+          ) : null}
           {titleEditing ? (
             <input
               aria-label="节点名称（编辑中，Enter 或点别处保存，Esc 取消）"
@@ -4057,10 +4101,36 @@ function NodeCard({
           ) : null}
         </div>
 
+        {/* 折叠节点只显标题+一行摘要（画布专业版） */}
+        {node.collapsed ? (
+          <p className="truncate px-3 py-2 text-xs text-[var(--dim)]">
+            已折叠 · {collapseSummary(node.prompt.trim() || node.content, 60) || KIND_LABEL[node.kind]}
+          </p>
+        ) : null}
         {/* media area */}
         <div
           className="relative w-full overflow-hidden bg-[var(--surface-alt)]"
-          style={{ height: node.h }}
+          style={{ height: node.collapsed ? 0 : node.h, display: node.collapsed ? "none" : undefined }}
+          onDoubleClick={(e) => {
+            /* 双击图片/视频/音频打开预览（审核看大图）；双击文本
+               原地编辑正文。不与拖拽冲突：拖拽走 pointer 位移。 */
+            if (node.kind === "image" || node.kind === "video" || node.kind === "audio") {
+              if (node.mediaUrl) {
+                e.stopPropagation();
+                onExpandMedia();
+              }
+            } else if (node.kind === "text" || node.kind === "search") {
+              e.stopPropagation();
+              onSelect();
+              window.setTimeout(() => {
+                const el = document.querySelector<HTMLTextAreaElement>(
+                  `[data-node-id="${node.id}"] textarea[aria-label="文本正文"], [data-node-id="${node.id}"] textarea[aria-label="搜索结果正文"]`,
+                );
+                el?.focus();
+                el?.select();
+              }, 60);
+            }
+          }}
         >
           {/* 图片生成进度百分比 (owner 2026-11-18): image nodes only,
               while generating — same pill as the main canvas. */}
@@ -4347,7 +4417,7 @@ function NodeCard({
             node shows the media only, with the tool strip above it
             instead — the panel's jobs live there （模型 in 更多，
             删除/替换 in 更多）. */}
-        {selected && !isUploadedImage && !isUploadedVideo ? (
+        {selected && !node.collapsed && !isUploadedImage && !isUploadedVideo ? (
           <div className="border-t border-[var(--border)] p-3">
             <div className="mb-2 flex items-center gap-2">
               <input
@@ -4878,6 +4948,10 @@ function NodeCard({
         ) : null}
       </div>
 
+      {/* 拉伸手柄（画布专业版）：选中且未锁定未折叠时四角四边 */}
+      {selected && !node.locked && !node.collapsed && onResizeStart ? (
+        <ResizeHandles viewK={viewK} onResizeStart={onResizeStart} />
+      ) : null}
       {/* connection ports: middle of the left and right sides */}
       {(["left", "right"] as const).map((side) => (
         <button
@@ -4891,7 +4965,7 @@ function NodeCard({
           }}
           className="absolute z-20 grid size-6 -translate-y-1/2 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-sm leading-none text-[var(--text)] shadow"
           style={{
-            top: TITLE_H + node.h / 2,
+            top: node.collapsed ? TITLE_H / 2 + 12 : TITLE_H + node.h / 2,
             ...(side === "left" ? { left: -13 } : { right: -13 }),
           }}
         >
@@ -4932,10 +5006,16 @@ type Gesture =
 const TITLE_H = 32;
 
 function anchorOut(n: NodeT): { x: number; y: number } {
-  return { x: n.x + n.w, y: n.y + TITLE_H + n.h / 2 };
+  return {
+    x: n.x + n.w,
+    y: n.y + (n.collapsed ? TITLE_H / 2 + 12 : TITLE_H + n.h / 2),
+  };
 }
 function anchorIn(n: NodeT): { x: number; y: number } {
-  return { x: n.x, y: n.y + TITLE_H + n.h / 2 };
+  return {
+    x: n.x,
+    y: n.y + (n.collapsed ? TITLE_H / 2 + 12 : TITLE_H + n.h / 2),
+  };
 }
 function edgePath(
   a: { x: number; y: number },
@@ -5378,6 +5458,7 @@ const BATCH_STATUS_LABEL: Record<string, string> = {
   done: "完成",
   failed: "失败",
   cancelled: "已取消",
+  skipped: "已跳过",
 };
 
 /* Take 条：选中媒体节点时浮在工具条下方，逐版缩略图可切换查看
@@ -5981,6 +6062,9 @@ function BatchQueuePanel({
   concurrency,
   onConcurrency,
   onStartBatch,
+  onInterrupt,
+  onRerunChanged,
+  halted,
   onJump,
   onClose,
 }: {
@@ -5989,6 +6073,9 @@ function BatchQueuePanel({
   concurrency: number;
   onConcurrency: (n: number) => void;
   onStartBatch: (ids: number[]) => Promise<void>;
+  onInterrupt: () => Promise<void>;
+  onRerunChanged: (nodeIds?: number[]) => Promise<void>;
+  halted: boolean;
   onJump: (n: NodeT) => void;
   onClose: () => void;
 }) {
@@ -6007,6 +6094,7 @@ function BatchQueuePanel({
     queryFn: () => api.jjListPriceRules({}),
   });
   const [picked, setPicked] = useState<number[]>([]);
+  const [taskFilter, setTaskFilter] = useState<"all" | "active" | "history">("all");
   const [showRules, setShowRules] = useState(false);
   const [note, setNote] = useState("");
   const refreshTasks = () =>
@@ -6127,11 +6215,42 @@ function BatchQueuePanel({
             <span className="text-xs text-[var(--dim)]">
               入队前按单价表预估总价；含付费任务会先弹窗确认，全免费直接开跑。
             </span>
+            <button
+              type="button"
+              aria-label={picked.length > 0 ? `只重跑勾选节点中变化的（${picked.length} 个）` : "只重跑全画布变化的节点"}
+              onClick={() =>
+                void onRerunChanged(picked.length > 0 ? picked : undefined).then(refreshTasks)
+              }
+              className="rounded-[var(--radius)] border border-[var(--accent)] px-3 py-2 text-xs font-semibold text-[var(--text)]"
+            >
+              只重跑变化{picked.length > 0 ? `（勾选 ${picked.length}）` : "（全画布）"}
+            </button>
+            <span className="text-xs text-[var(--dim)]">
+              未变化节点复用上次结果并标注已跳过，不绕过出图审核。
+            </span>
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <h3 className="flex-1 text-xs font-semibold text-[var(--text)]">
-              任务（服务端持久化，刷新不丢）
+              任务（服务端持久化，刷新不丢）{halted ? " · 已中断调度" : ""}
             </h3>
+            <select
+              aria-label="任务筛选"
+              value={taskFilter}
+              onChange={(e) => setTaskFilter(e.target.value as typeof taskFilter)}
+              className={inputCls}
+            >
+              <option value="all">全部</option>
+              <option value="active">进行中</option>
+              <option value="history">历史</option>
+            </select>
+            <button
+              type="button"
+              aria-label="中断当前运行：取消全部排队并停止后续调度，已发出的请求无法撤回"
+              onClick={() => void onInterrupt().then(refreshTasks)}
+              className="rounded-[var(--radius)] border border-red-400/60 px-3 py-1.5 text-xs font-semibold text-red-200"
+            >
+              中断当前运行
+            </button>
             <button
               type="button"
               aria-label="只重试失败的批量任务"
@@ -6181,7 +6300,16 @@ function BatchQueuePanel({
             <p className="mt-1 text-xs text-[var(--dim)]">还没有批量任务。</p>
           ) : (
             <div className="mt-2 flex flex-col gap-1">
-              {taskList.slice(0, 60).map((t) => (
+              {taskList
+                .filter((t) =>
+                  taskFilter === "all"
+                    ? true
+                    : taskFilter === "active"
+                      ? t.status === "queued" || t.status === "running"
+                      : t.status !== "queued" && t.status !== "running",
+                )
+                .slice(0, 60)
+                .map((t) => (
                 <div
                   key={t.id}
                   className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)]/60 px-2.5 py-1.5 text-xs"
@@ -6216,6 +6344,58 @@ function BatchQueuePanel({
                   <span className="shrink-0 text-[var(--dim)]">
                     {t.estYuan > 0 ? `预计 ¥${t.estYuan.toFixed(2)}` : t.priceNote}
                   </span>
+                  {t.priority > 0 ? (
+                    <span className="shrink-0 rounded-full bg-amber-500/25 px-2 py-0.5 text-amber-100">
+                      插队
+                    </span>
+                  ) : null}
+                  {t.startedAt ? (
+                    <span className="shrink-0 text-[var(--dim)]">
+                      {t.finishedAt
+                        ? `耗时 ${Math.max(1, Math.round((Date.parse(t.finishedAt) - Date.parse(t.startedAt)) / 1000))} 秒`
+                        : `已运行 ${Math.max(0, Math.round((Date.now() - Date.parse(t.startedAt)) / 1000))} 秒`}
+                    </span>
+                  ) : null}
+                  {t.status === "queued" ? (
+                    <button
+                      type="button"
+                      aria-label={`插队优先运行 ${t.nodeTitle}`}
+                      onClick={() =>
+                        void api
+                          .jjPrioritizeBatchTask({ id: t.id })
+                          .then(() => {
+                            setNote(`已插队：${t.nodeTitle} 将优先运行`);
+                            refreshTasks();
+                          })
+                          .catch((e: unknown) =>
+                            setNote(`插队失败：${e instanceof Error ? e.message : String(e)}`),
+                          )
+                      }
+                      className="shrink-0 rounded border border-amber-400/60 px-2 py-0.5 text-amber-100"
+                    >
+                      插队
+                    </button>
+                  ) : null}
+                  {t.status === "done" || t.status === "failed" || t.status === "cancelled" || t.status === "skipped" ? (
+                    <button
+                      type="button"
+                      aria-label={`重新排队运行 ${t.nodeTitle}`}
+                      onClick={() =>
+                        void api
+                          .jjRequeueBatchTask({ id: t.id })
+                          .then(() => {
+                            setNote(`已重新排队：${t.nodeTitle}`);
+                            refreshTasks();
+                          })
+                          .catch((e: unknown) =>
+                            setNote(`重跑失败：${e instanceof Error ? e.message : String(e)}`),
+                          )
+                      }
+                      className="shrink-0 rounded border border-[var(--border)] px-2 py-0.5 text-[var(--text)]"
+                    >
+                      重跑
+                    </button>
+                  ) : null}
                   {t.status === "queued" ? (
                     <button
                       type="button"
@@ -6232,6 +6412,9 @@ function BatchQueuePanel({
                   ) : null}
                   {t.status === "failed" && t.error ? (
                     <span className="w-full text-red-200">{t.error}</span>
+                  ) : null}
+                  {t.note ? (
+                    <span className="w-full text-[var(--dim)]">{t.note}</span>
                   ) : null}
                 </div>
               ))}
@@ -6568,14 +6751,14 @@ function CommandPalette({
   const [active, setActive] = useState(0);
   const q = query.trim().toLowerCase();
   const matchedActions = actions.filter(
-    (a) => !q || `${a.label} ${a.hint}`.toLowerCase().includes(q),
+    (a) => !q || fuzzyMatch(q, `${a.label} ${a.hint}`),
   );
   const matchedNodes = nodes
     .filter((n) => {
       if (!q) return false;
       const hay =
         `${nodeLabel(n)} ${KIND_LABEL[n.kind]}节点 ${n.id} ${n.title} ${n.prompt} ${n.content}`.toLowerCase();
-      return q.split(/\s+/).every((part) => hay.includes(part));
+      return q.split(/\s+/).every((part) => fuzzyMatch(part, hay));
     })
     .slice(0, 30);
   const items: { key: string; label: string; sub: string; run: () => void }[] =
@@ -7522,6 +7705,59 @@ function Canvas({
     name: string;
   } | null>(null);
   const [gridMenuOpen, setGridMenuOpen] = useState(false);
+  /* 画布专业版状态（2027-01-02）：节点库抽屉、拖拽参考线、
+     最近使用类型、空格平移、队列中断开关、只重跑变化付费确认、
+     撤销/重做历史栈（移位/拉伸/建删节点/连线）。 */
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [helperLines, setHelperLines] = useState<HelperLine[]>([]);
+  const [recentKinds, setRecentKinds] = useState<Kind[]>(() => {
+    try {
+      const raw = localStorage.getItem("jiuwei.recentKinds");
+      const arr = raw ? (JSON.parse(raw) as string[]) : [];
+      return arr.filter((k): k is Kind =>
+        ["text", "image", "video", "audio", "stage3d", "search"].includes(k),
+      );
+    } catch {
+      return [];
+    }
+  });
+  const rememberKind = (kind: Kind) => {
+    setRecentKinds((prev) => {
+      const next = [kind, ...prev.filter((k) => k !== kind)].slice(0, 4);
+      try {
+        localStorage.setItem("jiuwei.recentKinds", JSON.stringify(next));
+      } catch { /* 记不住不影响使用 */ }
+      return next;
+    });
+  };
+  const spacePanRef = useRef(false);
+  const [spacePan, setSpacePan] = useState(false);
+  const queueHaltRef = useRef(false);
+  const [queueHalted, setQueueHalted] = useState(false);
+  const [pendingRerun, setPendingRerun] = useState<{
+    estimate: EstimateT;
+    nodeIds?: number[];
+  } | null>(null);
+  type HistoryEntry =
+    | { type: "moves"; label: string; before: { id: number; x: number; y: number }[]; after: { id: number; x: number; y: number }[] }
+    | { type: "resize"; id: number; before: { x: number; y: number; w: number; h: number }; after: { x: number; y: number; w: number; h: number } }
+    | { type: "node-create"; id: number; snapshot: { kind: Kind; x: number; y: number; w: number; h: number; title: string; prompt: string; content: string; settingsJson: string } }
+    | { type: "node-delete"; tokens: number[] }
+    | { type: "edge-create"; fromNodeId: number; toNodeId: number }
+    | { type: "edge-delete"; fromNodeId: number; toNodeId: number; label: string; styleJson: string };
+  const historyRef = useRef<{ undo: HistoryEntry[]; redo: HistoryEntry[] }>({
+    undo: [],
+    redo: [],
+  });
+  const [, setHistoryTick] = useState(0);
+  const historySuppressRef = useRef(false);
+  const pushHistory = (entry: HistoryEntry) => {
+    if (historySuppressRef.current) return;
+    historyRef.current.undo.push(entry);
+    if (historyRef.current.undo.length > 80) historyRef.current.undo.shift();
+    historyRef.current.redo = [];
+    setHistoryTick((v) => v + 1);
+  };
   const [boardSize, setBoardSize] = useState({ w: 800, h: 600 });
   /* 体检要看外部四通道配没配好：与节点下拉共用同一查询键缓存，
    * 只读地址/模型名/有没有 Key，不碰 Key 本身。 */
@@ -7767,19 +8003,38 @@ function Canvas({
           groupId: null,
           favorite: false,
           tags: [],
+          locked: false,
+          color: "",
+          collapsed: false,
           },
         ],
       }));
       setSelectedId(tempId);
       return { tempId };
     },
-    onSuccess: (res, _args, ctx) => {
+    onSuccess: (res, args, ctx) => {
       if (ctx)
         patchProjectCache((d) => ({
           ...d,
           nodes: d.nodes.map((n) => (n.id === ctx.tempId ? res.node : n)),
         }));
       setSelectedId(res.node.id);
+      rememberKind(args.kind);
+      pushHistory({
+        type: "node-create",
+        id: res.node.id,
+        snapshot: {
+          kind: res.node.kind,
+          x: res.node.x,
+          y: res.node.y,
+          w: res.node.w,
+          h: res.node.h,
+          title: res.node.title,
+          prompt: res.node.prompt,
+          content: res.node.content,
+          settingsJson: res.node.settingsJson,
+        },
+      });
       invalidate();
     },
     onError: (_e, _args, ctx) => {
@@ -7792,7 +8047,7 @@ function Canvas({
     },
   });
   const deleteNode = useMutation({
-    mutationFn: (id: number) => api.jjDeleteNode({ id }),
+    mutationFn: (id: number) => api.jjDeleteNodeWithUndo({ id }),
     onMutate: (id) => {
       const prev = queryClient.getQueryData<ProjectData>([
         "jj-project",
@@ -7813,7 +8068,9 @@ function Canvas({
         queryClient.setQueryData(["jj-project", projectId], ctx.prev);
       setNotice("删除失败，节点已放回画布，请重试");
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
+      if (res.undoToken > 0)
+        pushHistory({ type: "node-delete", tokens: [res.undoToken] });
       invalidate();
     },
   });
@@ -7850,6 +8107,21 @@ function Canvas({
           nodes: d.nodes.map((n) => (n.id === ctx.tempId ? res.node : n)),
         }));
       setSelectedId(res.node.id);
+      pushHistory({
+        type: "node-create",
+        id: res.node.id,
+        snapshot: {
+          kind: res.node.kind,
+          x: res.node.x,
+          y: res.node.y,
+          w: res.node.w,
+          h: res.node.h,
+          title: res.node.title,
+          prompt: res.node.prompt,
+          content: res.node.content,
+          settingsJson: res.node.settingsJson,
+        },
+      });
       invalidate();
     },
     onError: (_e, _id, ctx) => {
@@ -7921,6 +8193,12 @@ function Canvas({
         setSelectedEdgeId(null);
         setSelectedId(null);
         setEdgeScissors(null);
+      } else {
+        pushHistory({
+          type: "edge-create",
+          fromNodeId: args.fromNodeId,
+          toNodeId: args.toNodeId,
+        });
       }
       invalidate();
     },
@@ -7954,10 +8232,26 @@ function Canvas({
       }
       return res;
     },
-    onSuccess: (res) => {
+    onSuccess: (res, args) => {
       setSelectedId(res.node.id);
       setEdgeCreateMenu(null);
       pendingConnectRef.current = null;
+      rememberKind(args.kind);
+      pushHistory({
+        type: "node-create",
+        id: res.node.id,
+        snapshot: {
+          kind: res.node.kind,
+          x: res.node.x,
+          y: res.node.y,
+          w: res.node.w,
+          h: res.node.h,
+          title: res.node.title,
+          prompt: res.node.prompt,
+          content: res.node.content,
+          settingsJson: res.node.settingsJson,
+        },
+      });
       invalidate();
     },
     // Without this, a failed create/connect here failed silently: the menu
@@ -7972,7 +8266,19 @@ function Canvas({
   });
   const deleteEdge = useMutation({
     mutationFn: (id: number) => api.jjDeleteEdge({ id }),
-    onSuccess: () => {
+    onMutate: (id) => {
+      const e = edges.find((x) => x.id === id);
+      return { edge: e ?? null };
+    },
+    onSuccess: (_res, _id, ctx) => {
+      if (ctx?.edge)
+        pushHistory({
+          type: "edge-delete",
+          fromNodeId: ctx.edge.fromNodeId,
+          toNodeId: ctx.edge.toNodeId,
+          label: ctx.edge.label ?? "",
+          styleJson: ctx.edge.styleJson ?? "{}",
+        });
       setSelectedEdgeId(null);
       setEdgeScissors(null);
       invalidate();
@@ -7980,6 +8286,412 @@ function Canvas({
   });
   /* 角色锁定包参考图：连进来的角色包节点（或提示词 @角色名）的
      第一张参考图以像素带入外部通道，与图片参考同一条路。 */
+  /* ---- 画布专业版：撤销/重做（Ctrl+Z / Ctrl+Y） ----
+     覆盖移位/对齐/整理、拉伸、新建/复制/删除节点、连线增删。
+     删除节点走服务端快照恢复（媒体与连线原样回来）。 */
+  const applyHistory = async (
+    entry: HistoryEntry,
+    dir: "undo" | "redo",
+  ): Promise<HistoryEntry> => {
+    historySuppressRef.current = true;
+    try {
+      if (entry.type === "moves") {
+        const moves = dir === "undo" ? entry.before : entry.after;
+        setLocalNodes((prev) => {
+          const base = prev ?? nodes;
+          const byId = new Map(moves.map((m) => [m.id, m]));
+          return base.map((n) => {
+            const m = byId.get(n.id);
+            return m ? { ...n, x: m.x, y: m.y } : n;
+          });
+        });
+        await api.jjMoveNodes({ moves });
+        return entry;
+      }
+      if (entry.type === "resize") {
+        const box = dir === "undo" ? entry.before : entry.after;
+        await api.jjUpdateNode({ id: entry.id, ...box });
+        return entry;
+      }
+      if (entry.type === "node-create") {
+        if (dir === "undo") {
+          const res = await api.jjDeleteNodeWithUndo({ id: entry.id });
+          return { type: "node-delete", tokens: [res.undoToken] };
+        }
+        const snap = entry.snapshot;
+        const created = await api.jjCreateNode({
+          projectId,
+          kind: snap.kind,
+          x: snap.x,
+          y: snap.y,
+        });
+        await api.jjUpdateNode({
+          id: created.node.id,
+          w: snap.w,
+          h: snap.h,
+          title: snap.title,
+          prompt: snap.prompt,
+          content: snap.content,
+          settingsJson: snap.settingsJson,
+        });
+        setSelectedId(created.node.id);
+        return { ...entry, id: created.node.id };
+      }
+      if (entry.type === "node-delete") {
+        if (dir === "undo") {
+          let lastId: number | null = null;
+          for (const token of entry.tokens) {
+            const res = await api.jjRestoreDeletedNode({ undoToken: token });
+            lastId = res.node.id;
+          }
+          if (lastId != null) setSelectedId(lastId);
+          return entry;
+        }
+        /* 重做删除：按当前选中/记录 id 无法从 token 反查，
+           改为提示——删除重做走再次删除即可，不假装。 */
+        throw new Error("删除的重做请重新选中节点删除（撤销恢复已完成）");
+      }
+      if (entry.type === "edge-create") {
+        if (dir === "undo") {
+          const e = edges.find(
+            (x) =>
+              x.fromNodeId === entry.fromNodeId &&
+              x.toNodeId === entry.toNodeId,
+          );
+          if (e) await api.jjDeleteEdge({ id: e.id });
+        } else {
+          await api.jjCreateEdge({
+            projectId,
+            fromNodeId: entry.fromNodeId,
+            toNodeId: entry.toNodeId,
+          });
+        }
+        return entry;
+      }
+      /* edge-delete */
+      if (dir === "undo") {
+        const res = await api.jjCreateEdge({
+          projectId,
+          fromNodeId: entry.fromNodeId,
+          toNodeId: entry.toNodeId,
+        });
+        if (entry.label || entry.styleJson !== "{}") {
+          await api.jjUpdateEdge({
+            id: res.id,
+            label: entry.label,
+            styleJson: entry.styleJson,
+          });
+        }
+      } else {
+        const e = edges.find(
+          (x) =>
+            x.fromNodeId === entry.fromNodeId && x.toNodeId === entry.toNodeId,
+        );
+        if (e) await api.jjDeleteEdge({ id: e.id });
+      }
+      return entry;
+    } finally {
+      historySuppressRef.current = false;
+    }
+  };
+  const undoHistory = async () => {
+    const entry = historyRef.current.undo.pop();
+    if (!entry) {
+      setNotice("没有可撤销的操作");
+      return;
+    }
+    try {
+      const inverse = await applyHistory(entry, "undo");
+      /* node-create 撤销后变成 node-delete 快照，重做时恢复它 */
+      if (entry.type === "node-create" && inverse.type === "node-delete") {
+        historyRef.current.redo.push({
+          type: "node-delete",
+          tokens: inverse.tokens,
+        });
+      } else if (entry.type === "node-delete") {
+        /* 恢复后不再提供删除重做（见 applyHistory 说明） */
+      } else {
+        historyRef.current.redo.push(entry);
+      }
+      setNotice("已撤销");
+    } catch (e) {
+      setNotice(`撤销失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setHistoryTick((v) => v + 1);
+      invalidate();
+    }
+  };
+  const redoHistory = async () => {
+    const entry = historyRef.current.redo.pop();
+    if (!entry) {
+      setNotice("没有可重做的操作");
+      return;
+    }
+    try {
+      if (entry.type === "node-delete") {
+        /* 这是 node-create 撤销留下的快照：重做 = 恢复节点 */
+        let restored: HistoryEntry | null = null;
+        for (const token of entry.tokens) {
+          const res = await api.jjRestoreDeletedNode({ undoToken: token });
+          restored = {
+            type: "node-create",
+            id: res.node.id,
+            snapshot: {
+              kind: res.node.kind,
+              x: res.node.x,
+              y: res.node.y,
+              w: res.node.w,
+              h: res.node.h,
+              title: res.node.title,
+              prompt: res.node.prompt,
+              content: res.node.content,
+              settingsJson: res.node.settingsJson,
+            },
+          };
+          setSelectedId(res.node.id);
+        }
+        if (restored) historyRef.current.undo.push(restored);
+      } else {
+        const next = await applyHistory(entry, "redo");
+        historyRef.current.undo.push(next);
+      }
+      setNotice("已重做");
+    } catch (e) {
+      setNotice(`重做失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setHistoryTick((v) => v + 1);
+      invalidate();
+    }
+  };
+
+  /* ---- 画布专业版：选中操作（浮动工具条/右键菜单/快捷键共用） ---- */
+  const selectionIds = (): number[] =>
+    batchSelIds.length > 0
+      ? batchSelIds
+      : selectedId != null
+        ? [selectedId]
+        : [];
+  const downstreamIds = (startId: number): number[] => {
+    const out: number[] = [];
+    const seen = new Set<number>([startId]);
+    const queue = [startId];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (cur == null) continue;
+      for (const e of edges) {
+        if (e.fromNodeId === cur && !seen.has(e.toNodeId)) {
+          seen.add(e.toNodeId);
+          out.push(e.toNodeId);
+          queue.push(e.toNodeId);
+        }
+      }
+    }
+    return out;
+  };
+  const patchNodes = async (
+    ids: number[],
+    patch: { locked?: boolean; color?: string; collapsed?: boolean; z?: number },
+    notice: string,
+  ) => {
+    try {
+      for (const id of ids) await api.jjUpdateNode({ id, ...patch });
+      invalidate();
+      setNotice(notice);
+    } catch (e) {
+      setNotice(`操作失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  const copySelection = async () => {
+    const ids = selectionIds();
+    if (ids.length === 0) return;
+    for (const id of ids) duplicateNode.mutate(id);
+  };
+  const deleteSelection = async () => {
+    const ids = selectionIds();
+    if (ids.length === 0) return;
+    if (ids.length === 1) {
+      const only = ids[0];
+      if (only != null) deleteNode.mutate(only);
+      return;
+    }
+    try {
+      const tokens: number[] = [];
+      for (const id of ids) {
+        const res = await api.jjDeleteNodeWithUndo({ id });
+        tokens.push(res.undoToken);
+      }
+      pushHistory({ type: "node-delete", tokens });
+      setBatchSelIds([]);
+      setSelectedId(null);
+      setCtxMenu(null);
+      invalidate();
+      setNotice(`已删除 ${ids.length} 个节点（Ctrl+Z 可撤销）`);
+    } catch (e) {
+      setNotice(`删除失败：${e instanceof Error ? e.message : String(e)}`);
+      invalidate();
+    }
+  };
+  const saveSelectionAsTemplate = async (name: string) => {
+    const ids = selectionIds();
+    if (ids.length === 0) {
+      setNotice("先选中或框选要存为模板的节点");
+      return;
+    }
+    try {
+      const res = await api.jjSaveCanvasTemplate({
+        projectId,
+        nodeIds: ids,
+        name: name.trim() || `我的模板 ${new Date().toLocaleDateString()}`,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["jj-canvas-templates"],
+      });
+      setNotice(`已存为模板（${res.nodeCount} 个节点），在节点库「我的模板」里复用`);
+    } catch (e) {
+      setNotice(`存模板失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  /* 预设节点创建（节点库/速建菜单共用）：建节点后写标题/提示词/
+     设置，可选自动连线。 */
+  const createPresetNode = async (
+    preset: NodePreset,
+    at: { x: number; y: number },
+    connect?: { fromId: number; side: "left" | "right" },
+  ) => {
+    try {
+      const created = await api.jjCreateNode({
+        projectId,
+        kind: preset.kind,
+        x: at.x,
+        y: at.y,
+      });
+      const id = created.node.id;
+      await api.jjUpdateNode({
+        id,
+        title: preset.title,
+        prompt: preset.prompt,
+        ...(preset.content != null ? { content: preset.content } : {}),
+        ...(preset.settings
+          ? { settingsJson: JSON.stringify(preset.settings) }
+          : {}),
+      });
+      if (connect) {
+        if (connect.side === "right") {
+          await api.jjCreateEdge({ projectId, fromNodeId: connect.fromId, toNodeId: id });
+        } else {
+          await api.jjCreateEdge({ projectId, fromNodeId: id, toNodeId: connect.fromId });
+        }
+      }
+      rememberKind(preset.kind);
+      pushHistory({
+        type: "node-create",
+        id,
+        snapshot: {
+          kind: preset.kind,
+          x: at.x,
+          y: at.y,
+          w: created.node.w,
+          h: created.node.h,
+          title: preset.title,
+          prompt: preset.prompt,
+          content: preset.content ?? "",
+          settingsJson: JSON.stringify(preset.settings ?? {}),
+        },
+      });
+      setSelectedId(id);
+      invalidate();
+    } catch (e) {
+      setNotice(`新建节点失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  /* 节点拉伸（NodeResizer）：拖手柄改宽高，最小 180×80，
+     左/上拉伸同步移位，松手持久化并记历史。rAF 节流。 */
+  const startResize = (node: NodeT, dir: ResizeDir, e: React.PointerEvent) => {
+    if (node.locked) {
+      setNotice("节点位置已锁定，先解锁再拉伸");
+      return;
+    }
+    const start = toWorld(e.clientX, e.clientY);
+    const orig = { x: node.x, y: node.y, w: node.w, h: node.h };
+    let current = { ...orig };
+    let raf = 0;
+    draggingRef.current = true;
+    const onMove = (ev: PointerEvent) => {
+      const w = toWorld(ev.clientX, ev.clientY);
+      const dx = w.x - start.x;
+      const dy = w.y - start.y;
+      let { x, y, w: nw, h: nh } = orig;
+      if (dir.includes("e")) nw = orig.w + dx;
+      if (dir.includes("w")) {
+        nw = orig.w - dx;
+        x = orig.x + dx;
+      }
+      if (dir.includes("s")) nh = orig.h + dy;
+      if (dir.includes("n")) {
+        nh = orig.h - dy;
+        y = orig.y + dy;
+      }
+      if (nw < 180) {
+        if (dir.includes("w")) x -= 180 - nw;
+        nw = 180;
+      }
+      if (nh < 80) {
+        if (dir.includes("n")) y -= 80 - nh;
+        nh = 80;
+      }
+      current = {
+        x: Math.round(x),
+        y: Math.round(y),
+        w: Math.round(Math.min(1600, nw)),
+        h: Math.round(Math.min(1600, nh)),
+      };
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = 0;
+        setLocalNodes((prev) =>
+          (prev ?? nodes).map((n) =>
+            n.id === node.id ? { ...n, ...current } : n,
+          ),
+        );
+      });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (raf) window.cancelAnimationFrame(raf);
+      draggingRef.current = false;
+      if (
+        current.x !== orig.x ||
+        current.y !== orig.y ||
+        current.w !== orig.w ||
+        current.h !== orig.h
+      ) {
+        pushHistory({
+          type: "resize",
+          id: node.id,
+          before: orig,
+          after: current,
+        });
+        void api
+          .jjUpdateNode({ id: node.id, ...current })
+          .then(invalidate)
+          .catch((err: unknown) =>
+            setNotice(
+              `拉伸保存失败：${err instanceof Error ? err.message : String(err)}`,
+            ),
+          );
+      } else {
+        setLocalNodes(null);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
   const collectPackRefs = async (
     node: NodeT,
   ): Promise<{ dataBase64: string; mimeType: string }[]> => {
@@ -8112,6 +8824,11 @@ function Canvas({
         genNoticeSawRef.current = false;
         setGenNotice({ nodeId: node.id, text: res.note });
       }
+      /* 只重跑变化：成功后记录输入哈希快照（视频异步完成靠
+         批量对账记录；单跑视频不记，下次按无快照建基线处理）。 */
+      if (node.kind !== "video") {
+        void api.jjRecordNodeRunHash({ nodeId: node.id }).catch(() => undefined);
+      }
       invalidate();
     },
     onError: (e) => {
@@ -8139,6 +8856,8 @@ function Canvas({
         setPendingEstimate({ estimate, ids });
         return;
       }
+      queueHaltRef.current = false;
+      setQueueHalted(false);
       const res = await api.jjEnqueueBatch({ projectId, nodeIds: ids });
       setNotice(
         `已加入批量队列 ${res.enqueued} 个任务（免费/走额度），按并发 ${batchConcurrency} 开跑`,
@@ -8172,13 +8891,16 @@ function Canvas({
           .then(() => batchTasksQuery.refetch());
       }
     }
+    /* 中断后不再领取新任务（已发出的请求如实等它完成） */
+    if (queueHaltRef.current) return;
     const runningCount =
       tasks.filter((t) => t.status === "running").length;
     const slots = Math.max(0, batchConcurrency - runningCount);
     if (slots === 0) return;
+    /* 插队优先：priority 大者先跑，同级按入队顺序 */
     const queued = tasks
       .filter((t) => t.status === "queued")
-      .sort((a, b) => a.id - b.id)
+      .sort((a, b) => b.priority - a.priority || a.id - b.id)
       .slice(0, slots);
     for (const t of queued) {
       if (batchRunningRef.current.has(t.id)) continue;
@@ -8793,13 +9515,39 @@ function Canvas({
         }));
       } else if (g.type === "node") {
         const w = toWorld(e.clientX, e.clientY);
-        const nx = w.x - g.dx;
-        const ny = w.y - g.dy;
+        let nx = w.x - g.dx;
+        let ny = w.y - g.dy;
         // "Moved" must compare against the node's position when the drag
         // started, not against 0: node coordinates are almost never 0, so
         // the old check marked every plain click as a drag and fired a
         // position save (plus a full refetch) on every node click.
         if (Math.hypot(nx - g.ox, ny - g.oy) > 0.5) g.moved = true;
+        /* 智能参考线吸附（helper lines，画布专业版）：只拿附近
+           节点比对边/中心，阈值约 8 屏幕像素，粉线高亮；
+           按住 Alt 暂时关闭吸附。 */
+        const dragged = (localNodes ?? nodes).find((n) => n.id === g.id);
+        if (dragged && g.moved && !e.altKey) {
+          const boxH = (n: NodeT) => (n.collapsed ? 56 : TITLE_H + n.h);
+          const near = (localNodes ?? nodes)
+            .filter(
+              (n) =>
+                n.id !== g.id &&
+                Math.abs(n.x - nx) < 2200 &&
+                Math.abs(n.y - ny) < 2200,
+            )
+            .slice(0, 160)
+            .map((n) => ({ x: n.x, y: n.y, w: n.w, h: boxH(n) }));
+          const snap = computeSnap(
+            { x: nx, y: ny, w: dragged.w, h: boxH(dragged) },
+            near,
+            8 / Math.max(0.25, viewRef.current.k),
+          );
+          nx += snap.dx;
+          ny += snap.dy;
+          setHelperLines(snap.lines);
+        } else if (helperLines.length > 0) {
+          setHelperLines([]);
+        }
         setLocalNodes((prev) =>
           (prev ?? nodes).map((n) => (n.id === g.id ? { ...n, x: nx, y: ny } : n)),
         );
@@ -8860,9 +9608,18 @@ function Canvas({
         }
       } else if (g.type === "node") {
         draggingRef.current = false;
+        setHelperLines([]);
         if (g.moved) {
           const n = (localNodes ?? nodes).find((it) => it.id === g.id);
-          if (n) updateNode.mutate({ id: n.id, x: n.x, y: n.y });
+          if (n) {
+            pushHistory({
+              type: "moves",
+              label: "移动节点",
+              before: [{ id: n.id, x: g.ox, y: g.oy }],
+              after: [{ id: n.id, x: n.x, y: n.y }],
+            });
+            updateNode.mutate({ id: n.id, x: n.x, y: n.y });
+          }
         }
       } else if (g.type === "edge") {
         const el = document.elementFromPoint(e.clientX, e.clientY);
@@ -9133,7 +9890,10 @@ function Canvas({
       if (e.key !== "Delete" && e.key !== "Backspace") return;
       const t = e.target as HTMLElement | null;
       if (t && t.closest("input, textarea, select, [contenteditable]")) return;
-      if (selectedId != null) {
+      if (batchSelIds.length > 0) {
+        e.preventDefault();
+        void deleteSelection();
+      } else if (selectedId != null) {
         e.preventDefault();
         deleteNode.mutate(selectedId);
       } else if (selectedEdgeId != null) {
@@ -9144,7 +9904,7 @@ function Canvas({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, selectedEdgeId]);
+  }, [selectedId, selectedEdgeId, batchSelIds, nodes]);
 
   const fitView = () => {
     if (nodes.length === 0) {
@@ -9319,7 +10079,27 @@ function Canvas({
     moves: { id: number; x: number; y: number }[],
     recordUndo = true,
   ) => {
+    /* 锁定节点位置不动（对齐/整理/分布自动跳过并说明） */
+    const lockedCount = moves.filter(
+      (m) => nodeById.get(m.id)?.locked,
+    ).length;
+    moves = moves.filter((m) => !nodeById.get(m.id)?.locked);
+    if (lockedCount > 0)
+      setNotice(`${label}：${lockedCount} 个锁定节点位置未动`);
     if (moves.length === 0) return;
+    if (recordUndo) {
+      pushHistory({
+        type: "moves",
+        label,
+        before: moves
+          .map((m) => {
+            const n = nodeById.get(m.id);
+            return n ? { id: n.id, x: n.x, y: n.y } : null;
+          })
+          .filter((m): m is { id: number; x: number; y: number } => m != null),
+        after: moves,
+      });
+    }
     if (recordUndo) {
       setUndoMoves({
         label,
@@ -9712,26 +10492,193 @@ function Canvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusNodeId, data]);
 
-  /* 快捷键全集（输入框内不触发，Ctrl+K 除外由原有监听处理）。 */
+  /* ---- 画布专业版：运行选中/下游/全部/只重跑变化/中断 ---- */
+  const runnableKind = (n: NodeT) => n.kind !== "stage3d";
+  const runSelected = () => {
+    const ids = selectionIds();
+    if (ids.length === 0) {
+      setNotice("先选中要运行的节点");
+      return;
+    }
+    if (ids.length === 1) {
+      const n = nodes.find((x) => x.id === ids[0]);
+      if (!n) return;
+      if (!runnableKind(n)) {
+        setNotice("导演台节点在导演台里运行，不走生成队列");
+        return;
+      }
+      generate.mutate(n);
+      return;
+    }
+    void startBatch(ids.filter((id) => {
+      const n = nodes.find((x) => x.id === id);
+      return n != null && runnableKind(n);
+    }));
+  };
+  const runDownstream = (startId?: number) => {
+    const from = startId ?? selectedId;
+    if (from == null) {
+      setNotice("先选中一个节点，再运行它的下游");
+      return;
+    }
+    const down = downstreamIds(from).filter((id) => {
+      const n = nodes.find((x) => x.id === id);
+      return n != null && runnableKind(n);
+    });
+    if (down.length === 0) {
+      setNotice("这个节点没有可运行的下游（先连线到生成节点）");
+      return;
+    }
+    setNotice(`运行下游 ${down.length} 个节点（进批量队列，含付费先确认总价）`);
+    void startBatch(down);
+  };
+  const runAll = () => {
+    const ids = nodes.filter(runnableKind).map((n) => n.id);
+    if (ids.length === 0) {
+      setNotice("画布上没有可运行的节点");
+      return;
+    }
+    void startBatch(ids);
+  };
+  const rerunChanged = async (nodeIds?: number[], confirmPaid = false) => {
+    try {
+      const res = await api.jjRerunChanged({
+        projectId,
+        ...(nodeIds && nodeIds.length > 0 ? { nodeIds } : {}),
+        confirmPaid,
+      });
+      if (res.needsConfirm) {
+        setPendingRerun({
+          estimate: {
+            items: res.changed.map((c) => ({
+              nodeId: c.nodeId,
+              nodeTitle: c.nodeTitle,
+              kind: "",
+              channel: c.reason,
+              model: "",
+              estYuan: c.estYuan,
+              priceNote: c.priceNote,
+              skipReason: "",
+            })),
+            totalYuan: res.totalYuan,
+            hasPaid: res.hasPaid,
+            runnableCount: res.changed.length,
+          },
+          nodeIds,
+        });
+        setNotice(res.message);
+        return;
+      }
+      queueHaltRef.current = false;
+      setQueueHalted(false);
+      setPendingRerun(null);
+      setNotice(res.message);
+      void batchTasksQuery.refetch();
+      invalidate();
+    } catch (e) {
+      setNotice(`只重跑变化失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  const interruptQueue = async () => {
+    try {
+      const res = await api.jjInterruptBatch({ projectId });
+      queueHaltRef.current = true;
+      setQueueHalted(true);
+      setNotice(res.message);
+      void batchTasksQuery.refetch();
+    } catch (e) {
+      setNotice(`中断失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  /* 快捷键全集（画布专业版补全）：输入框聚焦时单键不触发；
+     Ctrl 组合键在输入框内只放行撤销/保存等浏览器行为由页面处理
+     的几项（Ctrl+S 保存提示、Ctrl+Enter 运行选中）。 */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       const typing = !!(
         t && t.closest("input, textarea, select, [contenteditable]")
       );
-      if ((e.ctrlKey || e.metaKey) && (e.key === "g" || e.key === "G")) {
-        if (typing) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && key === "s") {
+        e.preventDefault();
+        invalidate();
+        setNotice("画布自动保存中，当前位置与内容已同步服务端");
+        return;
+      }
+      if (mod && e.key === "Enter") {
+        e.preventDefault();
+        runSelected();
+        return;
+      }
+      if (typing) return;
+      if (mod && key === "g") {
         e.preventDefault();
         if (e.shiftKey) void dissolveGroupOfSelected();
         else void createGroupFromSel();
         return;
       }
-      if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === "?") {
+      if (mod && key === "d") {
+        e.preventDefault();
+        void copySelection();
+        return;
+      }
+      if (mod && key === "a") {
+        e.preventDefault();
+        setBatchSelIds(nodes.map((n) => n.id));
+        setNotice(`已全选 ${nodes.length} 个节点`);
+        return;
+      }
+      if (mod && key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        void undoHistory();
+        return;
+      }
+      if (mod && (key === "y" || (key === "z" && e.shiftKey))) {
+        e.preventDefault();
+        void redoHistory();
+        return;
+      }
+      if (mod && key === "l") {
+        e.preventDefault();
+        tidyCanvas();
+        return;
+      }
+      if (mod || e.altKey) return;
+      if (e.key === "F1") {
         e.preventDefault();
         setHelpOpen((v) => !v);
-      } else if (e.key === "f" || e.key === "F") {
+      } else if (e.key === "?") {
+        e.preventDefault();
+        setHelpOpen((v) => !v);
+      } else if (e.key === "Enter" && e.shiftKey) {
+        e.preventDefault();
+        runAll();
+      } else if (e.key === " ") {
+        e.preventDefault();
+        if (!spacePanRef.current) {
+          spacePanRef.current = true;
+          setSpacePan(true);
+        }
+      } else if (key === "f") {
         fitView();
+      } else if (key === "l") {
+        const ids = selectionIds();
+        if (ids.length > 0) {
+          const anyUnlocked = ids.some(
+            (id) => !nodes.find((n) => n.id === id)?.locked,
+          );
+          void patchNodes(
+            ids,
+            { locked: anyUnlocked },
+            anyUnlocked ? "已锁定选中节点位置" : "已解锁选中节点",
+          );
+        }
+      } else if (e.key === "0") {
+        const rect = boardRef.current?.getBoundingClientRect();
+        if (rect) zoomAt(rect.width / 2, rect.height / 2, 1);
       } else if (e.key === "1") {
         setTimelineOpen(false);
         setAssetsOpen(false);
@@ -9740,7 +10687,8 @@ function Canvas({
       } else if (e.key === "3") {
         setAssetsOpen((v) => !v);
       } else if (e.key === "Escape") {
-        if (helpOpen) setHelpOpen(false);
+        if (libraryOpen) setLibraryOpen(false);
+        else if (helpOpen) setHelpOpen(false);
         else if (assetsOpen) setAssetsOpen(false);
         else if (timelineOpen) setTimelineOpen(false);
         else if (toolPanel) setToolPanel(null);
@@ -9766,10 +10714,20 @@ function Canvas({
         );
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === " ") {
+        spacePanRef.current = false;
+        setSpacePan(false);
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedNode, selNodes, helpOpen, assetsOpen, timelineOpen, toolPanel, nodes, edges]);
+  }, [selectedNode, selNodes, helpOpen, assetsOpen, timelineOpen, toolPanel, nodes, edges, libraryOpen, selectedEdgeId, batchSelIds, selectedId]);
 
   const paletteActions: PaletteAction[] = [
     ...CREATE_KINDS.map((kind) => ({
@@ -9868,8 +10826,85 @@ function Canvas({
     },
     {
       label: "重置视图",
-      hint: "回到 100% 缩放与默认位置",
+      hint: "回到 100% 缩放与默认位置（快捷键 0 只改缩放）",
       run: () => setView({ x: 40, y: 24, k: 1 }),
+    },
+    {
+      label: "节点库与模板",
+      hint: "分类搜索节点、拖拽建节点、流水线模板、我的模板",
+      run: () => setLibraryOpen(true),
+    },
+    {
+      label: "运行选中节点",
+      hint: "Ctrl+Enter；多选进批量队列",
+      run: runSelected,
+    },
+    {
+      label: "运行下游",
+      hint: "选中节点的全部下游进批量队列，含付费先确认",
+      run: () => runDownstream(),
+    },
+    {
+      label: "运行全部节点",
+      hint: "Shift+Enter；全部可生成节点进批量队列",
+      run: runAll,
+    },
+    {
+      label: "只重跑变化",
+      hint: "只重跑内容或上游变了的节点及下游，未变化跳过省额度",
+      run: () => void rerunChanged(),
+    },
+    {
+      label: "中断运行队列",
+      hint: "取消全部排队、停后续调度；已发出的请求如实等它完成",
+      run: () => void interruptQueue(),
+    },
+    {
+      label: "撤销",
+      hint: "Ctrl+Z：移位/拉伸/建删节点/连线",
+      run: () => void undoHistory(),
+    },
+    {
+      label: "重做",
+      hint: "Ctrl+Y 或 Ctrl+Shift+Z",
+      run: () => void redoHistory(),
+    },
+    {
+      label: "复制选中节点",
+      hint: "Ctrl+D",
+      run: () => void copySelection(),
+    },
+    {
+      label: "全选节点",
+      hint: "Ctrl+A",
+      run: () => setBatchSelIds(nodes.map((n) => n.id)),
+    },
+    {
+      label: "锁定/解锁选中节点",
+      hint: "快捷键 L；锁定后位置不动",
+      run: () => {
+        const ids = selectionIds();
+        if (ids.length === 0) return;
+        const anyUnlocked = ids.some(
+          (id) => !nodes.find((n) => n.id === id)?.locked,
+        );
+        void patchNodes(ids, { locked: anyUnlocked }, anyUnlocked ? "已锁定" : "已解锁");
+      },
+    },
+    {
+      label: "一键整理（自动布局）",
+      hint: "Ctrl+L：按类型分列排布，可撤销",
+      run: tidyCanvas,
+    },
+    {
+      label: "存选中为我的模板",
+      hint: "在节点库里命名保存、跨项目复用",
+      run: () => setLibraryOpen(true),
+    },
+    {
+      label: "导出分镜表",
+      hint: "打开分镜表导出 CSV / Markdown",
+      run: () => setToolPanel("storyboard"),
     },
   ];
 
@@ -10302,6 +11337,14 @@ function Canvas({
           className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
         >
           ⌕ 搜索
+        </button>
+        <button
+          type="button"
+          aria-label="打开节点库：分类搜索节点、拖拽建节点、流水线模板与我的模板"
+          onClick={() => setLibraryOpen(true)}
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 text-xs font-medium text-[var(--text)] shadow"
+        >
+          节点库
         </button>
         <button
           type="button"
@@ -10817,6 +11860,212 @@ function Canvas({
         </div>
       ) : null}
 
+      {/* 通用浮动工具条（画布专业版，借鉴 React Flow NodeToolbar）：
+          单选浮在节点上方（媒体浮动条在时再上移避开），多选浮在
+          选中包围盒上方；复制/运行/下游/锁定/改色/折叠/置顶/
+          分组/对齐/存模板/删除。 */}
+      {(() => {
+        const ids = selectionIds();
+        if (ids.length === 0 || libraryOpen) return null;
+        const sel = ids
+          .map((id) => nodes.find((n) => n.id === id))
+          .filter((n): n is NodeT => n != null);
+        if (sel.length === 0) return null;
+        const minX = Math.min(...sel.map((n) => n.x));
+        const maxX = Math.max(...sel.map((n) => n.x + n.w));
+        const minY = Math.min(...sel.map((n) => n.y));
+        const mediaBarVisible =
+          sel.length === 1 &&
+          sel[0] != null &&
+          (((sel[0].kind === "image" || sel[0].kind === "video" || sel[0].kind === "audio") &&
+            !!sel[0].mediaUrl) ||
+            sel[0].takeCount > 0);
+        const left = Math.min(
+          Math.max(view.x + ((minX + maxX) / 2) * view.k, 150),
+          Math.max(150, boardSize.w - 150),
+        );
+        const top = Math.max(
+          8,
+          view.y + minY * view.k - (mediaBarVisible ? 96 : 52),
+        );
+        const first = sel[0];
+        return (
+          <div
+            className="absolute z-40 -translate-x-1/2"
+            style={{ left, top }}
+          >
+            <SelectionToolbar
+              count={sel.length}
+              locked={sel.every((n) => n.locked)}
+              collapsed={sel.every((n) => n.collapsed)}
+              color={first?.color ?? ""}
+              onCopy={() => void copySelection()}
+              onRun={runSelected}
+              onRunDownstream={() => runDownstream(first?.id)}
+              onToggleLock={() => {
+                const anyUnlocked = sel.some((n) => !n.locked);
+                void patchNodes(
+                  ids,
+                  { locked: anyUnlocked },
+                  anyUnlocked ? "已锁定选中节点位置" : "已解锁选中节点",
+                );
+              }}
+              onColor={(color) =>
+                void patchNodes(ids, { color }, color ? "已给选中节点标色" : "已去掉颜色标记")
+              }
+              onToggleCollapse={() => {
+                const anyOpen = sel.some((n) => !n.collapsed);
+                void patchNodes(
+                  ids,
+                  { collapsed: anyOpen },
+                  anyOpen ? "已折叠选中节点" : "已展开选中节点",
+                );
+              }}
+              canRun={sel.some((n) => n.kind !== "stage3d")}
+              canRunDownstream={first != null && downstreamIds(first.id).length > 0}
+              onBringFront={() => {
+                const maxZ = nodes.reduce((m, n) => Math.max(m, n.z), 0);
+                void patchNodes(ids, { z: maxZ + 1 }, "已置顶选中节点");
+              }}
+              onGroup={() => void createGroupFromSel()}
+              onAlign={(mode) => alignSel(mode)}
+              onDistribute={(axis) => distributeSel(axis)}
+              onSaveTemplate={() => setLibraryOpen(true)}
+              onDelete={() => void deleteSelection()}
+            />
+          </div>
+        );
+      })()}
+
+      {/* 节点库抽屉（懒加载，关闭即卸载） */}
+      {libraryOpen ? (
+        <Suspense
+          fallback={
+            <p className="absolute bottom-16 left-1/2 z-40 -translate-x-1/2 rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--dim)]">
+              加载节点库…
+            </p>
+          }
+        >
+          <NodeLibraryDrawer
+            projectId={projectId}
+            insertAt={(() => {
+              const rect = boardRef.current?.getBoundingClientRect();
+              const v = viewRef.current;
+              return {
+                x: rect ? (rect.width / 2 - v.x) / v.k - 150 : 120,
+                y: rect ? (rect.height / 2 - v.y) / v.k - 80 : 120,
+              };
+            })()}
+            selectedCount={selectionIds().length}
+            onInsertPreset={(preset) => {
+              const rect = boardRef.current?.getBoundingClientRect();
+              const v = viewRef.current;
+              const cx = rect ? (rect.width / 2 - v.x) / v.k : 0;
+              const cy = rect ? (rect.height / 2 - v.y) / v.k : 0;
+              void createPresetNode(preset, { x: cx - 150, y: cy - 80 });
+              setLibraryOpen(false);
+            }}
+            onInsertKind={(kind) => {
+              createAtCenter(kind);
+              setLibraryOpen(false);
+            }}
+            onInsertFlow={(template) => {
+              const rect = boardRef.current?.getBoundingClientRect();
+              const v = viewRef.current;
+              const cx = rect ? (rect.width / 2 - v.x) / v.k - 600 : 120;
+              const cy = rect ? (rect.height / 2 - v.y) / v.k - 200 : 120;
+              void api
+                .jjInsertTemplateFlow({
+                  projectId,
+                  template,
+                  x: Math.round(cx),
+                  y: Math.round(cy),
+                })
+                .then((res) => {
+                  setNotice(res.message);
+                  setLibraryOpen(false);
+                  invalidate();
+                })
+                .catch((e: unknown) =>
+                  setNotice(
+                    `插入模板失败：${e instanceof Error ? e.message : String(e)}`,
+                  ),
+                );
+            }}
+            onSaveSelection={(name) => void saveSelectionAsTemplate(name)}
+            onClose={() => setLibraryOpen(false)}
+          />
+        </Suspense>
+      ) : null}
+
+      {/* 只重跑变化含付费确认（与批量同一口径） */}
+      {pendingRerun ? (
+        <BatchEstimateConfirm
+          estimate={pendingRerun.estimate}
+          onCancel={() => setPendingRerun(null)}
+          onConfirm={() => {
+            const ids = pendingRerun.nodeIds;
+            setPendingRerun(null);
+            void rerunChanged(ids, true);
+          }}
+        />
+      ) : null}
+
+      {/* 选中连线浮动小工具条（画布专业版）：标签/样式/反向/删除 */}
+      {selectedEdge ? (
+        (() => {
+          const from = nodeById.get(selectedEdge.fromNodeId);
+          const to = nodeById.get(selectedEdge.toNodeId);
+          if (!from || !to) return null;
+          const a = anchorFor(from, "out");
+          const b = anchorFor(to, "in");
+          const left = Math.min(
+            Math.max(view.x + ((a.x + b.x) / 2) * view.k, 170),
+            Math.max(170, boardSize.w - 170),
+          );
+          const top = Math.max(8, view.y + ((a.y + b.y) / 2) * view.k - 92);
+          return (
+            <div className="absolute z-40 -translate-x-1/2" style={{ left, top }}>
+              <EdgeToolbar
+                label={selectedEdge.label ?? ""}
+                style={parseEdgeStyle(selectedEdge.styleJson)}
+                onLabel={(label) => {
+                  void api
+                    .jjUpdateEdge({ id: selectedEdge.id, label })
+                    .then(invalidate)
+                    .catch((e: unknown) =>
+                      setNotice(`改标签失败：${e instanceof Error ? e.message : String(e)}`),
+                    );
+                }}
+                onStyle={(style) => {
+                  void api
+                    .jjUpdateEdge({
+                      id: selectedEdge.id,
+                      styleJson: JSON.stringify(style),
+                    })
+                    .then(invalidate)
+                    .catch((e: unknown) =>
+                      setNotice(`改样式失败：${e instanceof Error ? e.message : String(e)}`),
+                    );
+                }}
+                onReverse={() => {
+                  void api
+                    .jjReverseEdge({ id: selectedEdge.id })
+                    .then(() => {
+                      setNotice("连线已反向");
+                      invalidate();
+                    })
+                    .catch((e: unknown) =>
+                      setNotice(`反向失败：${e instanceof Error ? e.message : String(e)}`),
+                    );
+                }}
+                onDelete={() => deleteEdge.mutate(selectedEdge.id)}
+              />
+            </div>
+          );
+        })()
+      ) : null}
+
       {trackPadOpen ? (
         <div className="fixed inset-0 z-[75] grid place-items-center bg-black/50 px-3" onClick={() => setTrackPadOpen(false)}>
           <div
@@ -10951,6 +12200,9 @@ function Canvas({
           concurrency={batchConcurrency}
           onConcurrency={setBatchConcurrency}
           onStartBatch={startBatch}
+          onInterrupt={interruptQueue}
+          onRerunChanged={(ids) => rerunChanged(ids)}
+          halted={queueHalted}
           onJump={(n) => {
             setToolPanel(null);
             jumpToNode(n);
@@ -10965,6 +12217,8 @@ function Canvas({
           onConfirm={() => {
             const ids = pendingEstimate.ids;
             setPendingEstimate(null);
+            queueHaltRef.current = false;
+            setQueueHalted(false);
             void api
               .jjEnqueueBatch({ projectId, nodeIds: ids })
               .then((res) => {
@@ -11064,11 +12318,53 @@ function Canvas({
         aria-label="无限画布"
         className="canvas-dots relative min-h-0 flex-1 touch-none select-none overflow-hidden overscroll-none"
         style={{
+          cursor: spacePan ? "grab" : undefined,
           backgroundPosition: `${view.x}px ${view.y}px`,
           backgroundSize: `${22 * view.k}px ${22 * view.k}px`,
         }}
+        onPointerDownCapture={(e) => {
+          /* 空格按住拖动画布（在节点上也平移，不误拖节点） */
+          if (!spacePanRef.current) return;
+          e.preventDefault();
+          e.stopPropagation();
+          pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          const v = viewRef.current;
+          gestureRef.current = {
+            type: "pan",
+            startX: e.clientX,
+            startY: e.clientY,
+            viewX: v.x,
+            viewY: v.y,
+          };
+        }}
         onPointerDown={onBoardPointerDown}
         onPointerUp={onBoardPointerUp}
+        onDragOver={(e) => {
+          if (
+            e.dataTransfer.types.includes("application/x-jiuwei-preset") ||
+            e.dataTransfer.types.includes("application/x-jiuwei-kind")
+          ) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+          }
+        }}
+        onDrop={(e) => {
+          const presetKey = e.dataTransfer.getData("application/x-jiuwei-preset");
+          const kind = e.dataTransfer.getData("application/x-jiuwei-kind");
+          if (!presetKey && !kind) return;
+          e.preventDefault();
+          const w = toWorld(e.clientX, e.clientY);
+          const preset = NODE_PRESETS.find((x) => x.key === presetKey);
+          if (preset) {
+            void createPresetNode(preset, { x: w.x - 150, y: w.y - 40 });
+          } else if (kind) {
+            createNode.mutate({
+              kind: kind as Kind,
+              x: w.x - 150,
+              y: w.y - 40,
+            });
+          }
+        }}
         onDoubleClick={(e) => {
           if (e.target !== boardRef.current) return;
           const w = toWorld(e.clientX, e.clientY);
@@ -11173,9 +12469,10 @@ function Canvas({
                   fromSt["lazyRole"] === "face-view" ||
                   from.title.trim().startsWith("资产·") ||
                   from.title.trim().startsWith("四视图·"));
-              const edgeColor = isAssetEdge
-                ? "#38bdf8"
-                : EDGE_COLOR[from.kind];
+              const eStyle = parseEdgeStyle(edge.styleJson);
+              const edgeColor =
+                eStyle.color ||
+                (isAssetEdge ? "#38bdf8" : EDGE_COLOR[from.kind]);
               const touchesFocus =
                 edgeDrag != null &&
                 (edge.fromNodeId === edgeDrag.fromId ||
@@ -11189,13 +12486,11 @@ function Canvas({
                     stroke="transparent"
                     strokeWidth={14}
                     style={{ pointerEvents: "stroke", cursor: "pointer" }}
-                    aria-label={`连线：${nodeLabel(from)}（${KIND_LABEL[from.kind]}）到 ${nodeLabel(to)}（${KIND_LABEL[to.kind]}），单击选中并出现剪刀，点剪刀删除；双击直接删除这条线`}
+                    aria-label={`连线：${nodeLabel(from)}（${KIND_LABEL[from.kind]}）到 ${nodeLabel(to)}（${KIND_LABEL[to.kind]}）${edge.label ? `，标签「${edge.label}」` : ""}，单击选中出现工具条可改标签样式或删除，双击编辑标签`}
                     onPointerDown={(e) => {
                       e.stopPropagation();
-                      /* Second press on the same line within 350ms =
-                       * double-click: cut the line directly (owner
-                       * 2026-11-16) — never the new-node list, which
-                       * only ever opens from empty canvas. */
+                      /* 双击连线编辑标签（画布专业版规格，替代旧
+                       * 双击删除；删除走工具条/剪刀/Delete）。 */
                       const lastTap = edgeTapRef.current;
                       if (
                         lastTap &&
@@ -11204,8 +12499,15 @@ function Canvas({
                         Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 48
                       ) {
                         edgeTapRef.current = null;
-                        setEdgeScissors(null);
-                        deleteEdge.mutate(edge.id);
+                        setSelectedEdgeId(edge.id);
+                        setSelectedId(null);
+                        window.setTimeout(() => {
+                          document
+                            .querySelector<HTMLInputElement>(
+                              'input[aria-label="连线标签"]',
+                            )
+                            ?.focus();
+                        }, 60);
                         return;
                       }
                       edgeTapRef.current = {
@@ -11258,16 +12560,20 @@ function Canvas({
                     d={d}
                     fill="none"
                     stroke={active ? "#ef4444" : edgeColor}
+                    strokeDasharray={
+                      eStyle.dash ? `${8 / view.k} ${6 / view.k}` : undefined
+                    }
                     strokeWidth={
                       active
-                        ? 3.6
-                        : selectedId != null &&
-                            inChain(edge.fromNodeId) &&
-                            inChain(edge.toNodeId)
-                          ? 3.2
-                          : isAssetEdge
-                            ? 2.8
-                            : 2.4
+                        ? Math.max(3.6, eStyle.width ?? 0)
+                        : (eStyle.width ??
+                          (selectedId != null &&
+                          inChain(edge.fromNodeId) &&
+                          inChain(edge.toNodeId)
+                            ? 3.2
+                            : isAssetEdge
+                              ? 2.8
+                              : 2.4))
                     }
                     vectorEffect="non-scaling-stroke"
                     strokeLinecap="round"
@@ -11292,7 +12598,7 @@ function Canvas({
                   </path>
                   {/* 箭头：尺寸按 1/k 换算，屏幕上恒定约 11px，
                       全图适配时方向也看得清。 */}
-                  {(() => {
+                  {eStyle.arrow === false ? null : (() => {
                     const tip = anchorFor(to, "in");
                     const L = 11 / view.k;
                     const W = 5 / view.k;
@@ -11321,18 +12627,53 @@ function Canvas({
                   })()}
                   {/* 流动光效：默认关；节点/连线多时自动降级不渲染，
                       系统开了减少动态效果时 CSS 也会停掉动画。 */}
-                  {flowAnim && edges.length <= 80 && nodes.length <= 120 ? (
+                  {(flowAnim || eStyle.flow) && edges.length <= 80 && nodes.length <= 120 ? (
                     <path
                       d={d}
                       fill="none"
-                      stroke={EDGE_COLOR[from.kind]}
+                      stroke={edgeColor}
                       strokeWidth={3}
                       vectorEffect="non-scaling-stroke"
                       pathLength={100}
                       className="edge-pulse"
                       opacity={0.85}
-                      style={{ pointerEvents: "none", color: EDGE_COLOR[from.kind] }}
+                      style={{ pointerEvents: "none", color: edgeColor }}
                     />
+                  ) : null}
+                  {edge.label ? (
+                    <g style={{ pointerEvents: "none" }}>
+                      <rect
+                        x={
+                          (anchorFor(from, "out").x + anchorFor(to, "in").x) / 2 -
+                          (edge.label.length * 13) / view.k / 2 -
+                          6 / view.k
+                        }
+                        y={
+                          (anchorFor(from, "out").y + anchorFor(to, "in").y) / 2 -
+                          11 / view.k
+                        }
+                        width={(edge.label.length * 13) / view.k + 12 / view.k}
+                        height={22 / view.k}
+                        rx={6 / view.k}
+                        fill="#1c2635"
+                        stroke={edgeColor}
+                        strokeWidth={1}
+                        vectorEffect="non-scaling-stroke"
+                        opacity={0.95}
+                      />
+                      <text
+                        x={(anchorFor(from, "out").x + anchorFor(to, "in").x) / 2}
+                        y={
+                          (anchorFor(from, "out").y + anchorFor(to, "in").y) / 2 +
+                          4.5 / view.k
+                        }
+                        textAnchor="middle"
+                        fontSize={12 / view.k}
+                        fill="#eae7da"
+                      >
+                        {edge.label}
+                      </text>
+                    </g>
                   ) : null}
                 </g>
               );
@@ -11414,6 +12755,9 @@ function Canvas({
                 );
               })()
             : null}
+
+          {/* 拖拽智能参考线（helper lines） */}
+          <HelperLines lines={helperLines} viewK={view.k} />
 
           {/* 节点分组/帧（借鉴 ComfyUI 分组、tldraw 帧设计）：
               框住成员节点，标题栏可拖整组、改名、改色、折叠、
@@ -11630,7 +12974,14 @@ function Canvas({
                   setSelectedId(node.id);
                   setSelectedEdgeId(null);
                 }}
+                viewK={view.k}
+                onResizeStart={(dir, e) => startResize(node, dir, e)}
                 onDragStart={(e) => {
+                  if (node.locked) {
+                    setSelectedId(node.id);
+                    setNotice("节点位置已锁定（工具条或按 L 解锁）");
+                    return;
+                  }
                   const w = toWorld(e.clientX, e.clientY);
                   draggingRef.current = true;
                   gestureRef.current = {
@@ -12089,42 +13440,35 @@ function Canvas({
           })()
         : null}
 
-      {/* create-node menu (double click / double tap) */}
+      {/* 双击速建菜单（画布专业版）：搜索+最近使用+常用预设 */}
       {createMenu ? (
         <div
-          className="fixed z-50 w-40 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-lg"
+          className="fixed z-50"
           style={{
-            left: Math.min(createMenu.cx, window.innerWidth - 176),
-            top: Math.min(createMenu.cy, window.innerHeight - 250),
+            left: Math.min(createMenu.cx, window.innerWidth - 272),
+            top: Math.min(createMenu.cy, window.innerHeight - 420),
           }}
-          role="menu"
-          aria-label="新建节点"
         >
-          <p className="px-2 py-1 text-[11px] text-[var(--dim)]">新建节点</p>
-          {CREATE_KINDS.map((kind) => (
-            <button
-              key={kind}
-              type="button"
-              aria-label={`在此新建${KIND_LABEL[kind]}节点`}
-              onClick={() => {
-                createNode.mutate({
-                  kind,
-                  /* Desk nodes are wider (380) — centre them on
-                     the double-click point like the others. */
-                  x: createMenu.wx - (kind === "stage3d" ? 190 : 150),
-                  y: createMenu.wy - 16,
-                });
-                setCreateMenu(null);
-              }}
-              className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
-            >
-              {KIND_LABEL[kind]}节点
-            </button>
-          ))}
-          <button
-            type="button"
-            aria-label="上传文件到这里（图片、视频、音频或文本）"
-            onClick={() => {
+          <QuickCreateMenu
+            title="在此新建节点"
+            kinds={[...CREATE_KINDS]}
+            recentKinds={recentKinds}
+            onPickKind={(kind) => {
+              createNode.mutate({
+                kind,
+                x: createMenu.wx - (kind === "stage3d" ? 190 : 150),
+                y: createMenu.wy - 16,
+              });
+              setCreateMenu(null);
+            }}
+            onPickPreset={(preset) => {
+              void createPresetNode(preset, {
+                x: createMenu.wx - 150,
+                y: createMenu.wy - 16,
+              });
+              setCreateMenu(null);
+            }}
+            onUpload={() => {
               pendingUploadPosRef.current = {
                 x: createMenu.wx - 150,
                 y: createMenu.wy - 16,
@@ -12132,73 +13476,65 @@ function Canvas({
               setCreateMenu(null);
               boardFileRef.current?.click();
             }}
-            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
-          >
-            上传文件
-          </button>
-          <button
-            type="button"
-            aria-label="关闭新建菜单"
-            onClick={() => setCreateMenu(null)}
-            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--dim)] hover:bg-[var(--surface-alt)]"
-          >
-            取消
-          </button>
+            onClose={() => setCreateMenu(null)}
+          />
         </div>
       ) : null}
 
-      {/* add-node menu (connection line dropped on empty canvas) */}
+      {/* 拖线落空建节点（画布专业版）：按端口方向过滤可接类型，
+          选中建节点并自动连线；Esc/点空白取消不留残线。 */}
       {edgeCreateMenu ? (
         <div
-          className="fixed z-50 w-44 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-lg"
+          className="fixed z-50"
           style={{
-            left: Math.min(edgeCreateMenu.cx, window.innerWidth - 192),
-            top: Math.min(edgeCreateMenu.cy, window.innerHeight - 210),
+            left: Math.min(edgeCreateMenu.cx, window.innerWidth - 272),
+            top: Math.min(edgeCreateMenu.cy, window.innerHeight - 420),
           }}
-          role="menu"
-          aria-label="添加并连接节点"
         >
-          <p className="px-2 py-1 text-[11px] text-[var(--dim)]">
-            在此添加节点并连线
-          </p>
-          {CREATE_KINDS.map((kind) => (
-            <button
-              key={kind}
-              type="button"
-              aria-label={`在此新建${KIND_LABEL[kind]}节点并连线`}
-              disabled={createConnectedNode.isPending}
-              onClick={() =>
-                createConnectedNode.mutate({
-                  kind,
-                  x: edgeCreateMenu.wx - (kind === "stage3d" ? 190 : 150),
-                  y: edgeCreateMenu.wy - 16,
-                  fromId: edgeCreateMenu.fromId,
-                  side: edgeCreateMenu.side,
-                })
-              }
-              className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)] disabled:opacity-40"
-            >
-              {KIND_LABEL[kind]}节点
-            </button>
-          ))}
-          <button
-            type="button"
-            aria-label="关闭添加节点菜单"
-            onClick={() => setEdgeCreateMenu(null)}
-            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--dim)] hover:bg-[var(--surface-alt)]"
-          >
-            取消
-          </button>
+          <QuickCreateMenu
+            title={
+              edgeCreateMenu.side === "right"
+                ? "添加下游节点并连线"
+                : "添加上游节点并连线"
+            }
+            kinds={connectableKinds(
+              nodeById.get(edgeCreateMenu.fromId)?.kind ?? "text",
+              edgeCreateMenu.side,
+            )}
+            recentKinds={recentKinds}
+            onPickKind={(kind) => {
+              createConnectedNode.mutate({
+                kind,
+                x: edgeCreateMenu.wx - (kind === "stage3d" ? 190 : 150),
+                y: edgeCreateMenu.wy - 16,
+                fromId: edgeCreateMenu.fromId,
+                side: edgeCreateMenu.side,
+              });
+            }}
+            onPickPreset={(preset) => {
+              void createPresetNode(
+                preset,
+                { x: edgeCreateMenu.wx - 150, y: edgeCreateMenu.wy - 16 },
+                { fromId: edgeCreateMenu.fromId, side: edgeCreateMenu.side },
+              );
+              setEdgeCreateMenu(null);
+              pendingConnectRef.current = null;
+            }}
+            onClose={() => {
+              setEdgeCreateMenu(null);
+              pendingConnectRef.current = null;
+            }}
+          />
         </div>
       ) : null}
 
-      {/* node context menu (long-press / right-click) */}
+      {/* 节点右键/长按菜单（画布专业版扩展） */}
       {ctxMenu ? (
         <div
-          className="fixed z-50 w-44 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-lg"
+          className="fixed z-50 w-52 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-lg"
           style={{
-            left: Math.min(ctxMenu.cx, window.innerWidth - 192),
-            top: Math.min(ctxMenu.cy, window.innerHeight - 170),
+            left: Math.min(ctxMenu.cx, window.innerWidth - 224),
+            top: Math.min(ctxMenu.cy, window.innerHeight - 430),
           }}
           role="menu"
           aria-label="节点菜单"
@@ -12209,21 +13545,65 @@ function Canvas({
               return n ? nodeLabel(n) : "节点";
             })()}
           </p>
+          {(() => {
+            const n = nodeById.get(ctxMenu.nodeId);
+            if (!n) return null;
+            const itemCls =
+              "block min-h-10 w-full rounded px-2.5 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]";
+            const close = () => setCtxMenu(null);
+            return (
+              <>
+                <button type="button" aria-label="复制这个节点" className={itemCls} onClick={() => { duplicateNode.mutate(n.id); close(); }}>
+                  复制节点
+                </button>
+                <button type="button" aria-label="运行这个节点" className={itemCls} onClick={() => { setSelectedId(n.id); if (n.kind === "stage3d") setNotice("导演台节点在导演台里运行"); else generate.mutate(n); close(); }}>
+                  运行此节点
+                </button>
+                <button type="button" aria-label="运行这个节点的全部下游" className={itemCls} onClick={() => { runDownstream(n.id); close(); }}>
+                  运行下游
+                </button>
+                <button type="button" aria-label={n.locked ? "解锁这个节点位置" : "锁定这个节点位置"} className={itemCls} onClick={() => { void patchNodes([n.id], { locked: !n.locked }, n.locked ? "已解锁" : "已锁定位置"); close(); }}>
+                  {n.locked ? "解锁位置" : "锁定位置"}
+                </button>
+                <button type="button" aria-label={n.collapsed ? "展开这个节点" : "折叠这个节点"} className={itemCls} onClick={() => { void patchNodes([n.id], { collapsed: !n.collapsed }, n.collapsed ? "已展开" : "已折叠"); close(); }}>
+                  {n.collapsed ? "展开节点" : "折叠节点"}
+                </button>
+                <button type="button" aria-label="把这个节点置顶" className={itemCls} onClick={() => { const maxZ = nodes.reduce((m, x) => Math.max(m, x.z), 0); void patchNodes([n.id], { z: maxZ + 1 }, "已置顶"); close(); }}>
+                  置顶
+                </button>
+                <div className="flex items-center gap-1.5 px-2.5 py-2" role="group" aria-label="节点颜色标记">
+                  <span className="text-xs text-[var(--dim)]">颜色</span>
+                  {["", "#5ea9b8", "#b06a86", "#d9a441", "#7fb069", "#8b7fd4"].map((c) => (
+                    <button
+                      key={c || "none"}
+                      type="button"
+                      aria-label={c ? `标色 ${c}` : "去掉颜色标记"}
+                      onClick={() => { void patchNodes([n.id], { color: c }, c ? "已标色" : "已去掉颜色"); close(); }}
+                      className="grid size-7 place-items-center rounded-full border border-[var(--border)] text-[10px] text-[var(--dim)]"
+                      style={c ? { background: c } : undefined}
+                    >
+                      {c ? "" : "无"}
+                    </button>
+                  ))}
+                </div>
+              </>
+            );
+          })()}
           {confirmCtxDelete ? (
             <>
               <button
                 type="button"
                 aria-label="确认删除这个节点"
                 onClick={() => deleteNode.mutate(ctxMenu.nodeId)}
-                className="block w-full rounded bg-[var(--accent)] px-2 py-2 text-left text-sm font-medium text-[var(--accent-text)]"
+                className="block min-h-10 w-full rounded bg-[var(--accent)] px-2.5 py-2 text-left text-sm font-medium text-[var(--accent-text)]"
               >
-                确认删除
+                确认删除（Ctrl+Z 可撤销）
               </button>
               <button
                 type="button"
                 aria-label="取消删除节点"
                 onClick={() => setConfirmCtxDelete(false)}
-                className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                className="block min-h-10 w-full rounded px-2.5 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
               >
                 再想想
               </button>
@@ -12233,7 +13613,7 @@ function Canvas({
               type="button"
               aria-label="删除这个节点"
               onClick={() => setConfirmCtxDelete(true)}
-              className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
+              className="block min-h-10 w-full rounded px-2.5 py-2 text-left text-sm text-[var(--text)] hover:bg-[var(--surface-alt)]"
             >
               删除节点
             </button>
@@ -12242,7 +13622,7 @@ function Canvas({
             type="button"
             aria-label="关闭节点菜单"
             onClick={() => setCtxMenu(null)}
-            className="block w-full rounded px-2 py-2 text-left text-sm text-[var(--dim)] hover:bg-[var(--surface-alt)]"
+            className="block min-h-10 w-full rounded px-2.5 py-2 text-left text-sm text-[var(--dim)] hover:bg-[var(--surface-alt)]"
           >
             取消
           </button>

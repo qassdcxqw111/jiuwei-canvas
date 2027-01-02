@@ -156,7 +156,6 @@ export function InterviewWizard(props: {
   );
 }
 
-type CineHome = ApiResponse<typeof api, "jjCineHome">;
 type CineRecord = ApiResponse<typeof api, "jjCineRecords">["records"][number];
 type CineKind = "cine_tier" | "cine_world" | "cine_chapter" | "cine_mapping"
   | "cine_ledger" | "cine_camera" | "cine_animatic"

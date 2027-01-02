@@ -610,7 +610,7 @@ export interface PlusBatchTask {
   id: number;
   nodeId: number;
   nodeTitle: string;
-  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  status: "queued" | "running" | "done" | "failed" | "cancelled" | "skipped";
   estYuan: number;
 }
 
@@ -633,9 +633,10 @@ export function BatchProgressBar({
   const done = count("done");
   const failed = count("failed");
   const cancelled = count("cancelled");
+  const skipped = count("skipped");
   const running = tasks.filter((t) => t.status === "running");
   const queued = count("queued");
-  const finished = done + failed + cancelled;
+  const finished = done + failed + cancelled + skipped;
   const pct = Math.round((finished / tasks.length) * 100);
   const estTotal = tasks.reduce((a, t) => a + t.estYuan, 0);
   const active = queued + running.length > 0;
@@ -643,7 +644,7 @@ export function BatchProgressBar({
   return (
     <div
       role="status"
-      aria-label={`批量生成进度：共 ${tasks.length} 个，排队 ${queued}，运行 ${running.length}，完成 ${done}，失败 ${failed}，取消 ${cancelled}`}
+      aria-label={`批量生成进度：共 ${tasks.length} 个，排队 ${queued}，运行 ${running.length}，完成 ${done}，失败 ${failed}，取消 ${cancelled}，已跳过 ${skipped}`}
       className="absolute left-1/2 top-14 z-40 w-[min(94vw,560px)] -translate-x-1/2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]/97 px-3 py-2 shadow-xl backdrop-blur sm:top-3"
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text)]">
@@ -657,7 +658,7 @@ export function BatchProgressBar({
         </button>
         <span className="text-[var(--dim)]">
           排队 {queued} · 运行 {running.length} · 完成 {done} · 失败 {failed} ·
-          取消 {cancelled} · 预计 ¥{estTotal.toFixed(2)}
+          取消 {cancelled} · 已跳过 {skipped} · 预计 ¥{estTotal.toFixed(2)}
         </span>
         {failed > 0 ? (
           <button
@@ -712,23 +713,41 @@ export function BatchProgressBar({
 /* ---------------- 快捷键帮助 + 开源学习 ---------------- */
 
 const SHORTCUTS: [string, string][] = [
-  ["Ctrl/⌘ + K", "打开/关闭命令面板（搜索节点与动作）"],
-  ["1 / 2 / 3", "切换：画布 / 时间线 / 资产库（输入框里不触发）"],
-  ["F", "适配全图，把全部节点收进一屏"],
-  ["Ctrl/⌘ + G", "把框选的节点建成一个分组"],
+  ["Ctrl/⌘ + K 或 /", "命令面板：模糊搜命令与节点，↑↓ + Enter，Esc 关闭"],
+  ["Ctrl/⌘ + G", "把框选/多选节点建成一个分组"],
   ["Ctrl/⌘ + Shift + G", "解散选中节点所在的分组"],
-  ["方向键", "微移选中节点（Shift 加速 10 倍）"],
-  ["Delete / Backspace", "删除选中节点或连线（保留原有确认逻辑）"],
-  ["Esc", "关闭面板 / 菜单，或取消选中"],
-  ["?", "打开/关闭本帮助面板"],
+  ["Ctrl/⌘ + D", "复制选中节点（多选逐个复制）"],
+  ["Ctrl/⌘ + A", "全选画布节点"],
+  ["Delete / Backspace", "删除选中节点（多选全删）或选中连线，Ctrl+Z 可撤销"],
+  ["Ctrl/⌘ + Z", "撤销：移位/对齐/拉伸/建删节点/连线"],
+  ["Ctrl/⌘ + Y 或 Ctrl+Shift+Z", "重做"],
+  ["Ctrl/⌘ + S", "保存（画布自动同步服务端，点一下确认）"],
+  ["Ctrl/⌘ + Enter", "运行选中节点（多选进批量队列）"],
+  ["Shift + Enter", "运行全部可生成节点（进批量队列，含付费先确认）"],
+  ["F", "适配全图，把全部节点收进一屏"],
+  ["0", "缩放回 100%（1/2/3 沿用切画布/时间线/资产库）"],
+  ["1 / 2 / 3", "切换：画布 / 时间线 / 资产库（输入框里不触发）"],
+  ["空格 + 拖动", "拖动画布（在节点上也平移，松开空格恢复）"],
+  ["方向键", "微移选中节点 5px（Shift 加速到 50px）"],
+  ["L", "锁定/解锁选中节点位置"],
+  ["Ctrl/⌘ + L", "一键整理（自动布局，按类型分列，可撤销）"],
+  ["Esc", "关闭面板/菜单/节点库，或取消选中"],
+  ["? 或 F1", "打开/关闭本帮助面板"],
   ["Shift + 拖动", "框选多个节点（也可点左下角「框选」开关）"],
-  ["双击空白处", "在该处新建节点"],
-  ["拖节点圆点", "拉连线到另一个节点；拉到空白处可新建并连线"],
+  ["双击空白处", "速建菜单：搜索+最近使用+常用预设，在该处建节点"],
+  ["双击节点标题/文本", "原地编辑（Enter 确认、Esc 取消、失焦保存）"],
+  ["双击图片/视频", "打开预览看大图（审核）"],
+  ["拖节点圆点", "拉连线；落空弹可接类型菜单，选中建节点并自动连线"],
+  ["双击连线", "编辑连线标签（删除走工具条/剪刀/Delete）"],
+  ["Alt + 拖节点", "暂时关闭智能参考线吸附"],
+  ["长按 / 右键节点", "节点菜单：复制/运行/锁定/改色/折叠/置顶/删除"],
 ];
 
 const OSS_LEARNED: [string, string, string][] = [
-  ["ComfyUI", "GPL-3.0", "分组/帧、连线按类型分色、队列与历史、资产侧栏、项目模板、快捷键与对齐分布"],
-  ["React Flow（xyflow）", "MIT", "小地图、节点浮动工具条、上下文缩放与自动布局思路"],
+  ["ComfyUI", "GPL-3.0", "分组/帧、连线按类型分色与样式、队列/历史/插队/中断、只重跑变化（dirty 检查）、节点库搜索、项目模板、快捷键与对齐分布"],
+  ["React Flow（xyflow）", "MIT", "小地图、节点浮动工具条（NodeToolbar）、节点拉伸（NodeResizer）、对齐参考线（helper lines）、拖线落空建节点、双击速建、命令面板"],
+  ["litegraph.js", "MIT", "节点模板/预设、右键菜单、快捷键体系"],
+  ["Flowise / Langflow", "Apache-2.0 / MIT", "节点库分类搜索、模板流一键插入、运行状态徽标"],
   ["Excalidraw", "MIT", "命令面板、框选、帧与导出、快捷键体系"],
   ["tldraw", "生产使用需许可证", "只学帧/分组/绑定设计，未引入其代码与依赖"],
   ["OpenDirector", "Apache-2.0", "画布 + 时间线轨道 + 选 Take 导出的编排思路"],
@@ -778,7 +797,7 @@ export function HelpPanel({ onClose }: { onClose: () => void }) {
             对齐与整理
           </h3>
           <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
-            框选多个节点后，左下角出现对齐条：左/中/右对齐、顶/中/底对齐、横向/纵向等距分布、一键整理（按类型分列排布，整理前会二次确认）。框选后也可直接建分组，整组拖动、折叠、改色、解散都在分组框上操作。
+            框选多个节点后，选中框上方浮出工具条（复制/运行/运行下游/锁定/改色/折叠/置顶/分组/对齐/存模板/删除），左下角也有对齐条：左/中/右、顶/中/底、横向/纵向等距分布、一键整理。拖单个节点时粉色智能参考线自动吸附边与中心（Alt 暂时关闭）。选中节点四角四边有拉伸手柄；连线可加标签、改虚线/颜色/粗细/流动/箭头、反向。左下角「节点库」可分类搜索、拖拽建节点、插入流水线模板、存取我的模板；队列面板支持插队、中断、只重跑变化与历史重跑。
           </p>
           <h3 className="mt-4 text-xs font-semibold text-[var(--text)]">
             开源学习说明

@@ -59,6 +59,15 @@ export const jjNodes = sqliteTable("jj_nodes", {
   groupId: integer("group_id"),
   favorite: integer("favorite").notNull().default(0),
   tagsJson: text("tags_json").notNull().default("[]"),
+  /* 画布专业版升级（2027-01-02，迁移 0043，只做加法）：locked=
+     锁定位置（不可拖/拉伸）；color=节点颜色标记（空=默认）；
+     collapsed=节点折叠只显标题；run_hash/run_at=上次成功运行的
+     输入哈希快照（只重跑变化用，空=从未记录）。 */
+  locked: integer("locked").notNull().default(0),
+  color: text("color").notNull().default(""),
+  collapsed: integer("collapsed").notNull().default(0),
+  runHash: text("run_hash").notNull().default(""),
+  runAt: integer("run_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -88,6 +97,10 @@ export const jjEdges = sqliteTable("jj_edges", {
     .references(() => jjProjects.id),
   fromNodeId: integer("from_node_id").notNull(),
   toNodeId: integer("to_node_id").notNull(),
+  /* 连线标签与样式（迁移 0043）：label 双击连线编辑；
+     style_json={dash,color,width,flow,arrow}，空对象=默认明显样式。 */
+  label: text("label").notNull().default(""),
+  styleJson: text("style_json").notNull().default("{}"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -283,13 +296,21 @@ export const jjBatchTasks = sqliteTable("jj_batch_tasks", {
   channel: text("channel").notNull().default(""),
   model: text("model").notNull().default(""),
   status: text("status", {
-    enum: ["queued", "running", "done", "failed", "cancelled"],
+    enum: ["queued", "running", "done", "failed", "cancelled", "skipped"],
   })
     .notNull()
     .default("queued"),
   error: text("error").notNull().default(""),
   estYuan: real("est_yuan").notNull().default(0),
   priceNote: text("price_note").notNull().default(""),
+  /* 队列升级（迁移 0043）：priority 插队（大者先跑）；
+     input_hash 入队时输入哈希；note 跳过/中断说明；
+     started/finished 耗时统计。 */
+  priority: integer("priority").notNull().default(0),
+  inputHash: text("input_hash").notNull().default(""),
+  note: text("note").notNull().default(""),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -590,6 +611,21 @@ export const jjKitRecords = sqliteTable("jj_kit_records", {
   kind: text("kind").notNull(),
   title: text("title").notNull().default(""),
   projectId: integer("project_id"),
+  dataJson: text("data_json").notNull().default("{}"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .default(new Date(0)),
+});
+
+/* 我的画布模板（2027-01-02，迁移 0043）：把多选节点存为可复用
+   模板（种类/标题/提示词/正文/设置/尺寸/相对位置/内部连线，
+   不带媒体字节），空间级跨项目复用。 */
+export const jjCanvasTemplates = sqliteTable("jj_canvas_templates", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull().default(""),
   dataJson: text("data_json").notNull().default("{}"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()

@@ -165,6 +165,10 @@ const nodeShape = z.object({
   groupId: z.number().nullable(),
   favorite: z.boolean(),
   tags: z.array(z.string()),
+  /* 画布专业版（迁移 0043）：锁定位置/颜色标记/折叠。 */
+  locked: z.boolean(),
+  color: z.string(),
+  collapsed: z.boolean(),
 });
 
 type NodeRow = typeof schema.jjNodes.$inferSelect;
@@ -239,6 +243,9 @@ async function nodeOut(
     groupId: row.groupId ?? null,
     favorite: row.favorite === 1,
     tags: parseTagsJson(row.tagsJson),
+    locked: row.locked === 1,
+    color: row.color ?? "",
+    collapsed: row.collapsed === 1,
   };
 }
 
@@ -4690,6 +4697,66 @@ interface BatchEstimateItem {
   skipReason: string;
 }
 
+/* ---- 画布专业版（2027-01-02）：只重跑变化的输入哈希 ----
+   节点输入 = 自身种类/提示词/正文/设置（剔除生成过程的易变键）
+   + 全部上游节点的标题/提示词/正文/媒体键。上游重跑换了媒体，
+   下游哈希随之变化，自然被判为需重跑。FNV-1a 双路哈希足够做
+   变化检测（不是安全用途）。 */
+function fnvHash(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x1000193;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+const VOLATILE_SETTING_KEYS = new Set([
+  "genStartedAt",
+  "genTaskId",
+  "extTaskId",
+  "extTaskProviderId",
+  "videoWidth",
+  "videoHeight",
+]);
+
+async function nodeInputHash(db: DB, node: NodeRow): Promise<string> {
+  const st = parseSettings(node);
+  const cleanSettings = Object.keys(st)
+    .filter((k) => !VOLATILE_SETTING_KEYS.has(k))
+    .sort()
+    .map((k) => `${k}=${st[k] ?? ""}`)
+    .join(";");
+  const ups = await upstreamNodes(db, node);
+  const upPart = ups
+    .map(
+      (u) =>
+        `${u.id}|${u.kind}|${u.title}|${u.prompt}|${u.content}|${u.blobKey ?? ""}|${u.status}`,
+    )
+    .join("\n");
+  return fnvHash(
+    `${node.kind}\n${node.prompt}\n${node.content}\n${cleanSettings}\n--上游--\n${upPart}`,
+  );
+}
+
+async function recordNodeRunHash(db: DB, nodeId: number): Promise<void> {
+  const node = await getNode(db, nodeId);
+  if (!node) return;
+  const hash = await nodeInputHash(db, node);
+  await db
+    .update(schema.jjNodes)
+    .set({ runHash: hash, runAt: new Date() })
+    .where(eq(schema.jjNodes.id, nodeId));
+}
+
+function nodeHasResult(node: NodeRow): boolean {
+  if (node.kind === "text" || node.kind === "search")
+    return node.content.trim() !== "";
+  return !!node.blobKey;
+}
+
 async function estimateBatchNode(
   db: DB,
   node: NodeRow,
@@ -8667,6 +8734,8 @@ const lazyActions = {
           id: z.number(),
           fromNodeId: z.number(),
           toNodeId: z.number(),
+          label: z.string(),
+          styleJson: z.string(),
         }),
       ),
       packs: z.array(
@@ -8707,6 +8776,8 @@ const lazyActions = {
           id: schema.jjEdges.id,
           fromNodeId: schema.jjEdges.fromNodeId,
           toNodeId: schema.jjEdges.toNodeId,
+          label: schema.jjEdges.label,
+          styleJson: schema.jjEdges.styleJson,
         })
         .from(schema.jjEdges)
         .where(eq(schema.jjEdges.projectId, run.projectId));
@@ -8736,6 +8807,8 @@ const lazyActions = {
             id: e.id,
             fromNodeId: e.fromNodeId,
             toNodeId: e.toNodeId,
+            label: e.label ?? "",
+            styleJson: e.styleJson ?? "{}",
           })),
         packs: packRows
           .filter((p) => packIds.has(p.id))
@@ -12038,6 +12111,8 @@ const jinjieActions = {
           id: e.id,
           fromNodeId: e.fromNodeId,
           toNodeId: e.toNodeId,
+          label: e.label ?? "",
+          styleJson: e.styleJson ?? "{}",
         })),
       };
       const safeName =
@@ -12190,6 +12265,8 @@ const jinjieActions = {
           id: z.number(),
           fromNodeId: z.number(),
           toNodeId: z.number(),
+          label: z.string(),
+          styleJson: z.string(),
         }),
       ),
       groups: z.array(
@@ -12327,6 +12404,8 @@ const jinjieActions = {
           id: e.id,
           fromNodeId: e.fromNodeId,
           toNodeId: e.toNodeId,
+          label: e.label ?? "",
+          styleJson: e.styleJson ?? "{}",
         })),
         groups: groupRows.map((g) => ({
           id: g.id,
@@ -12412,11 +12491,19 @@ const jinjieActions = {
          outgrows the 20k text-body cap once a scene fills up. */
       content: z.string().optional(),
       settingsJson: z.string().max(2000).optional(),
+      /* 画布专业版：置顶 z / 锁定 / 改色 / 折叠（布尔转 0/1）。 */
+      z: z.number().optional(),
+      locked: z.boolean().optional(),
+      color: z.string().max(32).optional(),
+      collapsed: z.boolean().optional(),
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const { id, ...patch } = args;
+      const { id, locked, collapsed, ...rest } = args;
+      const patch: Record<string, unknown> = { ...rest };
+      if (locked != null) patch["locked"] = locked ? 1 : 0;
+      if (collapsed != null) patch["collapsed"] = collapsed ? 1 : 0;
       if (Object.keys(patch).length > 0) {
         await db
           .update(schema.jjNodes)
@@ -16249,6 +16336,7 @@ const jinjieActions = {
     request: z.object({
       projectId: z.number(),
       nodeIds: z.array(z.number()).min(1).max(100),
+      priority: z.number().int().min(0).max(1000000).default(0),
     }),
     response: z.object({
       batchId: z.string(),
@@ -16292,6 +16380,8 @@ const jinjieActions = {
           status: "queued",
           estYuan: est.estYuan,
           priceNote: est.priceNote,
+          priority: args.priority,
+          inputHash: await nodeInputHash(db, node),
         });
         enqueued += 1;
         total += est.estYuan;
@@ -16319,12 +16409,16 @@ const jinjieActions = {
           kind: z.string(),
           channel: z.string(),
           model: z.string(),
-          status: z.enum(["queued", "running", "done", "failed", "cancelled"]),
+          status: z.enum(["queued", "running", "done", "failed", "cancelled", "skipped"]),
           error: z.string(),
           estYuan: z.number(),
           priceNote: z.string(),
+          priority: z.number(),
+          note: z.string(),
           createdAt: z.string(),
           updatedAt: z.string(),
+          startedAt: z.string().nullable(),
+          finishedAt: z.string().nullable(),
         }),
       ),
     }),
@@ -16349,8 +16443,12 @@ const jinjieActions = {
           error: r.error,
           estYuan: r.estYuan,
           priceNote: r.priceNote,
+          priority: r.priority ?? 0,
+          note: r.note ?? "",
           createdAt: r.createdAt.toISOString(),
           updatedAt: r.updatedAt.toISOString(),
+          startedAt: r.startedAt ? r.startedAt.toISOString() : null,
+          finishedAt: r.finishedAt ? r.finishedAt.toISOString() : null,
         })),
       };
     },
@@ -16361,20 +16459,36 @@ const jinjieActions = {
       "Moves one batch task to a new status (the canvas queue runner claims queued tasks as running and records done/failed with the real error).",
     request: z.object({
       id: z.number(),
-      status: z.enum(["queued", "running", "done", "failed", "cancelled"]),
+      status: z.enum(["queued", "running", "done", "failed", "cancelled", "skipped"]),
       error: z.string().max(1000).default(""),
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const now = new Date();
       await db
         .update(schema.jjBatchTasks)
         .set({
           status: args.status,
           error: args.error,
-          updatedAt: new Date(),
+          updatedAt: now,
+          ...(args.status === "running" ? { startedAt: now } : {}),
+          ...(args.status === "done" ||
+          args.status === "failed" ||
+          args.status === "cancelled" ||
+          args.status === "skipped"
+            ? { finishedAt: now }
+            : {}),
         })
         .where(eq(schema.jjBatchTasks.id, args.id));
+      if (args.status === "done") {
+        const rows = await db
+          .select({ nodeId: schema.jjBatchTasks.nodeId })
+          .from(schema.jjBatchTasks)
+          .where(eq(schema.jjBatchTasks.id, args.id))
+          .limit(1);
+        if (rows[0]) await recordNodeRunHash(db, rows[0].nodeId);
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -16548,6 +16662,891 @@ const jinjieActions = {
         estYuanDone: sum(rows.filter((r) => r.status === "done")),
         estYuanAll: sum(rows),
       };
+    },
+  }),
+
+  /* ---- 画布专业版升级（2027-01-02）：连线标签样式 / 队列插队
+     中断只重跑变化 / 节点库模板 / 删除撤销。只学开源画布
+     （React Flow/ComfyUI/litegraph/Flowise/tldraw）的功能交互，
+     自研实现；全部加法，存量数据不动。 ---- */
+  jjUpdateEdge: defineAction({
+    description:
+      "Updates a connection line's label and/or style (styleJson: {dash,color,width,flow,arrow}). Empty style keeps the default clearly-visible line.",
+    request: z.object({
+      id: z.number(),
+      label: z.string().max(80).optional(),
+      styleJson: z.string().max(500).optional(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const patch: Record<string, unknown> = {};
+      if (args.label != null) patch["label"] = args.label;
+      if (args.styleJson != null) {
+        try {
+          JSON.parse(args.styleJson);
+        } catch {
+          throw new Error("连线样式格式不对，已拒绝保存");
+        }
+        patch["styleJson"] = args.styleJson;
+      }
+      if (Object.keys(patch).length > 0) {
+        await db
+          .update(schema.jjEdges)
+          .set(patch)
+          .where(eq(schema.jjEdges.id, args.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjReverseEdge: defineAction({
+    description:
+      "Reverses one connection line's direction (from/to swap), keeping its label and style. One line per pair still holds.",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjEdges)
+        .where(eq(schema.jjEdges.id, args.id))
+        .limit(1);
+      const e = rows[0];
+      if (!e) throw new Error("连线不存在");
+      await db
+        .update(schema.jjEdges)
+        .set({ fromNodeId: e.toNodeId, toNodeId: e.fromNodeId })
+        .where(eq(schema.jjEdges.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjPrioritizeBatchTask: defineAction({
+    description:
+      "Moves one queued batch task to the front of the queue （插队）: its priority becomes higher than every other queued task in the project, so the runner claims it next.",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true), priority: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjBatchTasks)
+        .where(eq(schema.jjBatchTasks.id, args.id))
+        .limit(1);
+      const t = rows[0];
+      if (!t) throw new Error("任务不存在");
+      if (t.status !== "queued")
+        throw new Error("只有排队中的任务可以插队");
+      const queued = await db
+        .select({ priority: schema.jjBatchTasks.priority })
+        .from(schema.jjBatchTasks)
+        .where(eq(schema.jjBatchTasks.projectId, t.projectId));
+      const priority =
+        queued.reduce((m, r) => Math.max(m, r.priority ?? 0), 0) + 1;
+      await db
+        .update(schema.jjBatchTasks)
+        .set({ priority, note: "已插队，下一个运行", updatedAt: new Date() })
+        .where(eq(schema.jjBatchTasks.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const, priority };
+    },
+  }),
+
+  jjRequeueBatchTask: defineAction({
+    description:
+      "Re-queues one finished/failed/cancelled batch task so it runs again (history row is reused, timing reset).",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjBatchTasks)
+        .where(eq(schema.jjBatchTasks.id, args.id))
+        .limit(1);
+      const t = rows[0];
+      if (!t) throw new Error("任务不存在");
+      if (t.status === "queued" || t.status === "running")
+        throw new Error("这个任务已经在队列里了");
+      await db
+        .update(schema.jjBatchTasks)
+        .set({
+          status: "queued",
+          error: "",
+          note: "手动重跑",
+          startedAt: null,
+          finishedAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.jjBatchTasks.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjInterruptBatch: defineAction({
+    description:
+      "Interrupts a project's batch run honestly: queued tasks are cancelled so nothing else gets scheduled; already-running tasks cannot recall the request already sent to the provider, so they keep running to completion and are annotated as such — never faked as stopped.",
+    request: z.object({ projectId: z.number() }),
+    response: z.object({
+      cancelledQueued: z.number(),
+      runningAnnotated: z.number(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjBatchTasks)
+        .where(eq(schema.jjBatchTasks.projectId, args.projectId));
+      let cancelledQueued = 0;
+      let runningAnnotated = 0;
+      for (const r of rows) {
+        if (r.status === "queued") {
+          await db
+            .update(schema.jjBatchTasks)
+            .set({
+              status: "cancelled",
+              note: "已中断：排队任务取消，不再调度",
+              finishedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.jjBatchTasks.id, r.id));
+          cancelledQueued += 1;
+        } else if (r.status === "running") {
+          await db
+            .update(schema.jjBatchTasks)
+            .set({
+              note: "已请求中断：当前生成请求已发出、无法撤回，结果回来仍会落到节点；完成后不再调度后续",
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.jjBatchTasks.id, r.id));
+          runningAnnotated += 1;
+        }
+      }
+      ctx.invalidateQueries();
+      return {
+        cancelledQueued,
+        runningAnnotated,
+        message:
+          runningAnnotated > 0
+            ? `已中断调度：取消 ${cancelledQueued} 个排队任务；${runningAnnotated} 个运行中的请求已发出无法撤回，完成后停下`
+            : `已中断：取消 ${cancelledQueued} 个排队任务，没有运行中的任务`,
+      };
+    },
+  }),
+
+  jjRecordNodeRunHash: defineAction({
+    description:
+      "Records a node's current input hash as its last-successful-run snapshot (called by the canvas after a single-node generation succeeds), so 只重跑变化 can later tell whether its inputs changed.",
+    request: z.object({ nodeId: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await recordNodeRunHash(db, args.nodeId);
+      return { ok: true as const };
+    },
+  }),
+
+  jjRerunChanged: defineAction({
+    description:
+      "只重跑变化 (dirty check, ComfyUI-style): compares each candidate node's current input hash (own prompt/content/settings + upstream titles/prompts/content/media) with its last successful run snapshot. Only changed nodes and their downstream are enqueued; unchanged nodes reuse their last result and get a skipped task row saying so. Nodes with a result but no snapshot get a baseline snapshot and are skipped (no quota wasted). Paid tasks require confirmPaid=true after the estimate is shown; without it nothing is enqueued and the estimate is returned. Image review gates are untouched — rerun results still wait for user review like any generation.",
+    request: z.object({
+      projectId: z.number(),
+      nodeIds: z.array(z.number()).max(200).optional(),
+      confirmPaid: z.boolean().default(false),
+    }),
+    response: z.object({
+      needsConfirm: z.boolean(),
+      enqueued: z.number(),
+      skipped: z.number(),
+      totalYuan: z.number(),
+      hasPaid: z.boolean(),
+      changed: z.array(
+        z.object({
+          nodeId: z.number(),
+          nodeTitle: z.string(),
+          reason: z.string(),
+          estYuan: z.number(),
+          priceNote: z.string(),
+        }),
+      ),
+      skippedItems: z.array(
+        z.object({
+          nodeId: z.number(),
+          nodeTitle: z.string(),
+          reason: z.string(),
+        }),
+      ),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const projectNodes = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId))
+        .orderBy(asc(schema.jjNodes.id));
+      const byId = new Map(projectNodes.map((n) => [n.id, n]));
+      const wanted =
+        args.nodeIds && args.nodeIds.length > 0
+          ? [...new Set(args.nodeIds)]
+          : projectNodes
+              .filter((n) =>
+                ["text", "image", "video", "audio", "search"].includes(n.kind),
+              )
+              .map((n) => n.id);
+      const candidates = wanted
+        .map((id) => byId.get(id))
+        .filter(
+          (n): n is NodeRow => n != null && n.kind !== "stage3d",
+        );
+      const edgeRows = await db
+        .select()
+        .from(schema.jjEdges)
+        .where(eq(schema.jjEdges.projectId, args.projectId));
+      const downstreamOf = new Map<number, number[]>();
+      for (const e of edgeRows) {
+        const list = downstreamOf.get(e.fromNodeId) ?? [];
+        list.push(e.toNodeId);
+        downstreamOf.set(e.fromNodeId, list);
+      }
+      type Plan = { node: NodeRow; reason: string };
+      const changedMap = new Map<number, Plan>();
+      const skippedItems: { nodeId: number; nodeTitle: string; reason: string }[] = [];
+      for (const node of candidates) {
+        const title = node.title.trim() || `节点 ${node.id}`;
+        if (node.status === "generating") {
+          skippedItems.push({ nodeId: node.id, nodeTitle: title, reason: "正在生成中，已跳过" });
+          continue;
+        }
+        const hash = await nodeInputHash(db, node);
+        if (!node.runHash) {
+          if (nodeHasResult(node)) {
+            /* 无快照但已有结果：建基线不重跑，省额度且如实标注。 */
+            await db
+              .update(schema.jjNodes)
+              .set({ runHash: hash, runAt: new Date() })
+              .where(eq(schema.jjNodes.id, node.id));
+            skippedItems.push({
+              nodeId: node.id,
+              nodeTitle: title,
+              reason: "无运行快照，已按现有结果建基线，未重跑",
+            });
+          } else {
+            changedMap.set(node.id, { node, reason: "还没有结果，首次运行" });
+          }
+        } else if (node.runHash !== hash) {
+          changedMap.set(node.id, { node, reason: "内容或上游已变化" });
+        } else {
+          skippedItems.push({
+            nodeId: node.id,
+            nodeTitle: title,
+            reason: "未变化，复用上次结果",
+          });
+        }
+      }
+      /* 下游传播：变化节点的全部下游一并重跑（在候选范围内）。 */
+      const candidateIds = new Set(candidates.map((n) => n.id));
+      const queue = [...changedMap.keys()];
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        if (cur == null) continue;
+        for (const nextId of downstreamOf.get(cur) ?? []) {
+          if (!candidateIds.has(nextId) || changedMap.has(nextId)) continue;
+          const next = byId.get(nextId);
+          if (!next || next.status === "generating") continue;
+          changedMap.set(nextId, { node: next, reason: "上游变化，连带重跑" });
+          const si = skippedItems.findIndex((s) => s.nodeId === nextId);
+          if (si >= 0) skippedItems.splice(si, 1);
+          queue.push(nextId);
+        }
+      }
+      const rules = await loadPriceRules(db);
+      const changed: {
+        nodeId: number;
+        nodeTitle: string;
+        reason: string;
+        estYuan: number;
+        priceNote: string;
+        node: NodeRow;
+      }[] = [];
+      for (const plan of changedMap.values()) {
+        const est = await estimateBatchNode(db, plan.node, rules);
+        if (est.skipReason) {
+          skippedItems.push({
+            nodeId: plan.node.id,
+            nodeTitle: est.nodeTitle,
+            reason: est.skipReason,
+          });
+          continue;
+        }
+        changed.push({
+          nodeId: plan.node.id,
+          nodeTitle: est.nodeTitle,
+          reason: plan.reason,
+          estYuan: est.estYuan,
+          priceNote: est.priceNote,
+          node: plan.node,
+        });
+      }
+      const totalYuan =
+        Math.round(changed.reduce((a, c) => a + c.estYuan, 0) * 100) / 100;
+      const hasPaid = changed.some((c) => c.estYuan > 0);
+      const changedOut = changed.map((c) => ({
+        nodeId: c.nodeId,
+        nodeTitle: c.nodeTitle,
+        reason: c.reason,
+        estYuan: c.estYuan,
+        priceNote: c.priceNote,
+      }));
+      if (hasPaid && !args.confirmPaid) {
+        return {
+          needsConfirm: true,
+          enqueued: 0,
+          skipped: skippedItems.length,
+          totalYuan,
+          hasPaid,
+          changed: changedOut,
+          skippedItems,
+          message: `只重跑变化：${changed.length} 个节点需重跑，预计 ¥${totalYuan.toFixed(2)}（含付费），确认后才入队；${skippedItems.length} 个未变化已跳过`,
+        };
+      }
+      const batchId = `b${Date.now()}`;
+      for (const c of changed) {
+        const est = await estimateBatchNode(db, c.node, rules);
+        await db.insert(schema.jjBatchTasks).values({
+          batchId,
+          projectId: args.projectId,
+          nodeId: c.nodeId,
+          nodeTitle: c.nodeTitle,
+          kind: est.kind,
+          channel: est.channel,
+          model: est.model,
+          status: "queued",
+          estYuan: est.estYuan,
+          priceNote: est.priceNote,
+          note: `只重跑变化：${c.reason}`,
+          inputHash: await nodeInputHash(db, c.node),
+        });
+      }
+      for (const s of skippedItems) {
+        const node = byId.get(s.nodeId);
+        await db.insert(schema.jjBatchTasks).values({
+          batchId,
+          projectId: args.projectId,
+          nodeId: s.nodeId,
+          nodeTitle: s.nodeTitle,
+          kind: node?.kind ?? "",
+          channel: "",
+          model: "",
+          status: "skipped",
+          estYuan: 0,
+          priceNote: "已跳过，不计费",
+          note: s.reason,
+          finishedAt: new Date(),
+        });
+      }
+      ctx.invalidateQueries();
+      return {
+        needsConfirm: false,
+        enqueued: changed.length,
+        skipped: skippedItems.length,
+        totalYuan,
+        hasPaid,
+        changed: changedOut,
+        skippedItems,
+        message:
+          changed.length > 0
+            ? `只重跑变化：${changed.length} 个节点已入队，${skippedItems.length} 个未变化已跳过（复用上次结果）`
+            : `没有变化的节点，${skippedItems.length} 个全部跳过，复用上次结果，不花额度`,
+      };
+    },
+  }),
+
+  jjListCanvasTemplates: defineAction({
+    description:
+      "Lists the user's saved canvas templates （我的模板） with node counts, newest first.",
+    request: z.object({}),
+    response: z.object({
+      templates: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          nodeCount: z.number(),
+          updatedAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjCanvasTemplates)
+        .orderBy(desc(schema.jjCanvasTemplates.id))
+        .limit(100);
+      return {
+        templates: rows.map((r) => {
+          let nodeCount = 0;
+          try {
+            const data = JSON.parse(r.dataJson || "{}") as {
+              nodes?: unknown[];
+            };
+            nodeCount = Array.isArray(data.nodes) ? data.nodes.length : 0;
+          } catch {
+            nodeCount = 0;
+          }
+          return {
+            id: r.id,
+            name: r.name,
+            nodeCount,
+            updatedAt: r.updatedAt.toISOString(),
+          };
+        }),
+      };
+    },
+  }),
+
+  jjSaveCanvasTemplate: defineAction({
+    description:
+      "Saves the selected nodes of a project as a reusable canvas template (kind/title/prompt/content/settings/size/relative positions/internal edges; media bytes are not copied — inserted templates are editable skeletons).",
+    request: z.object({
+      projectId: z.number(),
+      nodeIds: z.array(z.number()).min(1).max(100),
+      name: z.string().trim().min(1).max(60),
+    }),
+    response: z.object({ id: z.number(), nodeCount: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId));
+      const picked = rows.filter((n) => args.nodeIds.includes(n.id));
+      if (picked.length === 0) throw new Error("没有可保存的节点");
+      const minX = Math.min(...picked.map((n) => n.x));
+      const minY = Math.min(...picked.map((n) => n.y));
+      const indexOf = new Map(picked.map((n, i) => [n.id, i]));
+      const edgeRows = await db
+        .select()
+        .from(schema.jjEdges)
+        .where(eq(schema.jjEdges.projectId, args.projectId));
+      const data = {
+        nodes: picked.map((n) => ({
+          kind: n.kind,
+          title: n.title,
+          prompt: n.prompt,
+          content: n.kind === "stage3d" ? "" : n.content,
+          settingsJson: n.settingsJson,
+          dx: n.x - minX,
+          dy: n.y - minY,
+          w: n.w,
+          h: n.h,
+          color: n.color ?? "",
+        })),
+        edges: edgeRows
+          .filter((e) => indexOf.has(e.fromNodeId) && indexOf.has(e.toNodeId))
+          .map((e) => ({
+            from: indexOf.get(e.fromNodeId) ?? 0,
+            to: indexOf.get(e.toNodeId) ?? 0,
+            label: e.label ?? "",
+            styleJson: e.styleJson ?? "{}",
+          })),
+      };
+      const inserted = await db
+        .insert(schema.jjCanvasTemplates)
+        .values({
+          name: args.name,
+          dataJson: JSON.stringify(data),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .returning({ id: schema.jjCanvasTemplates.id });
+      ctx.invalidateQueries();
+      return { id: inserted[0]?.id ?? 0, nodeCount: picked.length };
+    },
+  }),
+
+  jjInsertCanvasTemplate: defineAction({
+    description:
+      "Inserts a saved canvas template into a project at the given canvas position, recreating its nodes and internal edges as an editable skeleton (no generation is called).",
+    request: z.object({
+      templateId: z.number(),
+      projectId: z.number(),
+      x: z.number(),
+      y: z.number(),
+    }),
+    response: z.object({
+      nodeIds: z.array(z.number()),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjCanvasTemplates)
+        .where(eq(schema.jjCanvasTemplates.id, args.templateId))
+        .limit(1);
+      const tpl = rows[0];
+      if (!tpl) throw new Error("模板不存在");
+      let data: {
+        nodes?: {
+          kind: string;
+          title: string;
+          prompt: string;
+          content: string;
+          settingsJson: string;
+          dx: number;
+          dy: number;
+          w: number;
+          h: number;
+          color?: string;
+        }[];
+        edges?: { from: number; to: number; label?: string; styleJson?: string }[];
+      } = {};
+      try {
+        data = JSON.parse(tpl.dataJson || "{}") as typeof data;
+      } catch {
+        throw new Error("模板数据损坏，无法插入");
+      }
+      const specs = (data.nodes ?? []).slice(0, 100);
+      if (specs.length === 0) throw new Error("模板里没有节点");
+      const siblings = await db
+        .select({ z: schema.jjNodes.z })
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId));
+      let z = siblings.reduce((m, s) => Math.max(m, s.z), 0);
+      const newIds: number[] = [];
+      for (const spec of specs) {
+        const kind = (
+          ["text", "image", "video", "audio", "stage3d", "search"].includes(
+            spec.kind,
+          )
+            ? spec.kind
+            : "text"
+        ) as NodeRow["kind"];
+        z += 1;
+        const ins = await db
+          .insert(schema.jjNodes)
+          .values({
+            projectId: args.projectId,
+            kind,
+            x: args.x + (spec.dx || 0),
+            y: args.y + (spec.dy || 0),
+            w: Math.min(1200, Math.max(160, spec.w || 300)),
+            h: Math.min(1200, Math.max(60, spec.h || 200)),
+            z,
+            title: spec.title || "",
+            prompt: spec.prompt || "",
+            content:
+              kind === "stage3d" ? JJ_BLANK_SCENE_JSON : spec.content || "",
+            settingsJson: spec.settingsJson || "{}",
+            color: spec.color || "",
+          })
+          .returning({ id: schema.jjNodes.id });
+        newIds.push(ins[0]?.id ?? 0);
+      }
+      for (const e of data.edges ?? []) {
+        const fromId = newIds[e.from];
+        const toId = newIds[e.to];
+        if (!fromId || !toId || fromId === toId) continue;
+        await db.insert(schema.jjEdges).values({
+          projectId: args.projectId,
+          fromNodeId: fromId,
+          toNodeId: toId,
+          label: e.label ?? "",
+          styleJson: e.styleJson ?? "{}",
+        });
+      }
+      ctx.invalidateQueries();
+      return {
+        nodeIds: newIds,
+        message: `模板「${tpl.name}」已插入 ${newIds.length} 个节点（骨架，不带原媒体，改好提示词再生成）`,
+      };
+    },
+  }),
+
+  jjDeleteCanvasTemplate: defineAction({
+    description: "Deletes one saved canvas template.",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.jjCanvasTemplates)
+        .where(eq(schema.jjCanvasTemplates.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  jjInsertTemplateFlow: defineAction({
+    description:
+      "Inserts a built-in pipeline template flow into the current canvas at the given position （漫剧单集/角色四视图+分镜/短剧口播/产品图批量）: editable skeleton nodes with edges, default style 3D国漫 wording, no generation called, no cover nodes.",
+    request: z.object({
+      projectId: z.number(),
+      template: z.enum(["manhua", "fourview", "koubo", "product"]),
+      x: z.number(),
+      y: z.number(),
+    }),
+    response: z.object({
+      nodeIds: z.array(z.number()),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      type Spec = {
+        kind: "text" | "image" | "video" | "audio";
+        title: string;
+        body: string;
+        col: number;
+        row: number;
+      };
+      const flows: Record<string, { name: string; specs: Spec[]; links: [number, number][] }> = {
+        manhua: {
+          name: "漫剧单集",
+          specs: [
+            { kind: "text", title: "剧本", body: "本集剧本：场次、人物（全员成年）、台词、每镜时长。默认画风 3D国漫。", col: 0, row: 0 },
+            { kind: "image", title: "角色四视图", body: "角色设定图：前后左右四视图全身+面部特写同图，3D国漫，成年角色，纯色背景。", col: 1, row: 0 },
+            { kind: "image", title: "场景图", body: "常驻场景设定图：空间布局与光影基准，3D国漫。", col: 1, row: 1 },
+            { kind: "image", title: "分镜图", body: "本镜分镜图：只引用出场角色（≤2）+场景1+道具1，3D国漫。", col: 2, row: 0 },
+            { kind: "audio", title: "配音", body: "", col: 2, row: 1 },
+            { kind: "video", title: "逐镜视频", body: "图生视频：动作与运镜写清，时长与台词对位。", col: 3, row: 0 },
+            { kind: "text", title: "合成检查", body: "□ 出图已审核通过 □ 字幕配音对位 □ AI生成标识 □ 1080×1920/25fps □ 合规自查", col: 4, row: 0 },
+          ],
+          links: [[0, 1], [0, 2], [0, 3], [1, 3], [2, 3], [0, 4], [3, 5], [4, 5], [5, 6]],
+        },
+        fourview: {
+          name: "角色四视图+分镜",
+          specs: [
+            { kind: "text", title: "角色锁定词", body: "面部/发型发色/五官/体型/服装主色/标志物，成年角色，3D国漫。", col: 0, row: 0 },
+            { kind: "image", title: "角色四视图", body: "前后左右四视图全身+面部特写同图，同一角色同一服装，纯色背景，3D国漫。", col: 1, row: 0 },
+            { kind: "image", title: "分镜图1", body: "引用四视图角色出场，景别与动作写清。", col: 2, row: 0 },
+            { kind: "image", title: "分镜图2", body: "引用四视图角色出场，景别与动作写清。", col: 2, row: 1 },
+            { kind: "video", title: "逐镜视频", body: "以分镜图为首帧图生视频。", col: 3, row: 0 },
+          ],
+          links: [[0, 1], [1, 2], [1, 3], [2, 4]],
+        },
+        koubo: {
+          name: "短剧口播",
+          specs: [
+            { kind: "text", title: "口播文案", body: "开头钩子+正文要点+结尾引导，按约4字/秒估时长，全员成年。", col: 0, row: 0 },
+            { kind: "audio", title: "配音", body: "", col: 1, row: 0 },
+            { kind: "image", title: "人物画面", body: "口播人物画面，3D国漫或写实按项目画风。", col: 1, row: 1 },
+            { kind: "video", title: "成片视频", body: "人物口播视频，口型与配音对位。", col: 2, row: 0 },
+            { kind: "text", title: "发布检查", body: "□ 字幕对位 □ AI声明 □ 标题话题 □ 合规自查", col: 3, row: 0 },
+          ],
+          links: [[0, 1], [0, 2], [1, 3], [2, 3], [3, 4]],
+        },
+        product: {
+          name: "产品图批量",
+          specs: [
+            { kind: "text", title: "产品卖点", body: "产品名、核心卖点、目标人群、画面风格、禁用词。", col: 0, row: 0 },
+            { kind: "image", title: "主图", body: "产品主图，主体完整清晰。", col: 1, row: 0 },
+            { kind: "image", title: "场景图", body: "产品使用场景图。", col: 1, row: 1 },
+            { kind: "image", title: "细节图", body: "产品细节特写。", col: 1, row: 2 },
+            { kind: "text", title: "上架检查", body: "□ 尺寸 □ 无水印无夸大词 □ 细节与实物一致 □ 文件命名", col: 2, row: 0 },
+          ],
+          links: [[0, 1], [0, 2], [0, 3], [1, 4]],
+        },
+      };
+      const flow = flows[args.template];
+      if (!flow) throw new Error("模板不存在");
+      const siblings = await db
+        .select({ z: schema.jjNodes.z })
+        .from(schema.jjNodes)
+        .where(eq(schema.jjNodes.projectId, args.projectId));
+      let z = siblings.reduce((m, s) => Math.max(m, s.z), 0);
+      const newIds: number[] = [];
+      for (const spec of flow.specs) {
+        z += 1;
+        const settings =
+          spec.kind === "video"
+            ? { aspect: "9:16", duration: "5s", model: "Muse Video" }
+            : spec.kind === "image"
+              ? { aspect: "9:16", model: "Muse 图片", styleName: "3D国漫" }
+              : {};
+        const ins = await db
+          .insert(schema.jjNodes)
+          .values({
+            projectId: args.projectId,
+            kind: spec.kind,
+            x: args.x + spec.col * 400,
+            y: args.y + spec.row * 330,
+            w: 300,
+            h: 200,
+            z,
+            title: spec.title,
+            prompt: spec.body,
+            content: spec.kind === "text" ? spec.body : "",
+            settingsJson: JSON.stringify(settings),
+          })
+          .returning({ id: schema.jjNodes.id });
+        newIds.push(ins[0]?.id ?? 0);
+      }
+      for (const [from, to] of flow.links) {
+        const fromId = newIds[from];
+        const toId = newIds[to];
+        if (!fromId || !toId) continue;
+        await db.insert(schema.jjEdges).values({
+          projectId: args.projectId,
+          fromNodeId: fromId,
+          toNodeId: toId,
+        });
+      }
+      ctx.invalidateQueries();
+      return {
+        nodeIds: newIds,
+        message: `模板「${flow.name}」已插入 ${newIds.length} 个节点并连好线（骨架，改好提示词再生成；出图仍走审核关）`,
+      };
+    },
+  }),
+
+  jjDeleteNodeWithUndo: defineAction({
+    description:
+      "Deletes a node like jjDeleteNode but first snapshots the full row plus its edges into a trash record and returns an undo token; the media blob is kept so jjRestoreDeletedNode can bring the node back exactly (Ctrl+Z).",
+    request: z.object({ id: z.number() }),
+    response: z.object({ ok: z.literal(true), undoToken: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(db, args.id);
+      if (!node) throw new Error("节点不存在");
+      const touching = await db
+        .select()
+        .from(schema.jjEdges)
+        .where(eq(schema.jjEdges.projectId, node.projectId));
+      const ownEdges = touching.filter(
+        (e) => e.fromNodeId === args.id || e.toNodeId === args.id,
+      );
+      const snapshot = {
+        node: {
+          ...node,
+          createdAt: node.createdAt.toISOString(),
+          runAt: node.runAt ? node.runAt.toISOString() : null,
+        },
+        edges: ownEdges.map((e) => ({
+          fromNodeId: e.fromNodeId,
+          toNodeId: e.toNodeId,
+          label: e.label ?? "",
+          styleJson: e.styleJson ?? "{}",
+        })),
+      };
+      const trash = await db
+        .insert(schema.jjKitRecords)
+        .values({
+          kind: "node_trash",
+          title: node.title || `节点 ${node.id}`,
+          projectId: node.projectId,
+          dataJson: JSON.stringify(snapshot),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .returning({ id: schema.jjKitRecords.id });
+      for (const e of ownEdges) {
+        await db.delete(schema.jjEdges).where(eq(schema.jjEdges.id, e.id));
+      }
+      await db
+        .delete(schema.jjNodeTakes)
+        .where(eq(schema.jjNodeTakes.nodeId, args.id));
+      await db.delete(schema.jjNodes).where(eq(schema.jjNodes.id, args.id));
+      /* 媒体 blob 保留给撤销恢复；不恢复时成为孤儿文件，不影响
+         任何现存节点（与删节点先删行后删文件的口径一致）。 */
+      ctx.invalidateQueries();
+      return { ok: true as const, undoToken: trash[0]?.id ?? 0 };
+    },
+  }),
+
+  jjRestoreDeletedNode: defineAction({
+    description:
+      "Restores a node deleted via jjDeleteNodeWithUndo (same id when free, media, settings, lock/color/collapsed and its edges with labels/styles), for Ctrl+Z undo.",
+    request: z.object({ undoToken: z.number() }),
+    response: z.object({ node: nodeShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.jjKitRecords)
+        .where(eq(schema.jjKitRecords.id, args.undoToken))
+        .limit(1);
+      const trash = rows[0];
+      if (!trash || trash.kind !== "node_trash")
+        throw new Error("撤销记录不存在或已过期");
+      let snapshot: {
+        node: Record<string, unknown>;
+        edges: {
+          fromNodeId: number;
+          toNodeId: number;
+          label: string;
+          styleJson: string;
+        }[];
+      };
+      try {
+        snapshot = JSON.parse(trash.dataJson) as typeof snapshot;
+      } catch {
+        throw new Error("撤销记录损坏，无法恢复");
+      }
+      const n = snapshot.node;
+      const wantedId = Number(n["id"] ?? 0);
+      const existing = wantedId > 0 ? await getNode(db, wantedId) : null;
+      const values = {
+        ...(existing ? {} : { id: wantedId }),
+        projectId: Number(n["projectId"] ?? trash.projectId ?? 0),
+        kind: String(n["kind"] ?? "text") as NodeRow["kind"],
+        x: Number(n["x"] ?? 0),
+        y: Number(n["y"] ?? 0),
+        w: Number(n["w"] ?? 300),
+        h: Number(n["h"] ?? 200),
+        z: Number(n["z"] ?? 0),
+        title: String(n["title"] ?? ""),
+        prompt: String(n["prompt"] ?? ""),
+        content: String(n["content"] ?? ""),
+        blobKey: (n["blobKey"] as string | null) ?? null,
+        mimeType: (n["mimeType"] as string | null) ?? null,
+        status: (String(n["status"] ?? "idle") === "generating"
+          ? "idle"
+          : String(n["status"] ?? "idle")) as NodeRow["status"],
+        statusNote: String(n["statusNote"] ?? ""),
+        settingsJson: String(n["settingsJson"] ?? "{}"),
+        deskExportsJson: String(n["deskExportsJson"] ?? "{}"),
+        genSeconds: (n["genSeconds"] as number | null) ?? null,
+        timelineOrder: (n["timelineOrder"] as number | null) ?? null,
+        groupId: (n["groupId"] as number | null) ?? null,
+        favorite: Number(n["favorite"] ?? 0),
+        tagsJson: String(n["tagsJson"] ?? "[]"),
+        locked: Number(n["locked"] ?? 0),
+        color: String(n["color"] ?? ""),
+        collapsed: Number(n["collapsed"] ?? 0),
+        runHash: String(n["runHash"] ?? ""),
+      };
+      const inserted = await db
+        .insert(schema.jjNodes)
+        .values(values)
+        .returning();
+      const row = inserted[0];
+      if (!row) throw new Error("恢复节点失败");
+      const idMap = new Map<number, number>([[wantedId, row.id]]);
+      for (const e of snapshot.edges ?? []) {
+        const fromId = idMap.get(e.fromNodeId) ?? e.fromNodeId;
+        const toId = idMap.get(e.toNodeId) ?? e.toNodeId;
+        const fromNode = await getNode(db, fromId);
+        const toNode = await getNode(db, toId);
+        if (!fromNode || !toNode) continue;
+        await db.insert(schema.jjEdges).values({
+          projectId: row.projectId,
+          fromNodeId: fromId,
+          toNodeId: toId,
+          label: e.label ?? "",
+          styleJson: e.styleJson ?? "{}",
+        });
+      }
+      await db
+        .delete(schema.jjKitRecords)
+        .where(eq(schema.jjKitRecords.id, args.undoToken));
+      ctx.invalidateQueries();
+      return { node: await nodeOut(ctx, row) };
     },
   }),
 
