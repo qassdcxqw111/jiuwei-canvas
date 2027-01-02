@@ -1477,7 +1477,7 @@ function isQuotaError(e: unknown): boolean {
   const status = (e as { status?: number }).status;
   if (status === 402) return true;
   const msg = e instanceof Error ? e.message : String(e);
-  return /balance is insufficient|insufficient[_ ]?(balance|quota|credits?)|quota (exceeded|exhausted)|余额不足|额度(不足|耗尽|用完)|积分不足|欠费/i.test(
+  return /balance is insufficient|insufficient[_ ]?(balance|quota|credits?)|quota (exceeded|exhausted)|余额不足|额度(不足|耗尽|用完)|积分不足|欠费|overdue/i.test(
     msg,
   );
 }
@@ -2018,11 +2018,19 @@ function parseChatSearchIntent(text: string): {
 /* 对话通道单次请求：POST {base}/chat/completions，取第一条回复
    的文本。content 可能是纯字符串，也可能是 [{type:"text",text}]
    分片。HTTP 错误带上 status，供故障转移判断是否值得换模型。 */
-async function extChatOnce(
+/* 带 usage 的单次对话请求（2027-01-02 分工模式）：分工子任务
+   回流要标注额度消耗，接口回了 usage 就如实带出，没回就由
+   调用方写「额度以通道后台为准」，绝不编数字。timeoutMs 供
+   分工路由按总预算收紧单次等待，原调用方不传仍是 120 秒。 */
+async function extChatOnceUsage(
   cfg: ExtConfig,
   model: string,
   messages: { role: string; content: unknown }[],
-): Promise<string> {
+  timeoutMs = 120_000,
+): Promise<{
+  text: string;
+  usage: { promptTokens: number; completionTokens: number; totalTokens: number } | null;
+}> {
   const res = await extFetch(
     `${cfg.baseUrl}/chat/completions`,
     cfg,
@@ -2031,7 +2039,7 @@ async function extChatOnce(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model, messages }),
     },
-    120_000,
+    timeoutMs,
   );
   if (!res.ok) {
     const err = new Error(await extHttpErrorText(res)) as Error & {
@@ -2044,9 +2052,26 @@ async function extChatOnce(
     choices?: {
       message?: { content?: unknown };
     }[];
+    usage?: {
+      prompt_tokens?: unknown;
+      completion_tokens?: unknown;
+      total_tokens?: unknown;
+    };
   };
+  const num = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+  const usage = data.usage
+    ? {
+        promptTokens: num(data.usage.prompt_tokens),
+        completionTokens: num(data.usage.completion_tokens),
+        totalTokens:
+          num(data.usage.total_tokens) ||
+          num(data.usage.prompt_tokens) + num(data.usage.completion_tokens),
+      }
+    : null;
   const content = data.choices?.[0]?.message?.content;
-  if (typeof content === "string" && content.trim()) return content;
+  if (typeof content === "string" && content.trim())
+    return { text: content, usage };
   if (Array.isArray(content)) {
     const text = content
       .map((p) =>
@@ -2055,9 +2080,17 @@ async function extChatOnce(
           : "",
       )
       .join("");
-    if (text.trim()) return text;
+    if (text.trim()) return { text, usage };
   }
   throw new Error("外部接口返回成功，但回复正文是空的（choices 里没有文本内容）");
+}
+
+async function extChatOnce(
+  cfg: ExtConfig,
+  model: string,
+  messages: { role: string; content: unknown }[],
+): Promise<string> {
+  return (await extChatOnceUsage(cfg, model, messages)).text;
 }
 
 
@@ -2158,6 +2191,409 @@ async function extChatCompletion(
   );
 }
 
+
+/* ------------------------------------------------------------------
+   分工模式（2027-01-02，使用者拍板「学分工模式套现有免费通道」）：
+   只学「主 Agent 喊外部模型打下手」的分工模式——主流程（懒人/
+   对话/画布）不换主脑、保留决策汇总与最终确认，只把四类子任务
+   （长文拆解/批量改写/质检/摘要）派给空间现有免费对话通道执行。
+   不新增任何通道、不注册不登录新服务、不另建 Key 存储、不复制
+   搬运 Key：派发复用 jj_api_providers 多供应商与 extFetch/
+   extChatOnceUsage，Key 只在服务端原地使用。
+   硬规则：只走免费/赠金/免 Key 通道，付费或价格未知一律不自动
+   派（停下来提示确认，默认不执行）；产出不可商用的通道不派；
+   Kilo 免 Key 兜底恒排最后（防提示词泄露口径不变）；失败自动
+   换下一家并记录每次尝试，全部失败明确报错回主流程、不编造。
+   开关与派发日志存 jj_kit_records（kind=dispatch_setting /
+   dispatch_log），无新表无迁移，存量数据与通道顺序一律不动。
+   ------------------------------------------------------------------ */
+
+type DispatchType = "long_split" | "batch_rewrite" | "qc" | "summary";
+
+const DISPATCH_TYPES: Record<
+  DispatchType,
+  { label: string; desc: string; system: string; prefer: RegExp[] }
+> = {
+  long_split: {
+    label: "长文拆解",
+    desc: "长剧本/小说/长文档拆段、拆集、拆分镜要点",
+    system:
+      "你是九尾分工模式的「长文拆解」子任务执行者，只做拆解、不做创作决策。把用户给的长文按结构拆开，严格按以下格式输出，不要寒暄、不要改写原文剧情：\n【拆解总览】总字数估计、段落/章节数、建议拆成几集或几段及理由\n【逐段拆解】每段一行起头「第N段｜」后写：核心事件、登场人物、场景、冲突/钩子、可拆分镜要点（景别/动作/台词功能）\n【人物与资产清单】人物（成年口径）、场景、关键道具，各一行\n【风险与缺口】逻辑断裂、信息缺失、合规红线（未成年/军事/擦边等）逐条点名，没有就写「未发现」\n只依据原文，原文没有的不要编；拿不准的标注「原文未明示」。",
+    /* 长文优先长上下文/大额度：百炼（各模型百万 token 免费额度、
+       用完即停）→ 腾讯 TokenHub（每款百万 token、上限防转付费）
+       → Dahl（1 亿免费）→ AMD（每日免费额度）→ 魔搭 → A6API
+       → 智谱 → OpenRouter 免费 → 其余免费 → Kilo 兜底。 */
+    prefer: [
+      /百炼|bailian|maas\.aliyuncs/i,
+      /腾讯|tokenhub/i,
+      /amd|token factory/i,
+      /魔搭|modelscope/i,
+      /dahl/i,
+      /a6api/i,
+      /智谱|bigmodel/i,
+      /openrouter/i,
+      /火山|volces|豆包/i,
+      /百川|baichuan/i,
+      /groq/i,
+      /cloudflare/i,
+      /pollinations/i,
+    ],
+  },
+  batch_rewrite: {
+    label: "批量改写",
+    desc: "台词/旁白/文案批量改写、润色",
+    system:
+      "你是九尾分工模式的「批量改写」子任务执行者，只做改写润色、不改剧情走向与人物关系。用户给多条文本时逐条对应输出，严格按以下格式：\n【改写结果】每条一行起头「N. 」后写改写后的文本（条数与原文一一对应，不增不减）\n【改动说明】一句话说明整体改法（口语化/缩短/换说法等）\n要求：台词口语化、短句、能念出口；不加原文没有的信息；人名地名专有名词保留；全员成年口径；不写脏话与擦边。用户另有改写要求时以用户要求为准。",
+    /* 批量改写优先快通道：Groq → 智谱 flash → AMD flash →
+       Cloudflare → A6API → 火山 lite → 腾讯 hy flash → 魔搭 →
+       百炼 → Dahl → OpenRouter 免费 → 其余免费 → Kilo 兜底。 */
+    prefer: [
+      /groq/i,
+      /智谱|bigmodel/i,
+      /amd|token factory/i,
+      /cloudflare/i,
+      /a6api/i,
+      /火山|volces|豆包/i,
+      /腾讯|tokenhub/i,
+      /魔搭|modelscope/i,
+      /百炼|bailian|maas\.aliyuncs/i,
+      /dahl/i,
+      /openrouter/i,
+      /百川|baichuan/i,
+      /pollinations/i,
+    ],
+  },
+  qc: {
+    label: "质检",
+    desc: "一致性/错别字/口型字幕对位/合规红线初检",
+    system:
+      "你是九尾分工模式的「质检」子任务执行者，只检查报告、不擅自改稿。严格按以下格式输出：\n【质检结论】通过 / 有问题需修改（二选一）+ 一句话总评\n【问题清单】逐条编号，每条写：位置（第几段/哪句）、问题类型（一致性/错别字/口型字幕对位/合规红线/逻辑）、原文摘录、修改建议；没有问题就写「未发现问题」\n【合规初检】逐项核：全员成年、军事符号、未成年、擦边、拜金、迷信、脏话、血腥特写、AI 标识提醒；命中写明位置，未命中写「未命中」\n只依据所给文本检查，不要编造文本里没有的内容；这是初检，最终确认归主流程与用户。",
+    /* 质检优先稳通道：智谱 → 百炼 → 腾讯 → AMD → 魔搭 →
+       A6API → Dahl → OpenRouter 免费 → Groq → 其余免费 →
+       Kilo 兜底。 */
+    prefer: [
+      /智谱|bigmodel/i,
+      /百炼|bailian|maas\.aliyuncs/i,
+      /腾讯|tokenhub/i,
+      /amd|token factory/i,
+      /魔搭|modelscope/i,
+      /a6api/i,
+      /dahl/i,
+      /openrouter/i,
+      /groq/i,
+      /火山|volces|豆包/i,
+      /百川|baichuan/i,
+      /cloudflare/i,
+      /pollinations/i,
+    ],
+  },
+  summary: {
+    label: "摘要",
+    desc: "长文摘要、剧情梗概、要点提炼",
+    system:
+      "你是九尾分工模式的「摘要」子任务执行者，只提炼、不扩写不改剧情。严格按以下格式输出：\n【一句话梗概】一句话说清主线\n【要点】3-8 条，每条一行起头「- 」，按重要程度排\n【人物与关系】主要人物及关系，各一行；没有人物就写「无」\n【未决事项】原文里悬而未决的钩子/伏笔/待办，逐条列；没有就写「无」\n只依据原文，原文没有的不要编；数字、名字、时间照原文写准。",
+    /* 摘要优先大额度快通道：AMD → 魔搭 → 智谱 → Dahl（1 亿
+       免费，2027-01-02 沙箱两次超时暂排后）→ 百炼 → 腾讯 → A6API → OpenRouter 免费 → Groq →
+       Cloudflare → 其余免费 → Kilo 兜底。 */
+    prefer: [
+      /amd|token factory/i,
+      /魔搭|modelscope/i,
+      /智谱|bigmodel/i,
+      /dahl/i,
+      /百炼|bailian|maas\.aliyuncs/i,
+      /腾讯|tokenhub/i,
+      /a6api/i,
+      /openrouter/i,
+      /groq/i,
+      /cloudflare/i,
+      /火山|volces|豆包/i,
+      /百川|baichuan/i,
+      /pollinations/i,
+    ],
+  },
+};
+
+const DISPATCH_TYPE_KEYS = Object.keys(DISPATCH_TYPES) as DispatchType[];
+
+/* 分工免费判定：在既有 isFreeExtProvider 之上补赠金与
+   openrouter/free 形状；判定不了的一律按付费对待、不派。
+   产出不可商用（备注点名）的通道直接排除——漫剧要发布，
+   这类额度再大也不派。 */
+function dispatchFreeVerdict(cfg: ExtConfig): { free: boolean; reason: string } {
+  const note = (cfg.providerNote ?? "").replace(/【额度耗尽[^】]*】/g, "");
+  const label = `${cfg.providerName ?? ""} ${note}`;
+  if (/不可商用|非商用|不能商用/.test(label))
+    return { free: false, reason: "产出不可商用，分工不派" };
+  if (cfg.keyless) return { free: true, reason: "免 Key 免费（兜底）" };
+  if (isFreeExtProvider(cfg)) return { free: true, reason: "免费/免费额度通道" };
+  if (/赠金|新人福利|资源包/.test(label))
+    return { free: true, reason: "赠金/资源包通道" };
+  if (/(^|[/:-])free$/i.test(cfg.model.trim()))
+    return { free: true, reason: "免费模型" };
+  return { free: false, reason: "付费或价格未知，分工不自动派（需用户确认价格）" };
+}
+
+/* 按子任务类型给现有免费通道排序：偏好顺序命中靠前，未命中
+   的免费通道按原启用顺序跟在后面；额度耗尽标记的排常规队尾；
+   兜底专用（Kilo）恒最后。只排序、不改存量 sort_order。 */
+function dispatchOrder(
+  providers: ExtConfig[],
+  type: DispatchType,
+): { queue: ExtConfig[]; blocked: { name: string; model: string; reason: string }[] } {
+  const prefer = DISPATCH_TYPES[type].prefer;
+  const rank = (cfg: ExtConfig) => {
+    const hay = `${cfg.providerName ?? ""} ${cfg.baseUrl}`;
+    const i = prefer.findIndex((re) => re.test(hay));
+    return i === -1 ? prefer.length : i;
+  };
+  const free: ExtConfig[] = [];
+  const blocked: { name: string; model: string; reason: string }[] = [];
+  for (const cfg of providers) {
+    const v = dispatchFreeVerdict(cfg);
+    if (v.free && cfg.model.trim()) free.push(cfg);
+    else
+      blocked.push({
+        name: cfg.providerName || "未命名供应商",
+        model: cfg.model,
+        reason: cfg.model.trim() ? v.reason : "未填模型名，分工不派",
+      });
+  }
+  const queue = free
+    .map((cfg, i) => ({ cfg, i }))
+    .sort((a, b) => {
+      const fb =
+        Number(a.cfg.fallbackOnly === true) - Number(b.cfg.fallbackOnly === true);
+      if (fb !== 0) return fb;
+      const ex =
+        Number(isQuotaExhaustedNote(a.cfg.providerNote)) -
+        Number(isQuotaExhaustedNote(b.cfg.providerNote));
+      if (ex !== 0) return ex;
+      const r = rank(a.cfg) - rank(b.cfg);
+      return r !== 0 ? r : a.i - b.i;
+    })
+    .map((x) => x.cfg);
+  return { queue, blocked };
+}
+
+async function dispatchEnabled(db: DB): Promise<boolean> {
+  const rows = await db
+    .select()
+    .from(schema.jjKitRecords)
+    .where(eq(schema.jjKitRecords.kind, "dispatch_setting"))
+    .orderBy(desc(schema.jjKitRecords.id))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return true; /* 默认开：使用者拍板套用分工模式 */
+  try {
+    const v = JSON.parse(row.dataJson) as { enabled?: unknown };
+    return v.enabled !== false;
+  } catch {
+    return true;
+  }
+}
+
+interface DispatchAttempt {
+  provider: string;
+  model: string;
+  ok: boolean;
+  error: string;
+  simulated: boolean;
+}
+
+interface DispatchResult {
+  ok: boolean;
+  dispatched: boolean;
+  type: DispatchType;
+  typeLabel: string;
+  result: string;
+  providerName: string;
+  model: string;
+  attempts: DispatchAttempt[];
+  switched: boolean;
+  usageNote: string;
+  annotation: string;
+  message: string;
+}
+
+async function dispatchLog(
+  db: DB,
+  entry: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await db.insert(schema.jjKitRecords).values({
+      kind: "dispatch_log",
+      title: String(entry["typeLabel"] ?? "分工子任务"),
+      dataJson: JSON.stringify(entry),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    /* 日志只留最近 200 条，防无限膨胀；不含 Key 与原文全文。 */
+    const rows = await db
+      .select({ id: schema.jjKitRecords.id })
+      .from(schema.jjKitRecords)
+      .where(eq(schema.jjKitRecords.kind, "dispatch_log"))
+      .orderBy(desc(schema.jjKitRecords.id))
+      .limit(260);
+    const stale = rows.slice(200).map((r) => r.id);
+    if (stale.length > 0)
+      await db
+        .delete(schema.jjKitRecords)
+        .where(inArray(schema.jjKitRecords.id, stale));
+  } catch {
+    /* 日志写失败不挡子任务结果回流 */
+  }
+}
+
+/* 分工派发本体：开启才派；只走免费队列逐家尝试（任何失败都
+   换下一家——429/5xx/超时/无额度/未填 Key 已在队列外/单家
+   Key 失效都不截断后面的免费家）；总预算内收紧单次超时；
+   simulateFirstFailure 只供界面「测试换家」构造首选失败，
+   不碰真实配置，标注里明示模拟。 */
+async function runDispatch(
+  db: DB,
+  args: {
+    type: DispatchType;
+    text: string;
+    instruction?: string;
+    source: string;
+    simulateFirstFailure?: boolean;
+    budgetMs?: number;
+  },
+): Promise<DispatchResult> {
+  const def = DISPATCH_TYPES[args.type];
+  const base: DispatchResult = {
+    ok: false,
+    dispatched: false,
+    type: args.type,
+    typeLabel: def.label,
+    result: "",
+    providerName: "",
+    model: "",
+    attempts: [],
+    switched: false,
+    usageNote: "额度以通道后台为准",
+    annotation: "",
+    message: "",
+  };
+  if (!(await dispatchEnabled(db))) {
+    return {
+      ...base,
+      message: "分工模式已关闭：子任务未派发，走原主流程。要启用去首页「分工模式」或「外部模型」设置里打开开关。",
+    };
+  }
+  const providers = await extProviders(db, "chat");
+  const { queue, blocked } = dispatchOrder(providers, args.type);
+  if (queue.length === 0) {
+    const msg =
+      `分工派发失败：现有对话通道里没有可派的免费通道（${blocked.length} 家因付费/价格未知/不可商用/未填模型被拦截，默认不执行付费）。` +
+      "请先到「外部模型」确认免费通道已启用并填好 Key，或确认价格后再手动走付费通道。结果未编造，已回主流程。";
+    await dispatchLog(db, {
+      type: args.type, typeLabel: def.label, source: args.source,
+      ok: false, providerName: "", model: "", attempts: [],
+      usageNote: base.usageNote, message: msg, chars: args.text.length,
+      createdAt: new Date().toISOString(),
+    });
+    return { ...base, dispatched: true, message: msg };
+  }
+  const userText = [
+    args.instruction?.trim()
+      ? `【本次要求】${args.instruction.trim()}`
+      : "",
+    `【待处理文本】\n${args.text}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  const messages = [
+    { role: "system", content: def.system },
+    { role: "user", content: userText },
+  ];
+  const deadline = Date.now() + (args.budgetMs ?? 100_000);
+  const attempts: DispatchAttempt[] = [];
+  for (let i = 0; i < queue.length; i++) {
+    const cfg = queue[i] as ExtConfig;
+    const provider = cfg.providerName || "未命名供应商";
+    if (args.simulateFirstFailure && i === 0) {
+      attempts.push({
+        provider, model: cfg.model, ok: false, simulated: true,
+        error: "模拟失败（测试换家构造，未真调用、未动真实配置）",
+      });
+      continue;
+    }
+    const remain = deadline - Date.now();
+    if (remain < 8_000) {
+      attempts.push({
+        provider, model: cfg.model, ok: false, simulated: false,
+        error: "分工总预算已用完，未再尝试这一家",
+      });
+      break;
+    }
+    try {
+      const r = await extChatOnceUsage(
+        cfg, cfg.model, messages, Math.min(45_000, remain),
+      );
+      attempts.push({ provider, model: cfg.model, ok: true, error: "", simulated: false });
+      if (isQuotaExhaustedNote(cfg.providerNote))
+        await markProviderQuota(db, cfg, false);
+      const usageNote = r.usage && r.usage.totalTokens > 0
+        ? `本次约 ${r.usage.totalTokens} tokens（输入 ${r.usage.promptTokens} / 输出 ${r.usage.completionTokens}，接口 usage 回报）`
+        : "额度以通道后台为准（接口未回 usage）";
+      const failedNames = attempts.filter((a) => !a.ok).map((a) => a.provider);
+      const switched = failedNames.length > 0;
+      const annotation =
+        `【分工子任务·${def.label}】实际执行：${provider} · ${cfg.model}` +
+        (cfg.keyless ? "（免 Key 兜底）" : "（免费/赠金通道）") +
+        (switched ? `；发生换家：先试 ${failedNames.join("、")} 未成` : "；首选一次成功，未换家") +
+        `；额度：${usageNote}。主流程只汇总确认，决策未外包。`;
+      await dispatchLog(db, {
+        type: args.type, typeLabel: def.label, source: args.source,
+        ok: true, providerName: provider, model: cfg.model,
+        attempts, switched, usageNote, message: annotation,
+        chars: args.text.length, createdAt: new Date().toISOString(),
+      });
+      return {
+        ...base, ok: true, dispatched: true, result: r.text,
+        providerName: provider, model: cfg.model, attempts,
+        switched, usageNote, annotation,
+        message: annotation,
+      };
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      attempts.push({ provider, model: cfg.model, ok: false, error: reason.slice(0, 300), simulated: false });
+      if (isQuotaError(e)) await markProviderQuota(db, cfg, true);
+      /* 分工口径：任何单家失败都换下一家免费通道，不截断 */
+    }
+  }
+  const lines = attempts.map(
+    (a) => `· ${a.provider} · ${a.model}：${a.error}`,
+  );
+  const msg =
+    `分工子任务「${def.label}」全部免费通道都失败（试了 ${attempts.length} 家），未走付费、未编造结果，已回主流程：\n${lines.join("\n")}` +
+    "\n稍等额度恢复再试，或到「外部模型」检查免费通道 Key 与启用状态。";
+  await dispatchLog(db, {
+    type: args.type, typeLabel: def.label, source: args.source,
+    ok: false, providerName: "", model: "", attempts,
+    switched: attempts.length > 1, usageNote: base.usageNote,
+    message: msg, chars: args.text.length,
+    createdAt: new Date().toISOString(),
+  });
+  return { ...base, dispatched: true, attempts, switched: attempts.length > 1, message: msg };
+}
+
+/* 主流程自动识别子任务：只认明确措辞，避免把正常创作/闲聊
+   误派。长文（>2500 字）+拆解类措辞才算长文拆解。 */
+function dispatchDetect(text: string): DispatchType | null {
+  const t = text.trim();
+  if (!t) return null;
+  if (/(批量改写|逐条改写|把.+台词.+改|改写.+台词|润色.+旁白|批量润色)/.test(t))
+    return "batch_rewrite";
+  if (/(质检|检查错别字|查错别字|一致性检查|合规初检|口型.+字幕.+对|字幕对位检查)/.test(t))
+    return "qc";
+  if (/(摘要|总结一下|提炼要点|剧情梗概|梗概提炼|概括一下)/.test(t) && t.length >= 80)
+    return "summary";
+  if (/(拆解|拆段|拆集|拆分镜|长文拆)/.test(t) && t.length >= 300)
+    return "long_split";
+  return null;
+}
 
 /* 生图通道的画幅 → OpenAI 兼容 size。标准三档（1024x1024 /
    1536x1024 / 1024x1536）是各家兼容接口最稳的交集。 */
@@ -5878,6 +6314,23 @@ async function lazyTextStage(
   }
   const shotsTarget = estimate.shotsPerEpisode;
   const cineBlock = await cinePromptBlock(db, run);
+  /* 分工模式（2027-01-02）：懒人输入是长文（小说/长剧本
+     >2500 字）时，先派免费通道做长文拆解，主脑只拿拆解要点
+     做大纲/剧本/分镜决策；拆解失败如实注明并由主流程直读
+     原文，不卡流水线、不编造。短想法不派，行为不变。 */
+  let dispatchBlock = "";
+  if (run.story.length > 2500 && (await dispatchEnabled(db))) {
+    const d = await runDispatch(db, {
+      type: "long_split",
+      text: run.story.slice(0, 60000),
+      instruction: `全剧 ${config.episodes} 集、当前第 ${run.currentEpisode} 集，拆解要点供主流程定大纲与当前集分镜。`,
+      source: "懒人长文自动派发",
+      budgetMs: 30_000,
+    });
+    dispatchBlock = d.ok
+      ? `【分工子任务·长文拆解回流】${d.annotation}\n${d.result.slice(0, 8000)}`
+      : `【分工子任务·长文拆解未成】${d.message.slice(0, 500)} 主流程请直读故事输入原文决策。`;
+  }
   const completeOnce = () =>
     inferenceComplete(ctx,
       [
@@ -5891,6 +6344,7 @@ async function lazyTextStage(
       styleAnchorBlock,
       lazyDecisionBlock(config),
       cineBlock,
+      dispatchBlock,
       directorBlockOf(config, run.currentEpisode),
       "请完成：全剧大纲、每集标题与梗概、当前集完整剧本、角色/场景/道具资产清单、当前集分镜表。",
       "合规铁律：主角全部成年；不写军事符号、未成年参战、擦边、拜金、迷信、脏话、血腥特写；冲突以救人、卸械、证据、守护解决。画面提示词必须写无文字、无字幕、无水印、无 logo。",
@@ -13016,7 +13470,7 @@ const jinjieActions = {
   }),
 
   jjGenerateText: defineAction({
-    description: "Generates text into a text node with Muse Spark 1.3, honoring connected reference nodes.",
+    description: "Generates text into a text node with Muse Spark 1.3, honoring connected reference nodes. 分工模式开启且指令明确是长文拆解/批量改写/质检/摘要时，自动派给现有免费对话通道执行（失败自动换家、付费不自动走），结果带通道与额度标注落回节点；关闭时与原来一致。",
     request: z.object({ nodeId: z.number() }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
@@ -13046,6 +13500,30 @@ const jinjieActions = {
           lines.length > 0
             ? `\n\n已连接的参考内容（请充分参考）：\n${lines.join("\n")}`
             : "";
+        /* 分工模式（2027-01-02）：文本节点指令明确是长文拆解/
+           批量改写/质检/摘要时，自动派给现有免费通道打下手，
+           结果带标注落回本节点；关闭时行为与原来完全一致，
+           全部免费通道失败如实报错、不静默改走内置冒充。 */
+        const dispatchType = dispatchDetect(instruction);
+        if (dispatchType && (await dispatchEnabled(db))) {
+          const d = await runDispatch(db, {
+            type: dispatchType,
+            text: `${instruction}${refBlock}`.slice(0, 60000),
+            source: "画布文本节点自动派发",
+          });
+          if (!d.ok) throw new Error(d.message);
+          await db
+            .update(schema.jjNodes)
+            .set({
+              content: `${d.result}\n\n${d.annotation}`,
+              status: "done",
+              statusNote: d.annotation,
+              genSeconds: Math.round((Date.now() - started) / 100) / 10,
+            })
+            .where(eq(schema.jjNodes.id, node.id));
+          ctx.invalidateQueries();
+          return { ok: true as const };
+        }
         const result = await inferenceComplete(ctx,
           `创作要求：${instruction}${refBlock}`,
           {
@@ -15106,6 +15584,45 @@ const jinjieActions = {
               skillInfo.block,
             ].join("\n")
           : "";
+      /* 分工模式（2027-01-02）：对话里明确提出长文拆解/批量
+         改写/质检/摘要且带了待处理文本时，自动派给现有免费
+         通道，主流程只汇总回流并保留标注；关闭分工、选「自己
+         的 Muse」、带附件时不派，行为与原来一致。全部免费
+         通道失败如实回复原因，不编造、不静默转付费。 */
+      const dispatchType =
+        args.model !== "own" &&
+        args.attachments.length === 0 &&
+        args.inlineImages.length === 0 &&
+        !upgradeDraft
+          ? dispatchDetect(args.text)
+          : null;
+      if (dispatchType && (await dispatchEnabled(db))) {
+        const d = await runDispatch(db, {
+          type: dispatchType,
+          text: args.text,
+          source: args.scope === "portal" ? "首页对话自动派发" : "画布对话自动派发",
+        });
+        const reply = d.ok ? `${d.result}\n\n${d.annotation}` : d.message;
+        await db.insert(schema.jjChatMessages).values({
+          scope: args.scope,
+          conversationId,
+          role: "assistant",
+          text: reply,
+        });
+        ctx.invalidateQueries();
+        return {
+          reply,
+          pending: false,
+          conversationId,
+          contextNote,
+          usedSkills: [],
+          upgradeDraft: "",
+          extProviderId: 0,
+          extProviderName: d.providerName,
+          extModelUsed: d.model,
+          extKeyless: false,
+        };
+      }
       /* 全自动长视频  a production instruction in
        * the 九尾 chat routes to the pipeline task below instead of a
        * plain reply — regardless of the chat model picker, because
@@ -22290,11 +22807,205 @@ message: qs.length
 };
 
 
+/* 分工模式动作组（2027-01-02）：开关/状态/派发/日志。
+   只读写 jj_kit_records 的 dispatch_* 记录与现有供应商队列，
+   不改通道顺序、不碰 Key 明文。 */
+const dispatchAttemptShape = z.object({
+  provider: z.string(),
+  model: z.string(),
+  ok: z.boolean(),
+  error: z.string(),
+  simulated: z.boolean(),
+});
+const dispatchLogShape = z.object({
+  id: z.number(),
+  type: z.string(),
+  typeLabel: z.string(),
+  source: z.string(),
+  ok: z.boolean(),
+  providerName: z.string(),
+  model: z.string(),
+  attempts: z.array(dispatchAttemptShape),
+  switched: z.boolean(),
+  usageNote: z.string(),
+  message: z.string(),
+  chars: z.number(),
+  createdAt: z.string(),
+});
+
+const dispatchActions = {
+  jjDispatchStatus: defineAction({
+    description:
+      "分工模式状态：开关（持久化，默认开）、四类子任务（长文拆解/批量改写/质检/摘要）各自在现有免费对话通道上的偏好顺序、被付费/不可商用拦截不派的通道名单、最近派发日志（类型/实际通道/换家/失败/额度标注，不含 Key）。只读，不生成、不花额度。",
+    request: z.object({ logLimit: z.number().int().min(0).max(100).default(30) }),
+    response: z.object({
+      enabled: z.boolean(),
+      types: z.array(z.object({
+        type: z.string(), label: z.string(), desc: z.string(),
+        preference: z.array(z.string()),
+      })),
+      pool: z.array(z.object({
+        name: z.string(), model: z.string(), keyless: z.boolean(),
+        fallbackOnly: z.boolean(), exhausted: z.boolean(),
+      })),
+      blocked: z.array(z.object({
+        name: z.string(), model: z.string(), reason: z.string(),
+      })),
+      logs: z.array(dispatchLogShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const providers = await extProviders(db, "chat");
+      const types = DISPATCH_TYPE_KEYS.map((type) => ({
+        type,
+        label: DISPATCH_TYPES[type].label,
+        desc: DISPATCH_TYPES[type].desc,
+        preference: dispatchOrder(providers, type).queue.map(
+          (c) => `${c.providerName || "未命名供应商"} · ${c.model}`,
+        ),
+      }));
+      const { queue, blocked } = dispatchOrder(providers, "summary");
+      const logRows = args.logLimit > 0
+        ? await db.select().from(schema.jjKitRecords)
+            .where(eq(schema.jjKitRecords.kind, "dispatch_log"))
+            .orderBy(desc(schema.jjKitRecords.id))
+            .limit(args.logLimit)
+        : [];
+      const logs = logRows.map((r) => {
+        let d: Record<string, unknown> = {};
+        try { d = JSON.parse(r.dataJson) as Record<string, unknown>; } catch { d = {}; }
+        const attemptsRaw = Array.isArray(d["attempts"]) ? d["attempts"] : [];
+        return {
+          id: r.id,
+          type: String(d["type"] ?? ""),
+          typeLabel: String(d["typeLabel"] ?? r.title),
+          source: String(d["source"] ?? ""),
+          ok: d["ok"] === true,
+          providerName: String(d["providerName"] ?? ""),
+          model: String(d["model"] ?? ""),
+          attempts: attemptsRaw.map((a) => {
+            const o = (a ?? {}) as Record<string, unknown>;
+            return {
+              provider: String(o["provider"] ?? ""),
+              model: String(o["model"] ?? ""),
+              ok: o["ok"] === true,
+              error: String(o["error"] ?? ""),
+              simulated: o["simulated"] === true,
+            };
+          }),
+          switched: d["switched"] === true,
+          usageNote: String(d["usageNote"] ?? "额度以通道后台为准"),
+          message: String(d["message"] ?? ""),
+          chars: typeof d["chars"] === "number" ? d["chars"] : 0,
+          createdAt: String(d["createdAt"] ?? r.createdAt.toISOString()),
+        };
+      });
+      return {
+        enabled: await dispatchEnabled(db),
+        types,
+        pool: queue.map((c) => ({
+          name: c.providerName || "未命名供应商",
+          model: c.model,
+          keyless: c.keyless === true,
+          fallbackOnly: c.fallbackOnly === true,
+          exhausted: isQuotaExhaustedNote(c.providerNote),
+        })),
+        blocked,
+        logs,
+      };
+    },
+  }),
+
+  jjDispatchSetEnabled: defineAction({
+    description:
+      "开关分工模式（持久化）：关掉后子任务不派发、主流程与原来完全一致；打开后长文拆解/批量改写/质检/摘要自动派给现有免费通道。只写开关记录，不动通道与数据。",
+    request: z.object({ enabled: z.boolean() }),
+    response: z.object({ ok: z.boolean(), enabled: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.jjKitRecords)
+        .where(eq(schema.jjKitRecords.kind, "dispatch_setting"))
+        .orderBy(desc(schema.jjKitRecords.id)).limit(1);
+      const row = rows[0];
+      const dataJson = JSON.stringify({ enabled: args.enabled });
+      if (row) {
+        await db.update(schema.jjKitRecords)
+          .set({ dataJson, updatedAt: new Date() })
+          .where(eq(schema.jjKitRecords.id, row.id));
+      } else {
+        await db.insert(schema.jjKitRecords).values({
+          kind: "dispatch_setting", title: "分工模式开关", dataJson,
+          createdAt: new Date(), updatedAt: new Date(),
+        });
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        enabled: args.enabled,
+        message: args.enabled
+          ? "分工模式已打开：长文拆解/批量改写/质检/摘要会自动派给现有免费通道，主流程只做决策汇总。"
+          : "分工模式已关闭：子任务不再派发，主流程直走原通道，行为与原来一致。",
+      };
+    },
+  }),
+
+  jjDispatchRun: defineAction({
+    description:
+      "手动派发一个分工子任务（长文拆解/批量改写/质检/摘要）给现有免费对话通道：按类型偏好顺序逐家尝试，429/5xx/超时/无额度自动换下一家，Kilo 免 Key 恒兜底最后；付费/价格未知/不可商用通道绝不自动派。结果带标注回流（类型/实际通道与模型/是否换家/额度 usage 或以通道后台为准），全部失败明确报错不编造。分工模式关闭时不派发。simulateFirstFailure=true 只构造首选模拟失败测换家，不碰真实配置。",
+    request: z.object({
+      type: z.enum(["long_split", "batch_rewrite", "qc", "summary"]),
+      text: z.string().trim().min(1).max(60000),
+      instruction: z.string().max(2000).default(""),
+      simulateFirstFailure: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      dispatched: z.boolean(),
+      type: z.string(),
+      typeLabel: z.string(),
+      result: z.string(),
+      providerName: z.string(),
+      model: z.string(),
+      attempts: z.array(dispatchAttemptShape),
+      switched: z.boolean(),
+      usageNote: z.string(),
+      annotation: z.string(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const r = await runDispatch(db, {
+        type: args.type,
+        text: args.text,
+        instruction: args.instruction,
+        source: "分工模式页手动派发",
+        simulateFirstFailure: args.simulateFirstFailure,
+      });
+      ctx.invalidateQueries();
+      return r;
+    },
+  }),
+
+  jjDispatchClearLogs: defineAction({
+    description: "清空分工派发日志（只删 dispatch_log 记录，不动开关、通道与任何项目数据）。",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.jjKitRecords)
+        .where(eq(schema.jjKitRecords.kind, "dispatch_log"));
+      ctx.invalidateQueries();
+      return { ok: true, message: "分工派发日志已清空。" };
+    },
+  }),
+};
+
 export const Actions = {
   ...jinjieActions,
   ...lazyActions,
   ...kitActions,
   ...videoBreakdownActions,
   ...cineActions,
+  ...dispatchActions,
   ...directorActions,
 } satisfies ActionsModule;

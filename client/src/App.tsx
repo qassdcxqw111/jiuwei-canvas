@@ -75,6 +75,13 @@ const PromptOptimizerPanel = lazy(async () => ({
 const VideoBreakdown = lazy(async () => ({
   default: (await import("./videoBreakdown")).VideoBreakdown,
 }));
+/* 分工模式按需加载：首页只放口入口+开关状态，不预拉派发日志。 */
+const DispatchMode = lazy(async () => ({
+  default: (await import("./dispatchMode")).DispatchMode,
+}));
+const DispatchToggle = lazy(async () => ({
+  default: (await import("./dispatchMode")).DispatchToggle,
+}));
 import { ZoomableImage } from "./ZoomableImage";
 /* 画布专业版（2027-01-02）：浮动工具条/拉伸手柄/参考线/速建菜单/
    连线工具条（canvasPro）；节点库抽屉按需加载（nodeLibrary）。 */
@@ -150,6 +157,10 @@ const MODEL_LABEL: Record<Kind, string> = {
    的话写，一看就懂。2026-11-24 起新建项目页不再展示更新公告，公告
    的版本历史数据已随之移除。 */
 const USAGE_GUIDE: readonly { heading: string; body: string }[] = [
+  {
+    heading: "分工模式：免费通道打下手（2027-01-02）",
+    body: "学的是「主 Agent 喊外部模型打下手」的分工模式，套在九尾现有免费通道上，不新增通道、不用再填 Key。主流程（懒人/对话/画布）不换主脑、只做决策汇总，把四类子任务派给免费通道执行：长文拆解（长剧本/小说拆段拆集拆分镜要点，优先百炼/腾讯/Dahl 等大额度）、批量改写（台词旁白逐条改写，优先 Groq/智谱等快通道）、质检（一致性/错别字/口型字幕对位/合规红线初检，优先智谱/百炼等稳通道）、摘要（梗概要点提炼，优先 Dahl/AMD 等大额度）。某家 429/超时/无额度自动换下一家免费的，Kilo 免 Key 恒排最后兜底；付费或价格未知的通道绝不自动派，要走付费必须先经你确认价格；产出不可商用的通道不派。结果回来带标注：子任务类型、实际执行的通道与模型、是否换家、额度（接口回 usage 就显示 token 数，没回就写以通道后台为准）。入口在首页「分工模式 · 免费通道打下手」，开关在该页与「外部模型」设置页顶部（默认开、状态持久化），关掉后子任务不派发、主流程与原来完全一致。自动派发三处：对话里明确说摘要/质检/批量改写/拆解并带上文本；画布文本节点提示词明确是这四类；懒人粘长文（超过 2500 字）先派免费通道拆解。派发记录在分工页底部可核对（不含 Key）。",
+  },
   {
     heading: "视频链接拆解模仿：丢链接一对一拆写（2027-01-02）",
     body: "首页、懒人模式、画布底部工具栏都有「视频链接拆解模仿」入口。把抖音/B站/快手等视频的分享文案整段粘贴进去，会自动提取链接并只用公开方式解析标题/文案/章节；拿不到的如实标「未拿到」和证据等级（A=公开页拿到标题文案，B=仅链接/平台/ID，C=仅手填文本），绝不编造原视频内容、台词和播放数据。公开页拿不到时可在下方手动补标题/文案/字幕兜底。AI 先拆开头钩子、节奏结构、分镜段落、台词功能（只概括功能不抄原文）、画风、卡点和结尾留钩，再逐段一对一对应原结构改写成原创：换题材、换人物、换场景、台词全原创，全员成年、去军事化、默认 3D 国漫（24 种画风可选）、不生成封面。拆解与改写都可编辑、可一键复制；一键「落到画布」生成脚本+分镜节点连线展开（只建节点不自动出图，生成后先审图），一键「存为懒人草稿」去懒人模式继续一键生成。历史记录可回看、删除、再次落画布，刷新不丢。AI 通道用已配置的免费对话通道优先、自动切换，失败切内置推理，不用再填 Key。",
@@ -15765,8 +15776,13 @@ function PortalChat({ onOpenLazy, onOpenLearn }: { onOpenLazy?: (story: string) 
 function PortalHome({
   onEnter,
 }: {
-  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit" | "vbreak") => void;
+  onEnter: (view: "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit" | "vbreak" | "dispatch") => void;
 }) {
+  /* 分工模式开关状态（主入口附近明示）：只查开关不拉日志。 */
+  const dispatchStatus = useQuery({
+    queryKey: ["jj-dispatch-status", "home"],
+    queryFn: () => api.jjDispatchStatus({ logLimit: 0 }),
+  });
   const cards = [
     {
       view: "canvas" as const,
@@ -15855,6 +15871,24 @@ function PortalHome({
           <span className="mt-1 block text-sm leading-6 text-[var(--dim)]">
             抖音/B站/快手链接或整段分享文案丢进来，九尾自己解析拆结构、逐段模仿改写成原创，
             一键落画布或存懒人草稿。拿不到的如实标证据等级，不编造；默认 3D 国漫，不生成封面。
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-label="进入分工模式：长文拆解、批量改写、质检、摘要派给现有免费通道"
+          onClick={() => onEnter("dispatch")}
+          className="mb-4 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-5 py-4 text-left transition-colors hover:border-[var(--accent)]"
+        >
+          <span className="block text-lg font-black text-[var(--accent)] sm:text-xl">
+            分工模式 · 免费通道打下手
+            {dispatchStatus.data
+              ? dispatchStatus.data.enabled
+                ? "（已开启）"
+                : "（已关闭）"
+              : ""}
+          </span>
+          <span className="mt-1 block text-sm leading-6 text-[var(--dim)]">
+            主流程不换主脑：长文拆解、批量改写、质检、摘要自动派给现有免费通道，失败自动换家，付费不自动走；结果带标注回来，派发记录可核对。
           </span>
         </button>
         <nav aria-label="精品流水线阶段" className="mb-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-sm">
@@ -17796,6 +17830,9 @@ function ApiSettingsPage({ onBack, onOpenLearn }: { onBack: () => void; onOpenLe
           </div>
         ) : (
           <div className="mt-6 flex flex-col gap-4">
+            <Suspense fallback={null}>
+              <DispatchToggle />
+            </Suspense>
             {settings.data.channels.map((c) => (
               <ExtChannelForm key={c.channel} info={c} />
             ))}
@@ -18148,7 +18185,7 @@ class ViewErrorBoundary extends Component<
 
 export function App() {
   const [view, setView] = useState<
-    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit" | "vbreak"
+    "home" | "canvas" | "skills" | "data" | "api" | "lazy" | "learn" | "style" | "prompt" | "kit" | "vbreak" | "dispatch"
   >("home");
   const [canvasProjectId, setCanvasProjectId] = useState<number | null>(null);
   /* 视频拆解从哪进来回哪去；从画布进来带当前项目可落回本画布。 */
@@ -18223,6 +18260,19 @@ export function App() {
           }}
           onOpenLazy={() => setView("lazy")}
         />
+      </Suspense>,
+    );
+  }
+  if (view === "dispatch") {
+    return wrap("分工模式",
+      <Suspense
+        fallback={
+          <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] text-sm text-[var(--dim)]">
+            分工模式加载中…
+          </div>
+        }
+      >
+        <DispatchMode onBack={() => setView("home")} />
       </Suspense>,
     );
   }
