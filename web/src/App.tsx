@@ -650,7 +650,7 @@ function CanvasApp() {
     if (!usable.length) {
       patchNode(node.id, {
         status: "error",
-        error: `没有可用的${{ chat: "对话", image: "生图", video: "生视频", voice: "配音" }[channel]}通道：去 API 设置启用一家并填 Key（对话有 Kilo 免 Key，生图硅基 Kolors/智谱 cogview 免费，生视频智谱 cogvideox-flash 免费）`,
+        error: `没有可用的${{ chat: "对话", image: "生图", video: "生视频", voice: "配音" }[channel]}通道：去 API 设置点顶部「一键启用免Key通道」（对话走 Kilo 免 Key，不用填 Key）；生图/生视频/配音需填对应免费 Key（硅基 Kolors、智谱 cogview/cogvideox-flash 免费档）`,
       });
       return "fail";
     }

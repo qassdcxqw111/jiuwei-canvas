@@ -328,3 +328,10 @@ textarea { resize: vertical; line-height: 1.55; }
 
 .tool-btn { white-space: nowrap; overflow: hidden; }
 @media (max-width: 1280px) { .save-state { display: none; } }
+
+/* 免 Key 横幅与徽标（设置页顶部） */
+.keyless-banner { background: var(--panel2); border: 1px solid var(--accent); border-radius: 14px; padding: 14px; margin: 10px 0; }
+.keyless-banner p { margin: 0 0 8px; line-height: 1.6; }
+.keyless-banner .btn.primary { font-size: 15px; padding: 10px 18px; }
+.badge-keyless { margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent2); font-size: 12px; font-weight: 700; white-space: nowrap; }
+.badge-nokey { margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); font-size: 12px; white-space: nowrap; }

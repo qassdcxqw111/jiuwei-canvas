@@ -1,8 +1,11 @@
 import { useState } from "react";
 import {
   CHANNEL_LABEL,
+  KEYLESS_PRESETS,
   PROVIDER_PRESETS,
   configFor,
+  enableKeylessConfigs,
+  usableList,
   type Channel,
   type ProviderConfig,
 } from "../data/providers";
@@ -18,6 +21,7 @@ export function SettingsPanel(props: {
   const [channel, setChannel] = useState<Channel>("chat");
   const [results, setResults] = useState<Record<string, string>>({});
   const [testing, setTesting] = useState("");
+  const [keylessNote, setKeylessNote] = useState("");
 
   function patch(id: string, part: Partial<ProviderConfig>, presetBase: string, presetModel: string, keyless?: boolean) {
     const cur = props.configs[id] ?? { baseUrl: presetBase, model: presetModel, apiKey: "", enabled: Boolean(keyless) };
@@ -34,6 +38,29 @@ export function SettingsPanel(props: {
     setTesting("");
   }
 
+  /* 一键启用免 Key：勾上全部免 Key 通道（当前实测 Kilo 对话），并当场测 Kilo，
+     让用户亲眼看到不用填 Key 就通。不动已填的 Key。 */
+  async function enableKeyless() {
+    const next = enableKeylessConfigs(props.configs);
+    props.onChange(next);
+    setChannel("chat");
+    const names = KEYLESS_PRESETS.map((p) => p.name).join("、");
+    setKeylessNote(`已启用免 Key 通道：${names}。正在测 Kilo…`);
+    const kilo = KEYLESS_PRESETS.find((p) => p.channel === "chat");
+    if (!kilo) return;
+    setTesting(kilo.id);
+    const res = await testProvider(kilo, configFor(kilo, next));
+    setResults((r) => ({ ...r, [kilo.id]: `${res.ok ? "✓" : "✗"} ${res.message}` }));
+    setKeylessNote(
+      res.ok
+        ? `✓ 免 Key 已启用并测通：${names}。关掉设置就能直接对话，不用复制任何 Key。`
+        : `已勾选免 Key 通道：${names}，但这次测试没通（${res.message}）。可稍后再点一次，或直接去对话试。`,
+    );
+    setTesting("");
+  }
+
+  const keylessOn = KEYLESS_PRESETS.filter((p) => configFor(p, props.configs).enabled);
+  const chatUsable = usableList("chat", props.configs);
   const list = PROVIDER_PRESETS.filter((p) => p.channel === channel);
   return (
     <div className="panel-overlay" onClick={props.onClose}>
@@ -42,8 +69,28 @@ export function SettingsPanel(props: {
           <h2>API 通道设置</h2>
           <button className="btn ghost" onClick={props.onClose}>关闭</button>
         </div>
+        <div className="keyless-banner">
+          <p>
+            <b>不用填 Key 也能直接对话。</b>
+            对话默认走 Kilo 免 Key（首次打开已自动勾选）；智谱等没填 Key 的通道不会被调用，
+            点它的测试也不会再只报 401。填了 Key 的通道运行时优先，免 Key 兜底。
+          </p>
+          <p className="muted small">
+            当前免 Key：{keylessOn.length
+              ? `已启用 ${keylessOn.map((p) => p.name).join("、")}`
+              : "还没启用"}
+            {chatUsable.length
+              ? `；对话现在会先用 ${chatUsable[0].preset.name}`
+              : "；对话暂无可用通道，点下面按钮即可"}
+            。Pollinations 2027-01-02 实测已需 Key，不再算免 Key。
+          </p>
+          <button className="btn primary" disabled={testing !== ""} onClick={() => void enableKeyless()}>
+            一键启用免Key通道
+          </button>
+          {keylessNote && <p className="test-result">{keylessNote}</p>}
+        </div>
         <p className="muted">
-          填你自己的免费 Key，只存在这台设备的浏览器里（localStorage），不上传、不进导出文件。
+          想用自己的免费 Key 也可以填，只存在这台设备的浏览器里（localStorage），不上传、不进导出文件。
           浏览器直连供应商；标「待实测」的点测试当场验，不通会如实说需代理。
           生视频（智谱/Agnes/硅基异步提交轮询）与配音（/audio/speech）已接通直连；一家失败运行时自动换下一家已启用的。付费模型（如硅基 MiniMax-H3）开之前看清免费说明。
         </p>
@@ -67,6 +114,9 @@ export function SettingsPanel(props: {
                       onChange={(e) => patch(preset.id, { enabled: e.target.checked }, preset.baseUrl, preset.model, preset.keyless)}
                     />
                     <b>{preset.name}</b>
+                    {preset.keyless
+                      ? <span className="badge-keyless">免 Key · 默认可用</span>
+                      : !config.apiKey.trim() && <span className="badge-nokey">需 Key · 没填不会被调用</span>}
                   </label>
                   <span className="muted small">{preset.cors}</span>
                 </div>
@@ -86,7 +136,7 @@ export function SettingsPanel(props: {
                       onChange={(e) => patch(preset.id, { apiKey: e.target.value }, preset.baseUrl, preset.model, preset.keyless)} />
                   </label>
                   <button className="btn" disabled={testing === preset.id} onClick={() => void test(preset.id)}>
-                    {testing === preset.id ? "测试中…" : "测试直连"}
+                    {testing === preset.id ? "测试中…" : !preset.keyless && !config.apiKey.trim() ? "没填 Key？点我看怎么办" : "测试直连"}
                   </button>
                 </div>
                 {config.apiKey.trim() && (

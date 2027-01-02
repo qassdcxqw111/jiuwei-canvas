@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { STYLE_LIBRARY, styleByName } from "../data/styles";
 import { chatComplete } from "../lib/api";
-import { firstUsable, type ProviderConfig } from "../data/providers";
+import { firstUsable, usableList, type ProviderConfig } from "../data/providers";
 
 export interface Decision {
   title: string;
@@ -74,7 +74,7 @@ function localDecision(answers: Record<string, string>, styleName: string): Deci
       prompt: `${style?.anchor ?? ""}，${t}：${idea}，主角${hero}，竖屏构图，成年面孔`,
       dialogue: i === 0 ? "（开场一句钩子台词，待改）" : "（台词待改）",
     })),
-    engine: "本地模板（没接对话 API 时的兜底，去「API 设置」填一家免费对话通道可让 AI 生成）",
+    engine: "本地模板（对话通道这次没通时的兜底；去「API 设置」点顶部「一键启用免Key通道」可让 AI 生成，不用填 Key）",
   };
 }
 
@@ -83,10 +83,16 @@ async function aiDecision(
   styleName: string,
   configs: Record<string, ProviderConfig>,
 ): Promise<Decision> {
-  const usable = firstUsable("chat", configs);
-  if (!usable) throw new Error("没有可用的对话通道");
+  const candidates = usableList("chat", configs);
+  if (!candidates.length)
+    throw new Error("没有可用的对话通道：去 API 设置点顶部「一键启用免Key通道」，不用填 Key");
   const style = styleByName(styleName);
-  const text = await chatComplete(usable.config, [
+  let usable = candidates[0];
+  let text = "";
+  let lastErr: unknown = null;
+  for (const cand of candidates) {
+    try {
+      text = await chatComplete(cand.config, [
     {
       role: "system",
       content:
@@ -96,7 +102,15 @@ async function aiDecision(
       role: "user",
       content: `想法：${answers.idea}\n题材：${answers.genre}\n主角：${answers.hero}\n冲突：${answers.conflict}\n规模：${answers.scale}\n结局：${answers.ending}\n平台：${answers.audience ?? "竖屏"}\n第一集镜数：${shotCount(answers)}\n画风：${styleName}，锚点句：${style?.anchor ?? ""}，负面：${style?.negative ?? ""}`,
     },
-  ]);
+      ]);
+      usable = cand;
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!text) throw lastErr instanceof Error ? lastErr : new Error("对话通道都没返回内容");
   const jsonText = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
   const j = JSON.parse(jsonText) as Partial<Decision>;
   if (!j.title || !Array.isArray(j.shots) || j.shots.length === 0)

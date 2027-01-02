@@ -83,11 +83,17 @@ export function blobToDataUri(blob: Blob): Promise<string> {
   });
 }
 
-/** 连通测试：GET /models。401/403 也算「直连通了、只是 Key 不对/没填」。 */
+/** 没填 Key 时的中文提示：不报 401、不让人去复制 Key，直接指免 Key 通道 */
+export const NO_KEY_HINT =
+  "还没填 Key——不用去复制。这家需要 Key 才能用；想直接对话，点设置页顶部「一键启用免Key通道」，对话默认走 Kilo 免 Key，不填任何 Key 也能聊。";
+
+/** 连通测试：GET /models。没填 Key 的通道不发请求、不撞 401，直接中文提示。 */
 export async function testProvider(
   preset: ProviderPreset,
   config: ProviderConfig,
 ): Promise<{ ok: boolean; message: string }> {
+  if (!preset.keyless && !config.apiKey.trim())
+    return { ok: false, message: NO_KEY_HINT };
   try {
     const res = await call(`${base(config)}/models`, { headers: headers(config) });
     if (res.ok) {
@@ -96,19 +102,37 @@ export async function testProvider(
         const j = (await res.json()) as { data?: unknown[] };
         if (Array.isArray(j.data)) count = `，模型表 ${j.data.length} 个`;
       } catch { /* 非 JSON 也算通 */ }
-      return { ok: true, message: `直连通${count}` };
+      return {
+        ok: true,
+        message: preset.keyless
+          ? `免 Key 直连通${count}，不用填 Key 就能直接对话`
+          : `直连通${count}`,
+      };
     }
     if (res.status === 401 || res.status === 403)
       return {
         ok: false,
         message: preset.keyless
-          ? `直连通了但被拒（${res.status}）：这家免 Key 额度可能已耗尽或需要 Key`
-          : `直连通了，但 Key 不对或没填（${res.status}）`,
+          ? `这家免 Key 额度可能已耗尽或临时限流（${res.status}），稍后再试；不用去填 Key`
+          : `填的 Key 不对或已过期（${res.status}）。也可以不用这家：点设置页顶部「一键启用免Key通道」，走 Kilo 免 Key 直接对话`,
       };
     return { ok: false, message: `直连通了，接口回 ${res.status}：${await readError(res)}` };
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** 运行时 401/403 说人话：没 Key 就指免 Key，有 Key 就说 Key 可能不对 */
+function httpError(label: string, status: number, config: ProviderConfig, detail: string): ApiError {
+  if (status === 401 || status === 403) {
+    return new ApiError(
+      "http",
+      config.apiKey.trim()
+        ? `${label}被拒（${status}）：填的 Key 可能不对或已过期。也可以去 API 设置点顶部「一键启用免Key通道」，走 Kilo 免 Key`
+        : `${label}被拒（${status}）：这家没填 Key。${NO_KEY_HINT}`,
+    );
+  }
+  return new ApiError("http", `${label}回 ${status}：${detail}`);
 }
 
 export async function chatComplete(
@@ -122,8 +146,7 @@ export async function chatComplete(
     body: JSON.stringify({ model: config.model, messages, temperature: 0.7 }),
     signal,
   });
-  if (!res.ok)
-    throw new ApiError("http", `对话接口回 ${res.status}：${await readError(res)}`);
+  if (!res.ok) throw httpError("对话接口", res.status, config, await readError(res));
   const j = (await res.json().catch(() => null)) as {
     choices?: { message?: { content?: string } }[];
   } | null;
@@ -145,8 +168,7 @@ export async function generateImage(
     body: JSON.stringify({ model: config.model, prompt, size, n: 1 }),
     signal,
   });
-  if (!res.ok)
-    throw new ApiError("http", `生图接口回 ${res.status}：${await readError(res)}`);
+  if (!res.ok) throw httpError("生图接口", res.status, config, await readError(res));
   const j = (await res.json().catch(() => null)) as {
     data?: { url?: string; b64_json?: string }[];
   } | null;
@@ -190,8 +212,7 @@ export async function synthesizeSpeech(
     }),
     signal,
   });
-  if (!res.ok)
-    throw new ApiError("http", `配音接口回 ${res.status}：${await readError(res)}`);
+  if (!res.ok) throw httpError("配音接口", res.status, config, await readError(res));
   const blob = await res.blob();
   if (!blob.size) throw new ApiError("parse", "配音接口返回空音频");
   if ((blob.type || "").includes("json")) {
