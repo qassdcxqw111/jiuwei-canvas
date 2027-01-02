@@ -94,6 +94,19 @@ export async function testProvider(
 ): Promise<{ ok: boolean; message: string }> {
   if (!preset.keyless && !config.apiKey.trim())
     return { ok: false, message: NO_KEY_HINT };
+  if (hostOf(config) === "image.pollinations.ai") {
+    try {
+      const res = await call(
+        `${base(config)}/prompt/${encodeURIComponent("a small bridge")}?width=64&height=64&nologo=true&seed=1`,
+        {},
+      );
+      if (res.ok && (res.headers.get("content-type") || "").includes("image"))
+        return { ok: true, message: "免 Key 直连通，已真出一张小图验证，不用填 Key" };
+      return { ok: false, message: `免 Key 生图这次没通（${res.status}），可能限流，稍后再试；不用去填 Key` };
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message : String(e) };
+    }
+  }
   try {
     const res = await call(`${base(config)}/models`, { headers: headers(config) });
     if (res.ok) {
@@ -162,6 +175,22 @@ export async function generateImage(
   size = "768x1344",
   signal?: AbortSignal,
 ): Promise<Blob> {
+  /* Pollinations 老接口：GET /prompt/{提示词}?width&height，免 Key */
+  if (hostOf(config) === "image.pollinations.ai") {
+    const [w, h] = size.split("x").map((n) => Math.min(1280, Math.max(64, parseInt(n, 10) || 768)));
+    const seed = Math.floor(Math.random() * 1000000);
+    const model = config.model.trim() ? `&model=${encodeURIComponent(config.model.trim())}` : "";
+    const res = await call(
+      `${base(config)}/prompt/${encodeURIComponent(prompt.slice(0, 1500))}?width=${w}&height=${h || 1344}&nologo=true&seed=${seed}${model}`,
+      { signal },
+    );
+    if (!res.ok)
+      throw new ApiError("http", `免 Key 生图回 ${res.status}（可能限流），稍后再试或换一家`);
+    const blob = await res.blob();
+    if (!blob.size || !(blob.type || "").includes("image"))
+      throw new ApiError("parse", "免 Key 生图没返回图片");
+    return blob;
+  }
   const res = await call(`${base(config)}/images/generations`, {
     method: "POST",
     headers: headers(config),

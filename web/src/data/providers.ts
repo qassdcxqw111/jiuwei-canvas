@@ -5,7 +5,9 @@
    未实测的如实标「待实测」，设置页点「测试」当场验证，
    不通会如实提示需代理，不假装能用。
    免 Key 口径 2027-01-02 实测：Kilo 对话不带 Key 真回复（200）；
-   Pollinations 对话/生图不带 Key 已回 401 要求 Key，不再标免 Key。 */
+   Pollinations 对话/OpenAI 形生图不带 Key 已回 401；其老接口
+   image.pollinations.ai GET 生图不带 Key 实测 200，作生图免 Key 兜底。
+   LLM7 匿名免 Key（CORS *），但按网络限额、可能 429，作对话第二兜底。 */
 
 export type Channel = "chat" | "image" | "video" | "voice";
 
@@ -30,6 +32,7 @@ export const CHANNEL_LABEL: Record<Channel, string> = {
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   // ---- 对话（免 Key 的 Kilo 排第一；填了 Key 的通道运行时优先，Kilo 兜底）----
   { id: "kilo-chat", name: "Kilo Gateway（免 Key · 默认）", channel: "chat", baseUrl: "https://ai-gateway.kilo.ai/api/v1", model: "kilo-auto/free", freeNote: "免 Key 直接对话，首次打开自动启用，不用复制任何 Key；约 200 次/小时/网络；部分免费模型可能记录提示词，只跑不敏感的活", cors: "直连实测通（ACAO: *），2027-01-02 不带 Key 真回复", keyless: true },
+  { id: "llm7-chat", name: "LLM7（免 Key · 兜底）", channel: "chat", baseUrl: "https://api.llm7.io/v1", model: "gpt-oss:20b", freeNote: "免 Key 匿名额度，按网络限流可能 429；Kilo 不通时自动换它。不要填 Key（其 CORS 不放行 Authorization 头）", cors: "直连实测通（ACAO: *），2027-01-02 匿名额度在本机网络已满回 429", keyless: true },
   { id: "zhipu-chat", name: "智谱 GLM", channel: "chat", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.7-flash", freeNote: "免费档", cors: "直连实测通（回显 Origin）" },
   { id: "openrouter-chat", name: "OpenRouter", channel: "chat", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", freeNote: "15 个免费模型，约 50 次/天", cors: "直连实测通（ACAO: *）" },
   { id: "groq-chat", name: "Groq", channel: "chat", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", freeNote: "免费档每天约 100 次", cors: "直连实测通（ACAO: *）" },
@@ -43,7 +46,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   { id: "siliconflow-image", name: "硅基流动 Kolors", channel: "image", baseUrl: "https://api.siliconflow.cn/v1", model: "Kwai-Kolors/Kolors", freeNote: "Kolors 免费", cors: "直连实测通（ACAO: *）" },
   { id: "zhipu-image", name: "智谱 CogView", channel: "image", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "cogview-3-flash", freeNote: "免费档", cors: "直连实测通（回显 Origin）" },
   { id: "agnes-image", name: "Agnes Image", channel: "image", baseUrl: "https://apihub.agnes-ai.com/v1", model: "agnes-image-2.5-flash", freeNote: "限时免费（以官网为准）", cors: "待实测" },
-  { id: "pollinations-image", name: "Pollinations 生图", channel: "image", baseUrl: "https://gen.pollinations.ai/v1", model: "flux", freeNote: "2027-01-02 实测：不带 Key 已回 401，不再免 Key", cors: "直连实测通（ACAO: *）" },
+  { id: "pollinations-image", name: "Pollinations 生图（免 Key · 兜底）", channel: "image", baseUrl: "https://image.pollinations.ai", model: "flux", freeNote: "免 Key 老接口 GET 生图，2027-01-02 实测 200 出图；限流时可能 429，质量一般作兜底。OpenAI 形新接口已需 Key，不用那个", cors: "直连实测通（ACAO: *）", keyless: true },
   { id: "custom-image", name: "自定义（OpenAI 兼容）", channel: "image", baseUrl: "", model: "", freeNote: "填任意 OpenAI 兼容地址", cors: "待实测" },
   // ---- 生视频（异步提交→轮询→下载，已接通）----
   { id: "zhipu-video", name: "智谱 CogVideoX", channel: "video", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "cogvideox-flash", freeNote: "免费档；异步生成已接通（5/10 秒两档）", cors: "直连实测通（回显 Origin）" },
@@ -65,9 +68,9 @@ export interface ProviderConfig {
 const LS_KEY = "jiuwei-web-providers-v1";
 /* 一次性种子标记：首次打开（或老用户升级到本版第一次打开）自动启用免 Key 通道，
    之后用户手动关掉就尊重手动选择，不再反复自动打开。 */
-const KEYLESS_SEED_KEY = "jiuwei-web-keyless-seeded-v1";
+const KEYLESS_SEED_KEY = "jiuwei-web-keyless-seeded-v2";
 
-/** 全部免 Key 预设（当前实测只有 Kilo 对话；新增免 Key 家会自动进一键启用） */
+/** 全部免 Key 预设（Kilo/LLM7 对话 + Pollinations 老接口生图；新增免 Key 家会自动进一键启用） */
 export const KEYLESS_PRESETS: ProviderPreset[] = PROVIDER_PRESETS.filter((p) => p.keyless);
 
 /** 一键启用全部免 Key 通道：保留已填的地址/模型/Key，只把勾选打开 */
@@ -92,6 +95,10 @@ export function loadProviderConfigs(): Record<string, ProviderConfig> {
       /* 首次打开 / 老用户升级：免 Key 通道默认勾选上，没填任何 Key 也能直接对话。
          老配置里智谱等没填 Key 的通道不会被调用（usableList 会跳过），不挡路。 */
       configs = enableKeylessConfigs(configs);
+      /* 旧版存的 Pollinations 生图指向已需 Key 的新接口，迁回免 Key 老接口 */
+      const pi = configs["pollinations-image"];
+      if (pi && pi.baseUrl.includes("gen.pollinations.ai"))
+        configs["pollinations-image"] = { ...pi, baseUrl: "https://image.pollinations.ai", enabled: true };
       localStorage.setItem(KEYLESS_SEED_KEY, "1");
       saveProviderConfigs(configs);
     }

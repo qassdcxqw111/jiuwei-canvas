@@ -72,7 +72,7 @@ export function SettingsPanel(props: {
         <div className="keyless-banner">
           <p>
             <b>不用填 Key 也能直接对话。</b>
-            对话默认走 Kilo 免 Key（首次打开已自动勾选）；智谱等没填 Key 的通道不会被调用，
+            对话默认走 Kilo 免 Key、LLM7 兜底，生图有 Pollinations 免 Key 兜底（首次打开已自动勾选）；智谱等没填 Key 的通道不会被调用，
             点它的测试也不会再只报 401。填了 Key 的通道运行时优先，免 Key 兜底。
           </p>
           <p className="muted small">
@@ -82,7 +82,7 @@ export function SettingsPanel(props: {
             {chatUsable.length
               ? `；对话现在会先用 ${chatUsable[0].preset.name}`
               : "；对话暂无可用通道，点下面按钮即可"}
-            。Pollinations 2027-01-02 实测已需 Key，不再算免 Key。
+            。Pollinations 对话已需 Key、生图老接口仍免 Key。为什么不直接调用九尾空间里填好的 Key：空间是私有的、没有给外部网页调用的公开接口，Key 按设计不下发到浏览器，强行公开会把通道暴露给任何拿到链接的人；所以网页版走免 Key，不用你填。
           </p>
           <button className="btn primary" disabled={testing !== ""} onClick={() => void enableKeyless()}>
             一键启用免Key通道
